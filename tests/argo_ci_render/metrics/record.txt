@@ -1,0 +1,3 @@
+# Run Record events the Engine could not send (ADR 0018): one counter, declared by each
+# step that sends (repo-ci github and clone, github-poller find, ci-janitor sweep).
+argo_workflows_ci_record_send_failures_total

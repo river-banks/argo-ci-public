@@ -1,0 +1,8 @@
+# Recorded by the Engine's observability/rules/performance.yaml for the
+# performance board's per-repo speed table and Speed Target (spec #1243,
+# ticket #1251): each Judged Repo and the Quiet Repos, as the weekly
+# Performance Review judges them.
+argo_ci:repo_pushes:7d
+argo_ci:repo_push_to_answer_seconds:p50_7d
+argo_ci:repo_push_to_answer_seconds:p95_7d
+argo_ci:repo_speed_target_ratio:7d

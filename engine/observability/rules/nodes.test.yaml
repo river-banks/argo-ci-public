@@ -1,0 +1,75 @@
+# promtool tests for nodes.yaml, against the Engine's own render (namespace
+# argo-ci, the Engine's default limits: 300 pod starts an hour, steal 0.15,
+# for 15m). The render test's alerts rule runs them.
+rule_files: [nodes.yaml]
+evaluation_interval: 1m
+tests:
+  - name: a node starting 600 pods an hour fires after 15 minutes
+    interval: 1m
+    input_series:
+      # 10 pods a minute: 600 an hour once an hour has passed, over 300
+      # from about minute 30.
+      - series: 'kubelet_started_pods_total{node="wk-1",instance="10.0.0.11:10250"}'
+        values: '0+10x120'
+      # 2 a minute: 120 an hour, never over.
+      - series: 'kubelet_started_pods_total{node="wk-2",instance="10.0.0.12:10250"}'
+        values: '0+2x120'
+    alert_rule_test:
+      - alertname: ArgoCINodePodChurn
+        eval_time: 40m
+        exp_alerts: []
+      - alertname: ArgoCINodePodChurn
+        eval_time: 90m
+        exp_alerts:
+          - exp_labels:
+              alertname: ArgoCINodePodChurn
+              node: wk-1
+              severity: warning
+              component: argo-ci
+              namespace: argo-ci
+  - name: a burst under the limit does not fire
+    interval: 1m
+    input_series:
+      # 250 starts in ten minutes, then none: under 300 in any hour.
+      - series: 'kubelet_started_pods_total{node="wk-1"}'
+        values: '0+25x10 250x110'
+    alert_rule_test:
+      - alertname: ArgoCINodePodChurn
+        eval_time: 60m
+        exp_alerts: []
+  - name: steal over 15% for 15 minutes fires, per instance
+    interval: 1m
+    input_series:
+      # Two CPUs at 0.3 s of steal a second each: 30%.
+      - series: 'node_cpu_seconds_total{instance="wk-1",cpu="0",mode="steal"}'
+        values: '0+18x60'
+      - series: 'node_cpu_seconds_total{instance="wk-1",cpu="1",mode="steal"}'
+        values: '0+18x60'
+      # 5%: under the limit.
+      - series: 'node_cpu_seconds_total{instance="wk-2",cpu="0",mode="steal"}'
+        values: '0+3x60'
+      # Idle time is not steal.
+      - series: 'node_cpu_seconds_total{instance="wk-2",cpu="0",mode="idle"}'
+        values: '0+57x60'
+    alert_rule_test:
+      - alertname: ArgoCINodeCPUStealHigh
+        eval_time: 10m
+        exp_alerts: []
+      - alertname: ArgoCINodeCPUStealHigh
+        eval_time: 30m
+        exp_alerts:
+          - exp_labels:
+              alertname: ArgoCINodeCPUStealHigh
+              instance: wk-1
+              severity: warning
+              component: argo-ci
+              namespace: argo-ci
+  - name: no steal, no alert
+    interval: 1m
+    input_series:
+      - series: 'node_cpu_seconds_total{instance="wk-1",cpu="0",mode="steal"}'
+        values: '0x60'
+    alert_rule_test:
+      - alertname: ArgoCINodeCPUStealHigh
+        eval_time: 30m
+        exp_alerts: []

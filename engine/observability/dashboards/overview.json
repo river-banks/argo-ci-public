@@ -1,0 +1,3984 @@
+{
+  "uid": "argo-ci-overview",
+  "title": "Argo CI: Overview",
+  "description": "One live pane for CI, by question: is it healthy (a verdict and the pipeline map, where grey means can't see), what's stuck and why, each lane as the cluster sees it, and what changed lately. Detail rows start collapsed.",
+  "tags": [
+    "argo-ci"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "links": [
+    {
+      "title": "Argo UI: this Install's Runs",
+      "type": "link",
+      "url": "$(ARGO_UI)/workflows/${namespace}",
+      "targetBlank": true
+    },
+    {
+      "title": "Argo CI",
+      "type": "dashboards",
+      "tags": [
+        "argo-ci"
+      ],
+      "asDropdown": false,
+      "keepTime": true,
+      "includeVars": true
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "enable": true,
+        "iconColor": "red",
+        "name": "Argo CI alerts",
+        "expr": "ALERTS{alertstate=\"firing\",component=\"argo-ci\",namespace=~\"$namespace|\"}",
+        "titleFormat": "{{alertname}}",
+        "textFormat": "{{summary}}",
+        "step": "60s",
+        "useValueForTime": false
+      }
+    ]
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "namespace",
+        "label": "Install namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+          "refId": "namespace"
+        },
+        "definition": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+        "refresh": 1,
+        "current": {
+          "text": "$(CI_NAMESPACE)",
+          "value": "$(CI_NAMESPACE)"
+        },
+        "hide": 0
+      },
+      {
+        "name": "repo",
+        "label": "Watched Repo",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+          "refId": "repo"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "check",
+        "label": "Check",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+          "refId": "check"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "lane",
+        "label": "Pull Lane",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_pull_jobs{namespace=\"$namespace\"}, lane)",
+          "refId": "lane"
+        },
+        "definition": "label_values(argo_ci_pull_jobs{namespace=\"$namespace\"}, lane)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "sort": 1,
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Is CI healthy now?",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Verdict",
+      "description": "The worst state of any part of CI (argo_ci:component_state, rules/lanes.yaml). \"Can't see\" outranks everything: a part whose data is missing or stale is never shown as healthy. What to check: the panel beside it names the part, the map below says where it sits.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 7,
+        "h": 5
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "max(argo_ci:component_state{namespace=\"$namespace\"})",
+          "legendFormat": "",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "CI is healthy",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "Degraded",
+                  "color": "orange",
+                  "index": 1
+                },
+                "2": {
+                  "text": "Failing",
+                  "color": "red",
+                  "index": 2
+                },
+                "3": {
+                  "text": "Can't see part of CI",
+                  "color": "#8e8e8e",
+                  "index": 3
+                }
+              }
+            }
+          ],
+          "noValue": "Can't see: no part reports a state (are the Argo CI rules loaded?)"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "wideLayout": true,
+        "showPercentChange": false
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "What needs you",
+      "description": "Every part that is not ok, worst first, with its state. Failing: it is broken now. Degraded: slow, or some Checks fell back. Can't see: its data is missing or stale, so nobody knows; fix the watcher first.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 7,
+        "y": 1,
+        "w": 17,
+        "h": 5
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sort_desc(argo_ci:component_state{namespace=\"$namespace\"} > 0)",
+          "legendFormat": "{{component}} {{lane}}{{alertname}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "ok",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "degraded",
+                  "color": "orange",
+                  "index": 1
+                },
+                "2": {
+                  "text": "failing",
+                  "color": "red",
+                  "index": 2
+                },
+                "3": {
+                  "text": "can't see",
+                  "color": "#8e8e8e",
+                  "index": 3
+                }
+              }
+            }
+          ],
+          "noValue": "Nothing: every part of CI is ok"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "center",
+        "orientation": "horizontal",
+        "wideLayout": true,
+        "showPercentChange": false
+      }
+    },
+    {
+      "id": 4,
+      "type": "canvas",
+      "title": "The pipeline now",
+      "description": "Each part of CI, coloured by its state: green ok, orange degraded, red failing, grey can't see (no data, or stale data). Checks flow left to right. The watcher reads the queue for most boxes, so when it is grey most of the map is too. Pull Lanes shows the worst lane; the lane table below names it. Report to GitHub is judged by the share of status posts that failed in 30 minutes (ArgoCIGitHubPostsFailing).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci:component_state{namespace=\"$namespace\",component=\"poller\"}",
+          "legendFormat": "poller",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "argo_ci:component_state{namespace=\"$namespace\",component=\"controller\"}",
+          "legendFormat": "controller",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "C",
+          "expr": "argo_ci:component_state{namespace=\"$namespace\",component=\"lane\",lane=\"repo-ci\"}",
+          "legendFormat": "repo-ci",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "D",
+          "expr": "argo_ci:component_state{namespace=\"$namespace\",component=\"lane\",lane=\"vm\"}",
+          "legendFormat": "vm",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "E",
+          "expr": "argo_ci:component_state{namespace=\"$namespace\",component=\"lane\",lane=\"sandbox\"}",
+          "legendFormat": "sandbox",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "F",
+          "expr": "max(argo_ci:component_state{namespace=\"$namespace\",component=\"lane\",lane!~\"repo-ci|vm|sandbox\"})",
+          "legendFormat": "pull",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "G",
+          "expr": "argo_ci:component_state{namespace=\"$namespace\",component=\"observer\"}",
+          "legendFormat": "observer",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "H",
+          "expr": "argo_ci:component_state{namespace=\"$namespace\",component=\"reconciler\"}",
+          "legendFormat": "reconciler",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "I",
+          "expr": "argo_ci:component_state{namespace=\"$namespace\",component=\"report\"}",
+          "legendFormat": "report",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
+              },
+              {
+                "color": "#8e8e8e",
+                "value": 3
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "ok",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "degraded",
+                  "color": "orange",
+                  "index": 1
+                },
+                "2": {
+                  "text": "failing",
+                  "color": "red",
+                  "index": 2
+                },
+                "3": {
+                  "text": "can't see",
+                  "color": "#8e8e8e",
+                  "index": 3
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "poller"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Poller: ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Poller: degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "Poller: failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "Poller: can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "Poller: can't see"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "controller"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Controller: ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Controller: degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "Controller: failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "Controller: can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "Controller: can't see"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "repo-ci"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Run slots (repo-ci): ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Run slots (repo-ci): degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "Run slots (repo-ci): failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "Run slots (repo-ci): can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "Run slots (repo-ci): can't see"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "vm"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "VM Lane: ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "VM Lane: degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "VM Lane: failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "VM Lane: can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "VM Lane: can't see"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "sandbox"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Sandbox Lane: ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Sandbox Lane: degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "Sandbox Lane: failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "Sandbox Lane: can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "Sandbox Lane: can't see"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "pull"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Pull Lanes (hosts): ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Pull Lanes (hosts): degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "Pull Lanes (hosts): failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "Pull Lanes (hosts): can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "Pull Lanes (hosts): can't see"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "observer"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Watcher (ci-watch): ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Watcher (ci-watch): degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "Watcher (ci-watch): failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "Watcher (ci-watch): can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "Watcher (ci-watch): can't see"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "reconciler"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Reconciler: ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Reconciler: degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "Reconciler: failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "Reconciler: can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "Reconciler: can't see"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "report"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Report to GitHub: ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Report to GitHub: degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "Report to GitHub: failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "Report to GitHub: can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "noValue",
+                "value": "Report to GitHub: can't see"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "inlineEditing": false,
+        "showAdvancedTypes": true,
+        "panZoom": false,
+        "infinitePan": false,
+        "root": {
+          "type": "frame",
+          "name": "Element root",
+          "elements": [
+            {
+              "type": "rectangle",
+              "name": "GitHub",
+              "config": {
+                "text": {
+                  "mode": "fixed",
+                  "fixed": "GitHub: PRs and pushes"
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "fixed": "#3d4b5c"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 1,
+                "top": 36,
+                "right": 89,
+                "bottom": 36
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "Poller",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                }
+              ]
+            },
+            {
+              "type": "rectangle",
+              "name": "Poller",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "poller",
+                  "fixed": ""
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "field": "poller",
+                  "fixed": "#8e8e8e"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 15,
+                "top": 36,
+                "right": 73,
+                "bottom": 36
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "Controller",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                }
+              ]
+            },
+            {
+              "type": "rectangle",
+              "name": "Controller",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "controller",
+                  "fixed": ""
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "field": "controller",
+                  "fixed": "#8e8e8e"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 31,
+                "top": 36,
+                "right": 56,
+                "bottom": 36
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "Run slots (repo-ci)",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                },
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "VM Lane",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                },
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "Sandbox Lane",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                },
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "Pull Lanes (hosts)",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                }
+              ]
+            },
+            {
+              "type": "rectangle",
+              "name": "Run slots (repo-ci)",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "repo-ci",
+                  "fixed": ""
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "field": "repo-ci",
+                  "fixed": "#8e8e8e"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 50,
+                "top": 2,
+                "right": 30,
+                "bottom": 77
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "Report",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                }
+              ]
+            },
+            {
+              "type": "rectangle",
+              "name": "VM Lane",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "vm",
+                  "fixed": ""
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "field": "vm",
+                  "fixed": "#8e8e8e"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 50,
+                "top": 27,
+                "right": 30,
+                "bottom": 52
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "Report",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                }
+              ]
+            },
+            {
+              "type": "rectangle",
+              "name": "Sandbox Lane",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "sandbox",
+                  "fixed": ""
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "field": "sandbox",
+                  "fixed": "#8e8e8e"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 50,
+                "top": 52,
+                "right": 30,
+                "bottom": 27
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "Report",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                }
+              ]
+            },
+            {
+              "type": "rectangle",
+              "name": "Pull Lanes (hosts)",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "pull",
+                  "fixed": ""
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "field": "pull",
+                  "fixed": "#8e8e8e"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 50,
+                "top": 77,
+                "right": 30,
+                "bottom": 2
+              },
+              "connections": [
+                {
+                  "source": {
+                    "x": 1,
+                    "y": 0
+                  },
+                  "target": {
+                    "x": -1,
+                    "y": 0
+                  },
+                  "targetName": "Report",
+                  "path": "straight",
+                  "color": {
+                    "fixed": "#9aa0a6"
+                  },
+                  "size": {
+                    "fixed": 2,
+                    "min": 1,
+                    "max": 10
+                  },
+                  "direction": "forward"
+                }
+              ]
+            },
+            {
+              "type": "rectangle",
+              "name": "Report",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "report",
+                  "fixed": ""
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "field": "report",
+                  "fixed": "#8e8e8e"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 76,
+                "top": 36,
+                "right": 2,
+                "bottom": 36
+              },
+              "connections": []
+            },
+            {
+              "type": "rectangle",
+              "name": "Watcher (ci-watch)",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "observer",
+                  "fixed": ""
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "field": "observer",
+                  "fixed": "#8e8e8e"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 15,
+                "top": 76,
+                "right": 73,
+                "bottom": 4
+              },
+              "connections": []
+            },
+            {
+              "type": "rectangle",
+              "name": "Reconciler",
+              "config": {
+                "text": {
+                  "mode": "field",
+                  "field": "reconciler",
+                  "fixed": ""
+                },
+                "color": {
+                  "fixed": "#ffffff"
+                },
+                "size": 14,
+                "align": "center",
+                "valign": "middle"
+              },
+              "background": {
+                "color": {
+                  "field": "reconciler",
+                  "fixed": "#8e8e8e"
+                }
+              },
+              "border": {
+                "color": {
+                  "fixed": "transparent"
+                },
+                "width": 0,
+                "radius": 8
+              },
+              "constraint": {
+                "horizontal": "scale",
+                "vertical": "scale"
+              },
+              "placement": {
+                "left": 31,
+                "top": 76,
+                "right": 56,
+                "bottom": 4
+              },
+              "connections": []
+            }
+          ],
+          "background": {
+            "color": {
+              "fixed": "transparent"
+            }
+          },
+          "border": {
+            "color": {
+              "fixed": "transparent"
+            }
+          },
+          "constraint": {
+            "horizontal": "left",
+            "vertical": "top"
+          },
+          "placement": {
+            "left": 0,
+            "top": 0,
+            "width": 100,
+            "height": 100
+          }
+        }
+      },
+      "links": [
+        {
+          "title": "Open the Now dashboard",
+          "url": "/d/argo-ci-now?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "row",
+      "title": "What's stuck, and why",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "panels": []
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Waiting now",
+      "description": "Every CI run and Pull Lane Job that waits, longest first, and what it waits for: a lock (repo-ci run slot, vm, sandbox, or mutex for the run's own), node (no node has room; the janitor's note says why when it has one), start (the controller hasn't started it), or host claim (no host on the lane took it yet). From ci-watch, every minute. Click a run to open it in Argo.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_run_seconds{namespace=\"$namespace\",state=\"waiting\"}",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true,
+              "service": true,
+              "prometheus": true,
+              "state": true
+            },
+            "indexByName": {
+              "run": 0,
+              "repo": 1,
+              "ref": 2,
+              "lane": 3,
+              "waiting_on": 4,
+              "Value": 5
+            },
+            "renameByName": {
+              "Value": "waiting for",
+              "waiting_on": "waits on"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Nothing waits"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "waiting for"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1800
+                    },
+                    {
+                      "color": "red",
+                      "value": 7200
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "run"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the run in the Argo UI",
+                    "url": "$(ARGO_UI)/workflows/${namespace}/${__data.fields.run}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "waiting for",
+            "desc": true
+          }
+        ]
+      },
+      "links": [
+        {
+          "title": "Open the full dashboard",
+          "url": "/d/argo-ci-now?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "table",
+      "title": "Running now",
+      "description": "Every CI run and Pull Lane Job that holds its slot, longest first. idle: Running with no pod, so it holds a slot doing nothing (ArgoCISlotIdle after an hour). A Pull Lane Job runs on its host from its claim. Click a run to open it in Argo.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 17,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_run_seconds{namespace=\"$namespace\",state=~\"running|idle\"}",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true,
+              "service": true,
+              "prometheus": true,
+              "waiting_on": true
+            },
+            "indexByName": {
+              "run": 0,
+              "repo": 1,
+              "ref": 2,
+              "lane": 3,
+              "state": 4,
+              "Value": 5
+            },
+            "renameByName": {
+              "Value": "for"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Nothing runs"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "for"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "state"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "running": {
+                        "text": "running",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "idle": {
+                        "text": "idle (no pod)",
+                        "color": "orange",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "run"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the run in the Argo UI",
+                    "url": "$(ARGO_UI)/workflows/${namespace}/${__data.fields.run}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "for",
+            "desc": true
+          }
+        ]
+      },
+      "links": [
+        {
+          "title": "Open the full dashboard",
+          "url": "/d/argo-ci-now?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "table",
+      "title": "Open PRs and their checks",
+      "description": "Every open PR in the watched repos, with the combined status of its latest commit: success, pending (checks still running or queued), failure or error, or none (no status posted yet), and how long ago the PR was last updated. Click a PR to open it on GitHub. Read from GitHub every 5 minutes by ci-pr-status with the CI App (read only). If this reads stale, check the ArgoCIPRStatusStale alert.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_pr_checks{namespace=\"$namespace\",repo=~\"$repo\"}",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "argo_ci_pr_updated_seconds{namespace=\"$namespace\",repo=~\"$repo\"}",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true,
+              "service": true,
+              "prometheus": true,
+              "Value #A": true
+            },
+            "indexByName": {
+              "repo": 0,
+              "pr": 1,
+              "state": 2,
+              "draft": 3,
+              "Value #B": 4
+            },
+            "renameByName": {
+              "Value #B": "updated ago",
+              "state": "checks"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No open PRs, or ci-pr-status isn't reporting"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "checks"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "success": {
+                        "color": "green",
+                        "index": 0
+                      },
+                      "pending": {
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "failure": {
+                        "color": "red",
+                        "index": 2
+                      },
+                      "error": {
+                        "color": "red",
+                        "index": 3
+                      },
+                      "none": {
+                        "color": "text",
+                        "index": 4
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "updated ago"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "pr"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the PR on GitHub",
+                    "url": "https://github.com/${__data.fields.repo}/pull/${__data.fields.pr}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "checks",
+            "desc": false
+          }
+        ]
+      }
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "Lanes and hosts, seen from the cluster",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 35
+      },
+      "panels": []
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "Pull Lanes: offered, claimed, fell back (last hour)",
+      "description": "Each Pull Lane as the cluster sees it, whatever its host reports: Checks offered to it in the last hour (each attempt of pull-lane-router), how many a host claimed and ran, how many fell back to the Sandbox Lane, Jobs waiting for a host now and the oldest wait. Offered with nothing claimed means no host takes the lane's work (ArgoCIPullLaneNotClaiming); the next table says why.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 14,
+        "h": 7
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "max by (lane) (argo_ci:component_state{namespace=\"$namespace\",component=\"lane\",lane=~\"$lane\"}) and on (lane) max by (lane) (last_over_time(argo_ci_pull_jobs{namespace=\"$namespace\"}[1d]))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "(sum by (lane) (((increase(argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\"}[1h]) and argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\"} offset 1h) or (max_over_time(argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\"}[1h]) unless argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\"} offset 1h)))) or (max by (lane) (last_over_time(argo_ci_pull_jobs{namespace=\"$namespace\",lane=~\"$lane\"}[1d])) * 0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "C",
+          "expr": "(sum by (lane) (((increase(argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result=\"claimed\"}[1h]) and argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result=\"claimed\"} offset 1h) or (max_over_time(argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result=\"claimed\"}[1h]) unless argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result=\"claimed\"} offset 1h)))) or (max by (lane) (last_over_time(argo_ci_pull_jobs{namespace=\"$namespace\",lane=~\"$lane\"}[1d])) * 0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "D",
+          "expr": "(sum by (lane) (((increase(argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result!~\"claimed|stopped\"}[1h]) and argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result!~\"claimed|stopped\"} offset 1h) or (max_over_time(argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result!~\"claimed|stopped\"}[1h]) unless argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result!~\"claimed|stopped\"} offset 1h)))) or (max by (lane) (last_over_time(argo_ci_pull_jobs{namespace=\"$namespace\",lane=~\"$lane\"}[1d])) * 0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "E",
+          "expr": "sum by (lane) (argo_ci_pull_jobs{namespace=\"$namespace\",lane=~\"$lane\",step=\"claim\"})",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "F",
+          "expr": "max by (lane) (argo_ci_pull_oldest_seconds{namespace=\"$namespace\",lane=~\"$lane\",step=\"claim\"})",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true,
+              "service": true,
+              "prometheus": true
+            },
+            "indexByName": {
+              "lane": 0,
+              "Value #A": 1,
+              "Value #B": 2,
+              "Value #C": 3,
+              "Value #D": 4,
+              "Value #E": 5,
+              "Value #F": 6
+            },
+            "renameByName": {
+              "Value #A": "state",
+              "Value #B": "offered",
+              "Value #C": "claimed",
+              "Value #D": "fell back",
+              "Value #E": "waiting now",
+              "Value #F": "oldest wait"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "state"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "degraded",
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "failing",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "can't see",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "offered"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "claimed"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "fell back"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "oldest wait"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "Why Checks fell back (last hour)",
+      "description": "Each fallback's reason code from pull-lane-router, per lane, in words. No host claimed it: the Agent is down, polls the wrong address, isn't let in, or its claim was refused (see API server refusals). The runbook's ArgoCIPullLaneNotClaiming section lists every code.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 14,
+        "y": 36,
+        "w": 10,
+        "h": 7
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (lane, result) (((increase(argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result!~\"claimed|stopped\"}[1h]) and argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result!~\"claimed|stopped\"} offset 1h) or (max_over_time(argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result!~\"claimed|stopped\"}[1h]) unless argo_workflows_ci_pull_routes_total{namespace=\"$namespace\",lane=~\"$lane\",result!~\"claimed|stopped\"} offset 1h))) > 0",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true,
+              "service": true,
+              "prometheus": true
+            },
+            "indexByName": {
+              "lane": 0,
+              "result": 1,
+              "Value": 2
+            },
+            "renameByName": {
+              "result": "why",
+              "Value": "Checks"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "None fell back"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "why"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "claimed": {
+                        "text": "A host claimed it and ran it",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "no-claim": {
+                        "text": "No host claimed it within 3 minutes",
+                        "color": "red",
+                        "index": 1
+                      },
+                      "refused": {
+                        "text": "The API server would not make the Job",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "no-result": {
+                        "text": "The host sent no result in time",
+                        "color": "orange",
+                        "index": 3
+                      },
+                      "bad-result": {
+                        "text": "The host's result could not be read",
+                        "color": "orange",
+                        "index": 4
+                      },
+                      "no-exit-code": {
+                        "text": "The host's result had no exit code",
+                        "color": "orange",
+                        "index": 5
+                      },
+                      "agent-error": {
+                        "text": "The Agent could not run it",
+                        "color": "orange",
+                        "index": 6
+                      },
+                      "download": {
+                        "text": "The host could not download the source",
+                        "color": "orange",
+                        "index": 7
+                      },
+                      "podman": {
+                        "text": "Podman on the host could not run the image",
+                        "color": "orange",
+                        "index": 8
+                      },
+                      "no-link": {
+                        "text": "No download link (the CI App's token)",
+                        "color": "red",
+                        "index": 9
+                      },
+                      "no-seal-token": {
+                        "text": "No token to seal for the host (the CI App)",
+                        "color": "red",
+                        "index": 90
+                      },
+                      "seal-failed": {
+                        "text": "Could not seal the token to the host's key",
+                        "color": "red",
+                        "index": 91
+                      },
+                      "no-tools": {
+                        "text": "The router could not install its tools",
+                        "color": "red",
+                        "index": 10
+                      },
+                      "bad-timeout": {
+                        "text": "The Check's timeout header is wrong",
+                        "color": "orange",
+                        "index": 11
+                      },
+                      "router-died": {
+                        "text": "The router stopped before it decided",
+                        "color": "red",
+                        "index": 12
+                      },
+                      "router-failed": {
+                        "text": "The router's pod failed",
+                        "color": "red",
+                        "index": 13
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 300
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lane"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Checks"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "Checks",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "API server refusals (last hour)",
+      "description": "Writes the API server refused under the Pull Lane's admission policies (pull-agent-only-completes-jobs for an Agent's claim and report, ci-router-only-submits-jobs for the router), from apiserver_validating_admission_policy_check_total. Any refusal means a host's claim or report was thrown away (ArgoCIPullAgentDenied).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 43,
+        "w": 7,
+        "h": 5
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (policy) (increase(apiserver_validating_admission_policy_check_total{policy=~\"pull-agent-only-completes-jobs|ci-router-only-submits-jobs\",enforcement_action=\"deny\"}[1h]))",
+          "legendFormat": "{{policy}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "noValue": "None refused",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "wideLayout": true,
+        "showPercentChange": false
+      },
+      "maxDataPoints": 100
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Where this board's data comes from",
+      "description": "How old each source is. ci-watch reads the cluster every minute and feeds most of the board; the controller serves the Outcome and route counters; the API server's admission counters name refusals. A source that is gone reads \"no data\" and the parts it judges turn grey.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 7,
+        "y": 43,
+        "w": 17,
+        "h": 5
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "time() - max(argo_ci_watch_updated_timestamp_seconds{namespace=\"$namespace\"})",
+          "legendFormat": "ci-watch read",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "time() - max(timestamp(up{job=\"$namespace/argo-ci-workflow-controller\"} == 1))",
+          "legendFormat": "controller scraped",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "C",
+          "expr": "time() - max(timestamp(apiserver_validating_admission_policy_check_total))",
+          "legendFormat": "API server admission counters",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 180
+              },
+              {
+                "color": "red",
+                "value": 600
+              }
+            ]
+          },
+          "unit": "s",
+          "noValue": "no data"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "wideLayout": true,
+        "showPercentChange": false
+      }
+    },
+    {
+      "id": 13,
+      "type": "row",
+      "title": "What changed lately",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 48
+      },
+      "panels": []
+    },
+    {
+      "id": 14,
+      "type": "state-timeline",
+      "title": "Each part's state over time",
+      "description": "When each part of CI was ok, degraded, failing or unseen over the chosen range, so you can see when a lane went red and for how long. Alerts that fired show as marks on the time series panels. Grey means its data was missing or stale.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 49,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci:component_state{namespace=\"$namespace\"}",
+          "legendFormat": "{{component}} {{lane}}{{alertname}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
+              },
+              {
+                "color": "#8e8e8e",
+                "value": 3
+              }
+            ]
+          },
+          "min": 0,
+          "max": 3,
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "ok",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "degraded",
+                  "color": "orange",
+                  "index": 1
+                },
+                "2": {
+                  "text": "failing",
+                  "color": "red",
+                  "index": 2
+                },
+                "3": {
+                  "text": "can't see",
+                  "color": "#8e8e8e",
+                  "index": 3
+                }
+              }
+            }
+          ],
+          "custom": {
+            "fillOpacity": 85,
+            "lineWidth": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showValue": "never",
+        "mergeValues": true,
+        "alignValue": "left",
+        "rowHeight": 0.8,
+        "legend": {
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      }
+    },
+    {
+      "id": 15,
+      "type": "table",
+      "title": "What just happened: the Pull Lane router's decisions",
+      "description": "The last 20 decisions in 2 hours, newest first: when, which Check, which lane, and what happened, in words. From ci-watch, which reads each route step of the vm runs. Retries of one Check with the same result show once, at the newest. Click a run to open it in Argo.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 57,
+        "w": 14,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_pull_decision_timestamp_seconds{namespace=\"$namespace\",lane=~\"$lane\"} * 1000",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true,
+              "service": true,
+              "prometheus": true
+            },
+            "indexByName": {
+              "Value": 0,
+              "result": 1,
+              "lane": 2,
+              "check": 3,
+              "repo": 4,
+              "run": 5
+            },
+            "renameByName": {
+              "Value": "when",
+              "result": "what happened"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No Check was offered to a Pull Lane in 2 hours"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "when"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeFromNow"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "what happened"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "claimed": {
+                        "text": "A host claimed it and ran it",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "no-claim": {
+                        "text": "No host claimed it within 3 minutes",
+                        "color": "red",
+                        "index": 1
+                      },
+                      "refused": {
+                        "text": "The API server would not make the Job",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "no-result": {
+                        "text": "The host sent no result in time",
+                        "color": "orange",
+                        "index": 3
+                      },
+                      "bad-result": {
+                        "text": "The host's result could not be read",
+                        "color": "orange",
+                        "index": 4
+                      },
+                      "no-exit-code": {
+                        "text": "The host's result had no exit code",
+                        "color": "orange",
+                        "index": 5
+                      },
+                      "agent-error": {
+                        "text": "The Agent could not run it",
+                        "color": "orange",
+                        "index": 6
+                      },
+                      "download": {
+                        "text": "The host could not download the source",
+                        "color": "orange",
+                        "index": 7
+                      },
+                      "podman": {
+                        "text": "Podman on the host could not run the image",
+                        "color": "orange",
+                        "index": 8
+                      },
+                      "no-link": {
+                        "text": "No download link (the CI App's token)",
+                        "color": "red",
+                        "index": 9
+                      },
+                      "no-seal-token": {
+                        "text": "No token to seal for the host (the CI App)",
+                        "color": "red",
+                        "index": 90
+                      },
+                      "seal-failed": {
+                        "text": "Could not seal the token to the host's key",
+                        "color": "red",
+                        "index": 91
+                      },
+                      "no-tools": {
+                        "text": "The router could not install its tools",
+                        "color": "red",
+                        "index": 10
+                      },
+                      "bad-timeout": {
+                        "text": "The Check's timeout header is wrong",
+                        "color": "orange",
+                        "index": 11
+                      },
+                      "router-died": {
+                        "text": "The router stopped before it decided",
+                        "color": "red",
+                        "index": 12
+                      },
+                      "router-failed": {
+                        "text": "The router's pod failed",
+                        "color": "red",
+                        "index": 13
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 300
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "when"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lane"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "run"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the run in the Argo UI",
+                    "url": "$(ARGO_UI)/workflows/${namespace}/${__data.fields.run}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "when",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "type": "table",
+      "title": "Argo CI alerts firing",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 14,
+        "y": 57,
+        "w": 10,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "None firing"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byType",
+              "options": "string"
+            },
+            "properties": [
+              {
+                "id": "noValue",
+                "value": " "
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "ALERTS{alertstate=\"firing\",component=\"argo-ci\",namespace=~\"$namespace|\"}",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "description": "Argo CI's alerts firing now. The runbook says what each one means.",
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true,
+              "service": true,
+              "prometheus": true,
+              "Value": true,
+              "alertstate": true,
+              "component": true
+            },
+            "indexByName": {
+              "alertname": 0,
+              "severity": 1
+            }
+          }
+        }
+      ],
+      "id": 16,
+      "links": [
+        {
+          "title": "Open the full dashboard",
+          "url": "/d/argo-ci-now?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "row",
+      "title": "Queues and slots",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 66
+      },
+      "panels": [
+        {
+          "type": "stat",
+          "title": "Runs waiting, per lane",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 67,
+            "w": 12,
+            "h": 7
+          },
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 15
+                  }
+                ]
+              },
+              "color": {
+                "mode": "thresholds"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "A",
+              "expr": "argo_ci_runs{namespace=\"$namespace\",phase=\"Pending\"} - argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Pending\"}",
+              "legendFormat": "Runs"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "B",
+              "expr": "argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Pending\"}",
+              "legendFormat": "VM Runs"
+            }
+          ],
+          "description": "Runs waiting for a run slot, and VM Runs waiting for a VM.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "background",
+            "graphMode": "area",
+            "textMode": "value_and_name"
+          },
+          "id": 18,
+          "links": [
+            {
+              "title": "Open the full dashboard",
+              "url": "/d/argo-ci-now?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+            }
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Oldest wait, per lane",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 67,
+            "w": 12,
+            "h": 7
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 14400
+                  },
+                  {
+                    "color": "red",
+                    "value": 28800
+                  }
+                ]
+              },
+              "color": {
+                "mode": "thresholds"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "A",
+              "expr": "argo_ci_oldest_pending_seconds{namespace=\"$namespace\"}",
+              "legendFormat": "Plain Lane"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "B",
+              "expr": "argo_ci_oldest_vm_pending_seconds{namespace=\"$namespace\"}",
+              "legendFormat": "VM Lane"
+            }
+          ],
+          "description": "How long the oldest Run waiting for a slot (Plain Lane) and the oldest VM Run waiting for a VM (VM Lane) have waited. Alerts fire at 4 hours for a slot and 1 hour for a VM.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "background",
+            "graphMode": "area",
+            "textMode": "value_and_name"
+          },
+          "id": 19,
+          "links": [
+            {
+              "title": "Open the full dashboard",
+              "url": "/d/argo-ci-now?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+            }
+          ]
+        },
+        {
+          "type": "bargauge",
+          "title": "VM, sandbox and repo-ci slots in use",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 74,
+            "w": 12,
+            "h": 7
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              },
+              "color": {
+                "mode": "thresholds"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "A",
+              "expr": "(argo_ci_runs{namespace=\"$namespace\",phase=\"Running\"} - argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Running\"}) / ignoring (phase, key) argo_ci_limit{namespace=\"$namespace\",key=\"repo-ci\"}",
+              "legendFormat": "Run slots"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "B",
+              "expr": "argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Running\"} / ignoring (phase, key) argo_ci_limit{namespace=\"$namespace\",key=\"vm\"}",
+              "legendFormat": "VMs"
+            }
+          ],
+          "description": "Runs holding a run slot, and VM Runs holding a VM, against their limits in ci-limits. Full is normal while there is a Backlog.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "orientation": "horizontal",
+            "displayMode": "gradient"
+          },
+          "id": 20,
+          "links": [
+            {
+              "title": "Open the full dashboard",
+              "url": "/d/argo-ci-now?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Slot holders vs limits",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 74,
+            "w": 12,
+            "h": 7
+          },
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "color": {
+                "mode": "palette-classic"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "A",
+              "expr": "argo_ci_runs{namespace=\"$namespace\",phase=\"Running\"} - argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Running\"}",
+              "legendFormat": "Run slots held"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "B",
+              "expr": "argo_ci_limit{namespace=\"$namespace\",key=\"repo-ci\"}",
+              "legendFormat": "Run slot limit"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "C",
+              "expr": "argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Running\"}",
+              "legendFormat": "VMs held"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "D",
+              "expr": "argo_ci_limit{namespace=\"$namespace\",key=\"vm\"}",
+              "legendFormat": "VM limit"
+            }
+          ],
+          "id": 21,
+          "links": [
+            {
+              "title": "Open the full dashboard",
+              "url": "/d/argo-ci-now?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "row",
+      "title": "Outcomes and the default branch",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 67
+      },
+      "panels": [
+        {
+          "id": 23,
+          "type": "timeseries",
+          "title": "Outcomes per hour",
+          "description": "Attempts each hour, by how they ended.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 68,
+            "w": 12,
+            "h": 8
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "sum by (result) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 1h))",
+              "legendFormat": "{{result}}",
+              "range": true,
+              "instant": false,
+              "format": "time_series",
+              "interval": "1h"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "bars",
+                "stacking": {
+                  "mode": "normal"
+                },
+                "fillOpacity": 80
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "passed"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "green"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "failed"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "red"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "broke"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "orange"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "links": [
+            {
+              "title": "Open the full dashboard",
+              "url": "/d/argo-ci-history?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+            }
+          ]
+        },
+        {
+          "id": 24,
+          "type": "table",
+          "title": "Default branch now",
+          "description": "Each Check's latest Outcome on the default branch. Empty for a Check that hasn't run on the default branch since the controller last restarted. ArgoCIMainRed fires when one stays failed.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 68,
+            "w": 12,
+            "h": 8
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "label_replace(argo_workflows_ci_latest_default_outcome{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}, \"run_prefix\", \"ci-$1-$2-\", \"repo\", \"([^/]+)/(.+)\")",
+              "legendFormat": "",
+              "range": false,
+              "instant": true,
+              "format": "table"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true,
+                  "__name__": true,
+                  "job": true,
+                  "instance": true,
+                  "pod": true,
+                  "container": true,
+                  "endpoint": true,
+                  "namespace": true
+                },
+                "renameByName": {
+                  "Value": "latest"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "text": "passed",
+                      "color": "green"
+                    },
+                    "1": {
+                      "text": "failed",
+                      "color": "red"
+                    },
+                    "2": {
+                      "text": "broke",
+                      "color": "orange"
+                    }
+                  }
+                }
+              ]
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "latest"
+                },
+                "properties": [
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "type": "color-background"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "run_prefix"
+                },
+                "properties": [
+                  {
+                    "id": "custom.hidden",
+                    "value": true
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "repo"
+                },
+                "properties": [
+                  {
+                    "id": "links",
+                    "value": [
+                      {
+                        "title": "Its Runs in the Argo UI",
+                        "url": "$(ARGO_UI)/workflows/${namespace}?Prefix=${__data.fields.run_prefix}",
+                        "targetBlank": true
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "links": [
+            {
+              "title": "Open the full dashboard",
+              "url": "/d/argo-ci-history?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+            }
+          ]
+        },
+        {
+          "id": 30,
+          "type": "stat",
+          "title": "Checks that passed (last 7 days)",
+          "description": "Share of finished Check attempts that passed (passed out of passed, failed and broke; Stopped is left out), last 7 days.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 76,
+            "w": 6,
+            "h": 4
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 1,
+              "noValue": "no data yet",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "yellow",
+                    "value": 0.85
+                  },
+                  {
+                    "color": "green",
+                    "value": 0.95
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value",
+            "justifyMode": "center"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "(sum(increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",result=\"passed\"}[7d])) or vector(0)) / sum(increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",result=~\"passed|failed|broke\"}[7d]))",
+              "instant": true,
+              "range": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "row",
+      "title": "What the hosts report about themselves",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 68
+      },
+      "panels": [
+        {
+          "id": 26,
+          "type": "stat",
+          "title": "Hosts' Agents: last poll (pushed by the host)",
+          "description": "How long since the Agent last asked its Lane for Runs, looking back a day. This is what the hosts say about themselves, pushed through the Intake; the lane tables above are what the cluster saw. No data here means no host pushes, not that nothing happens.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 69,
+            "w": 6,
+            "h": 4
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 300
+                  },
+                  {
+                    "color": "red",
+                    "value": 900
+                  }
+                ]
+              },
+              "color": {
+                "mode": "thresholds"
+              },
+              "noValue": "Can't see: no host pushes its metrics"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "value",
+            "graphMode": "none"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "A",
+              "expr": "time() - max(max_over_time(timestamp(ci_agent_polls_total)[1d:1m]))",
+              "legendFormat": ""
+            }
+          ],
+          "links": [
+            {
+              "title": "Open the full dashboard",
+              "url": "/d/argo-ci-host?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+            }
+          ]
+        },
+        {
+          "id": 27,
+          "type": "stat",
+          "title": "Hosts' PBS Guard, 1 = paused (pushed by the host)",
+          "description": "1 while the PBS Guard holds the Agent back from claiming Runs. This is what the hosts say about themselves, pushed through the Intake; the lane tables above are what the cluster saw. No data here means no host pushes, not that nothing happens.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 6,
+            "y": 69,
+            "w": 6,
+            "h": 4
+          },
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              },
+              "color": {
+                "mode": "thresholds"
+              },
+              "noValue": "Can't see: no host pushes its metrics"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "value",
+            "graphMode": "none"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "A",
+              "expr": "max(ci_agent_guard_paused)",
+              "legendFormat": ""
+            }
+          ],
+          "links": [
+            {
+              "title": "Open the full dashboard",
+              "url": "/d/argo-ci-host?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+            }
+          ]
+        },
+        {
+          "id": 28,
+          "type": "timeseries",
+          "title": "Hosts' Agents: backlog, active, claims (pushed by the host)",
+          "description": "Runs waiting in each Lane's Backlog as the Agent saw it, and Runs executing on the host. This is what the hosts say about themselves, pushed through the Intake; the lane tables above are what the cluster saw. No data here means no host pushes, not that nothing happens.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 69,
+            "w": 12,
+            "h": 8
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "spanNulls": false
+              },
+              "noValue": "Can't see: no host pushes its metrics"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            },
+            "tooltip": {
+              "mode": "multi"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "A",
+              "expr": "sum by (lane) (ci_agent_backlog_runs)",
+              "legendFormat": "backlog {{lane}}"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "B",
+              "expr": "sum by (lane) (ci_agent_active_runs)",
+              "legendFormat": "running {{lane}}"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "refId": "C",
+              "expr": "sum by (lane) (increase(ci_agent_claimed_runs_total[10m]))",
+              "legendFormat": "claimed (10m) {{lane}}"
+            }
+          ],
+          "links": [
+            {
+              "title": "Open the full dashboard",
+              "url": "/d/argo-ci-host?${__url_time_range}&var-datasource=${datasource}&var-namespace=${namespace}"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

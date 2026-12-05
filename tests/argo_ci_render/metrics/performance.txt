@@ -1,0 +1,18 @@
+# Metric names the CI performance loop adds (spec #356, ticket #374). Their
+# names are fixed here so the Engine streams that serve them and the
+# dashboards that read them can be built in parallel. Labels on all of them
+# are bounded: repo, Check, Lane and `install` (never a PR, commit or Run
+# name). When a stream serves one from ci-watch.sh or a template, delete its
+# line here.
+
+# CPU seconds a Check's pods were throttled, and the most memory they used.
+argo_ci_check_cpu_throttled_seconds
+argo_ci_check_memory_peak_bytes
+
+# Recorded every 5 minutes by observability/rules/performance.yaml's
+# argo-ci-speed group (CI speed 22, #939) for the Performance board's top row.
+argo_ci:push_to_answer_seconds:p50_7d
+argo_ci:push_to_answer_seconds:p95_7d
+argo_ci:time_to_start_seconds:p50_7d
+argo_ci:broke_share:7d
+argo_ci:speed_target_ratio:7d

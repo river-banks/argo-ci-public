@@ -1,0 +1,3118 @@
+# A commit's vm and sandbox checks, in a run of their own: started by its
+# repo-ci run (repo-ci.yaml, create-vm-run) once the plain checks are done,
+# never by the poller or the PR. Named <repo-ci run>-vm, with the same
+# labels, plus argo-ci/parent.
+#
+# Its sandbox checks run side by side, each taking a place in the Sandbox
+# Lane (ci-limits/sandbox, across all runs) for its whole check, beside its
+# vm checks (docs/sandbox-lane.md). Like a vm check, one waiting for its
+# place holds nothing.
+#
+# The run does its checks one after another, each in a VM of its own, and
+# takes the VM (ci-limits/vm) for each check, not for its whole life: a
+# commit with many vm checks (an Install may have a dozen) took the VM for two hours
+# while a priority run waited (16 Oct). Between two checks the VM goes to
+# the waiting run with the highest priority, then the oldest; a run waiting
+# for it holds nothing: no repo-ci slot, no volume (vm checks get the source
+# as a download link, not from the clone), no pod.
+#
+# It marks its checks pending with its own link, reports each, and at the
+# end sums up argo-ci/all for the commit from its parent's statuses and its
+# own (github's finish in repo-ci.yaml).
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: repo-ci-vm
+  namespace: $(CI_NAMESPACE)
+spec:
+  entrypoint: vm-checks
+  onExit: on-exit
+  # Time to Feedback (GLOSSARY.md) of this Run: seconds from the Run starting
+  # (the controller's startedAt, so a Run waiting for a slot is not counted:
+  # that wait is Time to Start's) to its result, whatever the result. The Run is one Lane's: repo-ci's is the
+  # plain Lane's, and the Sandbox and VM Checks have a Run of their own
+  # (repo-ci-vm.yaml). The `install` label says which Install it came from.
+  metrics:
+    prometheus:
+      - name: ci_time_to_feedback_seconds
+        help: "Seconds from an Argo CI Run being made to its result."
+        labels:
+          - {key: repo, value: "{{workflow.parameters.repo}}"}
+          - {key: lane, value: vm}
+          - {key: install, value: "$(INSTALL_NAME)"}
+        histogram:
+          buckets: [30, 60, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 7200, 14400, 28800, 86400]
+          value: "{{workflow.duration}}"
+  serviceAccountName: ci-runner
+  arguments:
+    parameters:
+      # The same names as repo-ci's: the github template reads them.
+      - name: repo # owner/name
+      - name: sha # the commit the statuses go on
+      - name: ref # pull/<n> or the branch name; for the Argo UI and publish's tag
+      - name: tested # the commit the checks run on (repo-ci's clone)
+      # The PR's base commit (tested's first parent), the Checks'
+      # CI_BASE_SHA; empty on a branch, and for a run made by a repo-ci from
+      # before it.
+      - name: base
+        value: ""
+      - name: checks # the JSON list of vm checks from repo-ci's clone
+      # The JSON list of sandbox checks from repo-ci's clone. Empty for a
+      # run made by a repo-ci from before the Sandbox Lane.
+      - name: sandbox
+        value: "[]"
+      # The JSON list of vm checks that make images (their publish header),
+      # from repo-ci's clone; they are not in checks. Empty for a run made
+      # by a repo-ci from before publish.
+      - name: publish
+        value: "[]"
+      - name: parent # the repo-ci run's status link
+      # repo-ci's only: the Checks the direct route's pull host left to the
+      # cluster. Set, finish leaves argo-ci/all to the pull host.
+      - name: only
+        value: ""
+      # The Run Record Attempt of this commit's Checks (ADR 0018), and when
+      # the repo-ci run that handed them over was made (epoch seconds):
+      # repo-ci's create-vm-run sets both, and every step here works out the
+      # same Attempt as its parent's.
+      - name: attempt
+        value: ""
+      - name: parent-created
+        value: ""
+      # How many times a vm check is offered to a Pull Lane host
+      # (routed-vm-check): the Overlay's vm-reoffer-cap, which repo-ci hands
+      # over; 3 for a run made by a repo-ci from before it did.
+      - name: vm-reoffer-cap
+        value: "3"
+      # How long, in seconds from a Check's first offer, it is offered again
+      # past vm-reoffer-cap while the host's Agent is busy (holds claimed
+      # Jobs) rather than gone (routed-vm-second-offer, #1271): the
+      # Overlay's vm-busy-wait-seconds, which repo-ci hands over; 0 (stop at
+      # the cap, as before) for a run made by a repo-ci from before it did.
+      - name: vm-busy-wait-seconds
+        value: "0"
+      # The repo's share bucket (limits.yaml, "Shares"): repo-ci hands over
+      # its own. Its routed checks take route.<share> as well as route, so
+      # one repo can't hold every route slot. "default" for a run made by a
+      # repo-ci from before shares.
+      - name: share
+        value: default
+      # "1" when the repo-ci run that made this one already marked its
+      # Checks pending (its clone, #969): then this run's pending step makes
+      # no pod. Its finish closes its own Checks by name, whichever run's
+      # link they carry. Empty for a run made by a repo-ci from before.
+      - name: pending-posted
+        value: ""
+  # Waiting for a VM between checks counts here, so this is a day: a check
+  # can't hang (run-vm has its own deadline, and ci-janitor stops a run
+  # whose newest step started five hours ago and that waits for nothing).
+  activeDeadlineSeconds: 86400
+  # No pod limit for the run: its sandbox checks go side by side. Its vm
+  # checks still go one at a time, so one VM: each vm-check takes this
+  # run's own mutex for its whole check.
+  # As repo-ci: keep a passed run 2 hours and any other a day, and only the
+  # pods that failed. Passed vm runs are the biggest the controller holds
+  # (80 of them were 28.2 MiB on 23 Nov 2026).
+  ttlStrategy:
+    secondsAfterSuccess: 7200
+    # Failed, Error (which Argo doesn't count as failed) and stopped runs.
+    secondsAfterCompletion: 86400
+  podGC:
+    strategy: OnPodSuccess
+    labelSelector:
+      matchExpressions:
+        - key: argo-ci/keep-logs
+          operator: DoesNotExist
+  volumes:
+    - name: github-app
+      secret:
+        secretName: ci-github-app
+        defaultMode: 0400
+    - name: ci-scripts
+      configMap:
+        name: ci-scripts
+    - name: ci-checks
+      configMap:
+        name: ci-checks
+    - name: ci-flaky
+      configMap:
+        name: ci-flaky
+        optional: true
+    # Per pod: a vm check's source, home and temp files. The check and its
+    # Docker both mount it at /ci, so `docker run -v /ci/...` works.
+    - name: ci
+      emptyDir:
+        sizeLimit: 4Gi
+    # The push credential for the Overlay's publish-registry, a Docker
+    # config Secret (publish-secret). Only the publish step mounts it.
+    # Optional, so an Install without it fails only the checks that
+    # publish, with a clear reason.
+    - name: publish-push
+      secret:
+        secretName: $(PUBLISH_SECRET)
+        optional: true
+        defaultMode: 0400
+        items:
+          - key: .dockerconfigjson
+            path: config.json
+    # The release step's App key, a file in memory only (release).
+    - name: release-app
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Mi
+    - name: docker-data
+      emptyDir:
+        # The docker sidecar's ext4 disk image is 18G; keep it under this.
+        sizeLimit: 20Gi
+  podMetadata:
+    labels:
+      app.kubernetes.io/part-of: argo-ci
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+
+  # Argo's own helper containers in every pod of this run (init copies
+  # argoexec in, wait collects outputs) ask 20m CPU each, not the
+  # controller's executor default of 100m. That default lives in the
+  # Helm-only controller ConfigMap, so Git sets it here instead. Pods in
+  # argo-ci used at most 0.02 cores in total over 7 days, and the 2 x 100m
+  # was most of what a check pod asked: 8 check pods could not schedule on
+  # 24 Nov 2026 for "Insufficient cpu" with the nodes' requests near full.
+  # The LimitRange's 200m limit still lets them burst. A template's own
+  # podSpecPatch goes on after this one, so pull-lane-router's route (10m)
+  # wins. Kubernetes merges these by container name, so a pod with no wait
+  # container (a resource template) gets a bare one with no image: such a
+  # template deletes it in its own podSpecPatch (render rule
+  # pods-inside-quota).
+  podSpecPatch: '{"initContainers": [{"name": "init", "resources": {"requests": {"cpu": "20m", "memory": "64Mi"}}}], "containers": [{"name": "wait", "resources": {"requests": {"cpu": "20m", "memory": "64Mi"}}}]}'
+
+  templates:
+    # Marks the checks pending with this run's link (unless its parent's
+    # clone already did: pending-posted), then runs the sandbox checks side
+    # by side and the vm checks one at a time, both at once. A check that
+    # couldn't run doesn't stop the others; on-exit marks it "error".
+    - name: vm-checks
+      steps:
+        - - name: pending
+            when: "'{{workflow.parameters.pending-posted}}' == ''"
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: vm-pending
+                - name: checks
+                  value: "{{workflow.parameters.checks}}"
+                - name: sandbox
+                  value: "{{workflow.parameters.sandbox}}"
+                - name: publish
+                  value: "{{workflow.parameters.publish}}"
+        - - name: sandbox
+            template: sandbox-check
+            withParam: "{{workflow.parameters.sandbox}}"
+            when: "'{{item.runon}}' == ''"
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{item.name}}"
+                - name: file
+                  value: "{{item.file}}"
+                - name: fetch
+                  value: "{{item.fetch}}"
+                - name: image
+                  value: "{{item.image}}"
+                - name: services
+                  value: "{{item.services}}"
+                - name: group
+                  value: "{{item.group}}"
+                - name: shard
+                  value: "{{item.shard}}"
+                - name: shards
+                  value: "{{item.shards}}"
+          - name: check
+            template: vm-check
+            withParam: "{{workflow.parameters.checks}}"
+            when: "'{{item.runon}}' == ''"
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{item.name}}"
+                - name: file
+                  value: "{{item.file}}"
+                - name: fetch
+                  value: "{{item.fetch}}"
+          # The vm checks that make images. They take the same VM turns and
+          # this run's mutex as the others, so they never overlap them.
+          - name: publish-check
+            template: vm-publish-check
+            withParam: "{{workflow.parameters.publish}}"
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{item.name}}"
+                - name: file
+                  value: "{{item.file}}"
+                - name: fetch
+                  value: "{{item.fetch}}"
+                - name: publish
+                  value: "{{item.publish}}"
+                - name: release
+                  value: "{{item.release}}"
+                - name: release_secret
+                  value: "{{item.release_secret}}"
+                - name: release_repo
+                  value: "{{item.release_repo}}"
+                - name: release_image
+                  value: "{{item.release_image}}"
+                - name: release_lock
+                  value: "{{item.release_lock}}"
+          # Every check this run offers to a Pull Lane host, at most
+          # routed-checks' parallelism of the sandbox checks and
+          # routed-vm-checks' of the vm checks at once (the per-run caps).
+          - name: offered
+            template: routed-checks
+          - name: offered-vm
+            template: routed-vm-checks
+
+    # Always runs. Closes this run's checks still pending as "error", then
+    # sets argo-ci/all from the parent run's statuses and this run's.
+    - name: on-exit
+      steps:
+        - - name: finish
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: finish
+                - name: run
+                  value: "{{workflow.status}}"
+                - name: failures
+                  value: "{{workflow.failures}}"
+                - name: labels
+                  value: "{{workflow.labels}}"
+                - name: annotations
+                  value: "{{workflow.annotations}}"
+                - name: checks
+                  value: "{{workflow.parameters.checks}}"
+                - name: sandbox
+                  value: "{{workflow.parameters.sandbox}}"
+                - name: publish
+                  value: "{{workflow.parameters.publish}}"
+                - name: parent
+                  value: "{{workflow.parameters.parent}}"
+                # A run of only some Checks (only): argo-ci/all is the pull
+                # host's, so finish leaves it, as for a handed-off run.
+                - name: handoff
+                  value: "{{=workflow.parameters.only == '' ? '' : 'direct-route'}}"
+
+    # One vm check: its download (source), the VM, the report. If the VM
+    # can't start, or can't download or revoke its token, the whole check
+    # runs again with a new one. A check that ran and failed is a result,
+    # not a retry, and so is one that ran too long (run-vm). The check holds the VM (ci-limits/vm, at most that many
+    # checks at once across all runs, by the run's priority, then age) from
+    # its source step to its report, so no other check takes it between
+    # its pods. This run's own mutex keeps its checks from overlapping.
+    # Parallelism alone doesn't: it counts pods, so between a check's pods
+    # (source, then run-vm, or a retry) the next check's source could start,
+    # and its link could expire while it waited for the VM. Only this run's
+    # checks wait on the mutex.
+    - name: vm-check
+      retryStrategy:
+        limit: 1
+        retryPolicy: Always
+      synchronization:
+        semaphores:
+          - configMapKeyRef:
+              name: ci-limits
+              key: vm
+        mutexes:
+          - name: "{{workflow.name}}-vm"
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+      steps:
+        # Asks GitHub whether this run's commit is still the head, now that
+        # the check has waited its turn for the VM. A newer commit makes the
+        # whole check pointless: no VM work, and the Status says so.
+        - - name: gate
+            template: stale-gate
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+        - - name: source
+            when: "'{{steps.gate.outputs.parameters.stale}}' == ''"
+            template: source
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: tested
+                  value: "{{workflow.parameters.tested}}"
+        - - name: run
+            when: "'{{steps.gate.outputs.parameters.stale}}' == ''"
+            template: run-vm
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: urls
+                  value: "{{steps.source.outputs.parameters.urls}}"
+                - name: secret
+                  value: "{{steps.source.outputs.parameters.secret}}"
+                - name: minted
+                  value: "{{steps.source.outputs.parameters.minted}}"
+                - name: timeout
+                  value: "{{steps.source.outputs.parameters.timeout}}"
+                - name: deadline
+                  value: "{{steps.source.outputs.parameters.deadline}}"
+        # A report that still fails after the github template's own retries
+        # doesn't fail the check: that would run the whole check, VM and
+        # all, again. The check's status then stays pending, and the vm
+        # run's finish closes it.
+        - - name: report
+            when: "'{{steps.gate.outputs.parameters.stale}}' == ''"
+            continueOn:
+              failed: true
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: rc
+                  value: "{{steps.run.outputs.parameters.rc}}"
+                - name: why
+                  value: "{{steps.run.outputs.parameters.why}}"
+                - name: phases
+                  value: "{{steps.run.outputs.parameters.phases}}"
+                - name: lane
+                  value: vm
+                - name: check-seconds
+                  value: "{{steps.run.outputs.parameters.phase_check}}"
+          # The same for a check the gate stopped: no exit code, and the
+          # newer commit as the reason (the github template's report).
+          - name: report-stale
+            when: "'{{steps.gate.outputs.parameters.stale}}' != ''"
+            continueOn:
+              failed: true
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: why
+                  value: "superseded by {{steps.gate.outputs.parameters.stale}}"
+
+    # How to download the tested commit (repo-ci's clone picks it) and each
+    # "fetch" repo (owner/repo@ref:dir), one line each. Reads no PR files.
+    #
+    # "dir url token": the API's tarball URL and a token that can only read
+    # that one repo, for a VM and a sandbox alike. A codeload link lasts
+    # about five minutes, and the pod that uses it can start much later: a
+    # VM pod can take five minutes or more (17 Oct 2026: media's
+    # link expired before its VM used it, and the retry ran out of time),
+    # and a sandbox pod can wait as long for CPU on the sandbox nodes
+    # (17 Oct 2026: a sandbox check waited 42 minutes, then got 404). So
+    # the pod gets a credential that lasts the hour, and revokes it itself
+    # once downloaded, before the Check runs (run-vm, run-sandbox). The
+    # lines go in a Secret of this pod's name (output secret), never in the
+    # run: everyone who can sign in to the Argo UI can read a run's
+    # parameters. The Secret belongs to the run, so Kubernetes deletes it
+    # with the run. If it can't be made, or with the stopgap token instead
+    # of the App (which no one may revoke), the pod gets "dir link" lines
+    # in urls: one-time codeload links.
+    #
+    # It runs as ci-source, whose only right is to create Secrets here: it
+    # can't read them back.
+    #
+    # Also when the links were made (minted, epoch seconds) and the Check's
+    # time: timeout, from its "# argo-ci timeout:" header, and the pod's
+    # deadline, timeout plus 15 minutes to start the VM and Docker (a
+    # sandbox: 40 minutes if no header, plus 5 to start the pod). A VM
+    # pod's deadline counts from its start, which is after minted, so run-vm
+    # can stop the Check itself before the deadline does.
+    - name: source
+      # CI's own small step (status post, clone, hand-off): it takes the control
+      # class so a short-handed cluster does not leave a Run Pending with no
+      # check started (8 Nov 2026). Empty where an Overlay sets none.
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      serviceAccountName: ci-source
+      inputs:
+        parameters:
+          - name: name
+          # The check's file: its `# argo-ci timeout:` header sets the time.
+          - name: file
+          - name: fetch
+          - name: tested
+          # The Lane whose attempt this is, for the metrics: vm or sandbox.
+          - name: lane
+            value: vm
+      outputs:
+        parameters:
+          - name: urls
+            valueFrom:
+              path: /tmp/urls
+          - name: secret
+            valueFrom:
+              path: /tmp/secret
+          - name: minted
+            valueFrom:
+              path: /tmp/minted
+          - name: timeout
+            valueFrom:
+              path: /tmp/timeout
+          - name: deadline
+            valueFrom:
+              path: /tmp/deadline
+      # If this fails, the attempt ends before run-vm or run-sandbox, so it is this
+      # attempt's Outcome: broke, or stopped in a Run being stopped (the same
+      # metrics as run-vm's).
+      metrics:
+        prometheus:
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: broke}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == ''"
+            counter:
+              value: "1"
+          # The same, in a Run being stopped (the poller's supersede labels it
+          # argo-ci/stopped): ended on purpose, not CI broke.
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: stopped}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' != ''"
+            counter:
+              value: "1"
+          - name: ci_latest_default_outcome
+            help: "Latest default-branch Outcome of an Argo CI Check: 0 passed, 1 failed, 2 broke."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == '' && '{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}' == 'default'"
+            gauge:
+              realtime: false
+              value: "2"
+      script:
+        image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        command: [sh]
+        env:
+          - name: REPO
+            value: "{{workflow.parameters.repo}}"
+          - name: TESTED
+            value: "{{inputs.parameters.tested}}"
+          - name: FETCH
+            value: "{{inputs.parameters.fetch}}"
+          - name: FILE
+            value: "{{inputs.parameters.file}}"
+          - name: LANE
+            value: "{{inputs.parameters.lane}}"
+          - name: POD
+            value: "{{pod.name}}"
+          - name: RUN
+            value: "{{workflow.name}}"
+          - name: RUN_UID
+            value: "{{workflow.uid}}"
+        volumeMounts:
+          - name: github-app
+            mountPath: /github-app
+            readOnly: true
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+          - name: ci-checks
+            mountPath: /ci-checks
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        source: |
+          set -eu
+          . /ci-scripts/github.sh
+          if [ "$LANE" = sandbox ]; then
+            minutes=$(timeout_minutes "/ci-checks/$FILE" 40)
+            echo $((minutes * 60 + 300)) >/tmp/deadline
+          else
+            minutes=$(timeout_minutes "/ci-checks/$FILE")
+            echo $((minutes * 60 + 900)) >/tmp/deadline
+          fi
+          echo $((minutes * 60)) >/tmp/timeout
+          revocable='' kind=link
+          if [ -s /github-app/app-id ] && [ -s /github-app/private-key ]; then
+            revocable=1 kind=token
+          fi
+          # how DIR REPO REF: that DIR's line.
+          how() {
+            TOKEN=$(repo_token "$2")
+            if [ -n "$revocable" ]; then
+              printf '%s %s/repos/%s/tarball/%s %s\n' "$1" "$API" "$2" "$3" "$TOKEN"
+            else
+              url=$(archive_url "$2" "$3")
+              printf '%s %s\n' "$1" "$url"
+            fi
+          }
+          lines() {
+            how src "$REPO" "$TESTED"
+            for f in $FETCH; do
+              repo=${f%%@*}
+              rest=${f#*@}
+              ref=${rest%%:*}
+              dir=${rest#*:}
+              case "$dir" in "" | src | *[!a-z0-9._-]* | .*) echo "bad fetch dir: $f" >&2; return 1 ;; esac
+              how "$dir" "$repo" "$ref"
+              echo "$kind for $repo@$ref into /ci/$dir" >&2
+            done
+          }
+          sa=/var/run/secrets/kubernetes.io/serviceaccount
+          # The Secret, owned by the run. Its body goes on stdin, not the
+          # command line.
+          make_secret() {
+            jq -n --arg n "$POD-src" --arg run "$RUN" --arg uid "$RUN_UID" --rawfile u /tmp/lines '{
+              apiVersion: "v1", kind: "Secret", type: "Opaque",
+              metadata: {name: $n, labels: {"app.kubernetes.io/part-of": "argo-ci"},
+                ownerReferences: [{apiVersion: "argoproj.io/v1alpha1", kind: "Workflow", name: $run, uid: $uid}]},
+              stringData: {urls: $u}}' \
+              | curl -fsS --max-time 30 --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" \
+                  -H "Content-Type: application/json" --data-binary @- \
+                  "https://kubernetes.default.svc/api/v1/namespaces/$(cat "$sa/namespace")/secrets" >/dev/null
+          }
+          echo "$POD-src" >/tmp/secret
+          : >/tmp/urls
+          lines >/tmp/lines
+          if [ -n "$revocable" ]; then
+            if make_secret; then
+              echo "tokens in Secret $POD-src"
+            else
+              # The check still runs, as before this Secret: with links.
+              echo "couldn't make Secret $POD-src; the check gets links instead" >&2
+              while read -r _ _ t; do
+                curl -sS -o /dev/null --max-time 30 -X DELETE -H "Authorization: Bearer $t" \
+                  -H "Accept: application/vnd.github+json" "$API/installation/token" || true
+              done </tmp/lines
+              revocable='' kind=link
+              lines >/tmp/urls
+            fi
+          else
+            cp /tmp/lines /tmp/urls
+          fi
+          rm -f /tmp/lines
+          date +%s >/tmp/minted
+
+
+    # The checks that run the PR's code: a throwaway VM (its own kernel)
+    # with a privileged Docker inside it, like a GitHub-hosted runner. Root
+    # here is root in the VM, not on the node. Nothing secret is in the pod:
+    # no App key, no clone volume, no ServiceAccount token in the check.
+    #
+    # The VM itself comes from components/vm-lane, which an Overlay turns
+    # on (docs/vm-lane.md): it adds the RuntimeClass (podSpecPatch, the
+    # Overlay's vm-runtime-class), whose own scheduling picks the VM nodes,
+    # makes the docker sidecar privileged, and brings the guard
+    # (admission.yaml there). Without it this template runs nothing
+    # privileged, and the VM Lane is off. $(VM_PREPARE) below is the
+    # Overlay's vm-prepare: shell lines run after the download and before
+    # the Check, empty by default.
+    - name: run-vm
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: urls
+          # vm-publish-check only: its registry (CI_REGISTRY, which only a
+          # publishing check's VM gets), and "true" to let this pod reach
+          # it (components/cilium, netpol-ci-registry).
+          - name: registry
+            default: ""
+          - name: registry-client
+            default: "false"
+          # From source: the Secret with its token lines, when it made
+          # them, and the Check's time and the pod's deadline, in seconds.
+          - name: secret
+          - name: minted
+          - name: timeout
+          - name: deadline
+      outputs:
+        parameters:
+          # Empty if the check never got to write it (the metrics' when below).
+          - name: rc
+            valueFrom:
+              path: /tmp/rc
+              default: ""
+          - name: why
+            valueFrom:
+              path: /tmp/why
+              default: ""
+          # A failed check's last 60 lines, kept in the run (Argo UI, the
+          # step's outputs) for its day. The pod's log is gone: the VM keeps
+          # none after exit, and podGC deletes the pod, which "succeeded".
+          - name: log
+            valueFrom:
+              path: /tmp/log
+              default: ""
+          # A publishing check's "<project>/<name> <digest>" lines.
+          - name: digests
+            valueFrom:
+              path: /tmp/digests
+              default: ""
+          # Seconds from the commit's first Run's creation to this pod starting (the
+          # metrics' ci_time_to_start_seconds below); empty if it never did.
+          - name: time-to-start
+            valueFrom:
+              path: /tmp/time-to-start
+              default: ""
+          # The Check's moment (baseline, fast or gate) and the seconds from
+          # the commit's first Run's creation to this attempt's result (the metrics'
+          # ci_check_feedback_seconds below); empty if the pod never got there.
+          - name: moment
+            valueFrom:
+              path: /tmp/moment
+              default: ""
+          - name: feedback
+            valueFrom:
+              path: /tmp/feedback
+              default: ""
+          # Phase times in seconds (#402), empty for a phase the pod never
+          # reached (the metrics' when below); phases is the Status text.
+          - name: phase_scheduled
+            valueFrom:
+              path: /tmp/phase-scheduled
+              default: ""
+          - name: phase_vm
+            valueFrom:
+              path: /tmp/phase-vm
+              default: ""
+          - name: phase_download
+            valueFrom:
+              path: /tmp/phase-download
+              default: ""
+          - name: phase_docker
+            valueFrom:
+              path: /tmp/phase-docker
+              default: ""
+          - name: phase_check
+            valueFrom:
+              path: /tmp/phase-check
+              default: ""
+          - name: phases
+            valueFrom:
+              path: /tmp/phases
+              default: ""
+      activeDeadlineSeconds: "{{inputs.parameters.deadline}}"
+      # This attempt's Outcome, as run-plain's in repo-ci.yaml: the same
+      # metrics, lane vm. Each try of vm-check is an attempt of its own; one
+      # that ends in source records broke there.
+      metrics:
+        prometheus:
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: passed}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' == '0'"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: failed}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' != '0'"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: broke}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == ''"
+            counter:
+              value: "1"
+          # The same, in a Run being stopped (the poller's supersede labels it
+          # argo-ci/stopped): ended on purpose, not CI broke.
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: stopped}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' != ''"
+            counter:
+              value: "1"
+          # Time to Start (GLOSSARY.md): seconds from the commit's first Run's
+          # creation to this attempt's pod starting, which the pod wrote
+          # itself (RUN_CREATED, below). Empty if the pod never started, so a
+          # broken attempt records none.
+          - name: ci_time_to_start_seconds
+            help: "Seconds from an Argo CI Run being made to a Check attempt starting."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.time-to-start}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400]
+              value: "{{outputs.parameters.time-to-start}}"
+          # Time to feedback of one Check attempt, by its moment (#548): the commit's
+          # first Run's creation to this attempt's result. Empty if the pod never got there.
+          - name: ci_check_feedback_seconds
+            help: "Seconds from an Argo CI Run being made to a Check attempt's result, by the Check's moment."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: moment, value: "{{outputs.parameters.moment}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.feedback}}' != ''"
+            histogram:
+              buckets: [30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 7200]
+              value: "{{outputs.parameters.feedback}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: phase, value: scheduled}
+            when: "'{{outputs.parameters.phase_scheduled}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_scheduled}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: phase, value: vm}
+            when: "'{{outputs.parameters.phase_vm}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_vm}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: phase, value: download}
+            when: "'{{outputs.parameters.phase_download}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_download}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: phase, value: docker}
+            when: "'{{outputs.parameters.phase_docker}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_docker}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: phase, value: check}
+            when: "'{{outputs.parameters.phase_check}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_check}}"
+          - name: ci_outcome_duration_seconds
+            help: "How long each attempt of an Argo CI Check took."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+            histogram:
+              buckets: [30, 60, 120, 300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200]
+              value: "{{duration}}"
+          - name: ci_latest_default_outcome
+            help: "Latest default-branch Outcome of an Argo CI Check: 0 passed, 1 failed, 2 broke."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' == '0' && '{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}' == 'default'"
+            gauge:
+              realtime: false
+              value: "0"
+          - name: ci_latest_default_outcome
+            help: "Latest default-branch Outcome of an Argo CI Check: 0 passed, 1 failed, 2 broke."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' != '0' && '{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}' == 'default'"
+            gauge:
+              realtime: false
+              value: "1"
+          - name: ci_latest_default_outcome
+            help: "Latest default-branch Outcome of an Argo CI Check: 0 passed, 1 failed, 2 broke."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == '' && '{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}' == 'default'"
+            gauge:
+              realtime: false
+              value: "2"
+      automountServiceAccountToken: false
+      executor:
+        serviceAccountName: ci-runner
+      # One VM per VM node: a VM can use about 4.4Gi (its limits and
+      # the VM's own), more than a node has spare for two. If no node is free the
+      # pod waits in Pending; keep ci-limits/vm at most the VM nodes.
+      metadata:
+        labels:
+          argo-ci/vm: "true"
+          argo-ci/registry-client: "{{inputs.parameters.registry-client}}"
+          argo-ci/repo: "{{=sprig.trimAll('-_.', sprig.trunc(63, sprig.replace('/', '_', workflow.parameters.repo)))}}"
+          argo-ci/check: "{{=sprig.trimAll('-_.', sprig.trunc(63, inputs.parameters.name))}}"
+          argo-ci/lane: vm
+        # Names the Check on the pod, which a label could not do for any
+        # name; the janitor's quarantine (janitor/janitor.sh, rule 2b)
+        # keys on it.
+        annotations:
+          argo-ci/check: "{{inputs.parameters.name}}"
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  argo-ci/vm: "true"
+      container:
+        image: docker.io/library/docker:28.5.1-cli@sha256:9190b0613792e658a7783cf14b2d5ace5941bb68ede7276922ea36ee457d76ad
+        command: [sh, -c]
+        args:
+          - |
+            set -eu -o pipefail
+            # Only a failed check fills why, and a passing one only its case-seconds lines in log (check-result.sh in
+            # ci-scripts). Empty files stop Argo
+            # logging "cannot save parameter" for every passing check.
+            : >/tmp/why
+            : >/tmp/log
+            : >/tmp/phases
+            . /ci-scripts/phases.sh
+            # Phase times (#402): the wait before the VM booted, the VM's
+            # boot (its uptime), the download, Docker's start (VM_PREPARE
+            # and the wait until it answers), the check. The summary is
+            # written on any exit, so a failed download or a Docker that
+            # never started still shows the phases that ran.
+            # Token lines (SOURCE, from source's Secret: "dir url token") are
+            # the API's tarball URL and a token that reads only that repo;
+            # curl doesn't send it on to the codeload host GitHub redirects
+            # to. They go on disk first, and every way out of this script
+            # revokes the ones still there (INV-K2): a failed link download
+            # or apk add (set -e) exits before the download below, and its
+            # tokens would otherwise live out GitHub's hour in the Secret.
+            # revoke: DELETE every token on disk, then forget them. 401:
+            # already revoked (a retried DELETE whose 204 was lost). Any
+            # other answer clears ok, so the attempt stops: the Check never
+            # runs beside a live token (INV-K1). The image has no curl
+            # (and busybox wget can't send DELETE), so revoke uses a static
+            # curl fetched below, before the links and apk add, from GitHub
+            # like crane and checked against its sha256: a package mirror
+            # that can't be reached no longer leaves the tokens live (#47).
+            # Without it (its download failed), revoke installs curl alone.
+            printf '%s\n' "${SOURCE:-}" >/tmp/source
+            unset SOURCE
+            ok=1
+            rcurl=curl
+            revoke() {
+              [ -e /tmp/source ] || return 0
+              if grep -q '[^[:space:]]' /tmp/source && ! command -v "$rcurl" >/dev/null 2>&1; then
+                apk add --no-cache -q curl >/dev/null 2>&1 ||
+                  echo "couldn't install curl to revoke the tokens" >&2
+              fi
+              while read -r dir url token; do
+                [ -n "$token" ] || continue
+                code=$("$rcurl" -sS -o /dev/null -w '%{http_code}' --retry 2 --max-time 60 \
+                  --cacert /etc/ssl/certs/ca-certificates.crt -X DELETE \
+                  -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" \
+                  "${url%%/repos/*}/installation/token") || code=000
+                case "$code" in
+                  204 | 401) ;;
+                  *) echo "couldn't revoke the token for /ci/$dir (HTTP $code)" >&2; ok= ;;
+                esac
+              done </tmp/source
+              rm -f /tmp/source
+            }
+            trap 'set +e; revoke; phase_summary scheduled vm download docker check' EXIT
+            _since=$(($(date +%s) - MINTED))
+            _up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+            if [ "$_up" -lt "$_since" ]; then
+              phase_set vm "$_up"; phase_set scheduled $((_since - _up))
+            else
+              phase_set scheduled "$_since"
+            fi
+            echo $(( $(date +%s) - RUN_CREATED )) >/tmp/time-to-start
+            mkdir -p /ci/src /ci/home /ci/tmp
+            # revoke's curl, off PATH so the Check's tools don't change. Only
+            # when there are tokens; three tries, as a node's DNS sometimes
+            # fails a lookup. If it never downloads, revoke falls back to
+            # apk add. A download that fails its sha256 stops the attempt
+            # (the pin is wrong; the trap still revokes).
+            if grep -q '[^[:space:]]' /tmp/source; then
+              mkdir -p /tmp/revoke
+              n=1
+              until wget -qO /tmp/revoke/curl.tar.xz \
+                  https://github.com/stunnel/static-curl/releases/download/8.21.0/curl-linux-x86_64-musl-8.21.0.tar.xz; do
+                if [ "$n" -ge 3 ]; then
+                  echo "couldn't download revoke's curl; it will need apk add" >&2
+                  rm -f /tmp/revoke/curl.tar.xz
+                  break
+                fi
+                sleep $((n * 3))
+                n=$((n + 1))
+              done
+              if [ -e /tmp/revoke/curl.tar.xz ]; then
+                echo "e955f211202ded2536164588331acfc987dc4b7857efa3577717b1ffeab22029  /tmp/revoke/curl.tar.xz" |
+                  sha256sum -c - >/dev/null ||
+                  { echo "revoke's curl failed its sha256" >&2; rm -f /tmp/revoke/curl.tar.xz; exit 1; }
+                unxz -c /tmp/revoke/curl.tar.xz | tar -xf - -C /tmp/revoke curl
+                rm -f /tmp/revoke/curl.tar.xz
+                rcurl=/tmp/revoke/curl
+              fi
+            fi
+            # Download first. Links (URLS, one "dir link" a line) last about
+            # five minutes, so they go before anything else, with the
+            # image's own wget. Five tries: a node's DNS sometimes fails a
+            # lookup for a moment ("bad address 'codeload.github.com'").
+            printf '%s\n' "$URLS" | while read -r dir url; do
+              [ -n "$dir" ] || continue
+              mkdir -p "/ci/$dir"
+              n=1
+              until wget -qO /ci/tmp/source.tgz "$url" &&
+                tar -xzf /ci/tmp/source.tgz --strip-components=1 -C "/ci/$dir"; do
+                [ "$n" -lt 5 ] || { echo "could not download /ci/$dir" >&2; exit 1; }
+                echo "download of /ci/$dir failed, try $n of 5; trying again" >&2
+                sleep $((n * 3))
+                n=$((n + 1))
+              done
+              rm -f /ci/tmp/source.tgz
+              echo "downloaded /ci/$dir"
+            done
+            apk add --no-cache -q bash coreutils findutils grep sed diffutils \
+              curl jq git tar gzip xz openssl util-linux procps >/dev/null
+            # Every token is revoked, whether or not its download worked,
+            # before the Check, which as root in the VM could read them from
+            # this pod's environment. If a download failed or a token can't
+            # be revoked, the attempt stops.
+            while read -r dir url token; do
+              [ -n "$token" ] || continue
+              mkdir -p "/ci/$dir"
+              if curl -fsSL --retry 2 --max-time 600 -H "Authorization: Bearer $token" \
+                  -H "Accept: application/vnd.github+json" "$url" \
+                  | tar -xz --strip-components=1 -C "/ci/$dir"; then
+                echo "downloaded /ci/$dir"
+              else
+                echo "couldn't download /ci/$dir" >&2
+                ok=
+              fi
+            done </tmp/source
+            revoke
+            [ -n "$ok" ] || exit 1
+            unset URLS
+            # Only a publishing check's VM has a registry to push to.
+            [ -n "$CI_REGISTRY" ] || unset CI_REGISTRY
+            phase_done download
+            $(VM_PREPARE)
+            i=0
+            until docker version >/dev/null 2>&1; do
+              i=$((i + 1))
+              [ "$i" -lt 90 ] || { echo "Docker did not start" >&2; exit 1; }
+              sleep 2
+            done
+            phase_done docker
+            # overlay2 is normal. vfs means the Kata VM's disk can't hold
+            # overlay layers: every container copies its whole image.
+            docker info 2>/dev/null | grep 'Storage Driver' || true
+            cd /ci/src
+            # The check stops itself before the pod's deadline
+            # (activeDeadlineSeconds): a pod past its deadline counts as
+            # "couldn't run", so vm-check ran the whole check again and held
+            # the vm turn for another 45 minutes. The deadline counts from
+            # when the kubelet starts the pod, so a VM slow to start leaves
+            # the check less time, never the deadline first (17 Oct 2026:
+            # media killed by it, exit 143, with no result). That is
+            # seconds before the VM's kernel booted (its uptime), not
+            # MINTED, when source made the tokens: a pod that waited for CPU
+            # (Pending) hasn't used its deadline up (18 Oct 2026: a grants
+            # check got 5 minutes after waiting). An uptime longer than the
+            # time since MINTED isn't this pod's VM (a runc node's, say), so
+            # then it counts from MINTED.
+            elapsed=$(($(date +%s) - MINTED))
+            echo "VM up $(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo ?)s; ${elapsed}s since source made the tokens"
+            if up=$(cut -d. -f1 /proc/uptime 2>/dev/null) && [ -n "$up" ] && [ "$up" -lt "$elapsed" ]; then
+              elapsed=$up
+            fi
+            left=$((DEADLINE - elapsed - 120))
+            if [ "$left" -lt "$CHECK_TIMEOUT" ]; then
+              [ "$left" -ge 60 ] || { echo "no time left to run the check: the VM took too long to start" >&2; exit 1; }
+              echo "the VM took long to start: the check gets $((left / 60)) of its $((CHECK_TIMEOUT / 60)) minutes"
+              CHECK_TIMEOUT=$left
+            fi
+            set +e
+            # pipefail: rc is the check's, not tee's.
+            timeout -k 30 "$CHECK_TIMEOUT" bash "/ci-checks/$CHECK_FILE" 2>&1 | tee /tmp/check.log
+            rc=$?
+            echo "$rc" >/tmp/rc
+            # Time to feedback and the Check's moment (no line means gate).
+            echo $(( $(date +%s) - RUN_CREATED )) >/tmp/feedback
+            m=$(sed -n 's/^# argo-ci moment: *//p' "/ci-checks/$CHECK_FILE" 2>/dev/null | head -n 1 | tr -d ' ')
+            echo "${m:-gate}" >/tmp/moment
+            phase_done check
+            # 124: stopped by TERM; 137: killed 30s later.
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+              echo "check timed out after $((CHECK_TIMEOUT / 60)) minutes" | tee -a /tmp/check.log
+            fi
+            sh /ci-scripts/check-result.sh "$rc"
+        env:
+          - name: CHECK_FILE
+            value: "{{inputs.parameters.file}}"
+          # The commit's first Run's creation, in epoch seconds, for Time to
+          # Start and feedback (GLOSSARY.md): repo-ci's, handed over as
+          # parent-created, so its slot wait, clone and hand-off count; this
+          # Run's own for a VM Run made before parent-created existed.
+          - name: RUN_CREATED
+            value: "{{=workflow.parameters['parent-created'] != '' ? workflow.parameters['parent-created'] : workflow.creationTimestamp.s}}"
+          # Seconds: the Check's "# argo-ci timeout:", 35 minutes if none
+          # (source). The deadline is 15 minutes more, for the VM's start,
+          # packages, the download and Docker's start. Checks take 5 to 15
+          # minutes; one that pulls a large image the first time may need
+          # more.
+          - name: CHECK_TIMEOUT
+            value: "{{inputs.parameters.timeout}}"
+          - name: DEADLINE
+            value: "{{inputs.parameters.deadline}}"
+          - name: MINTED
+            value: "{{inputs.parameters.minted}}"
+          - name: URLS
+            value: "{{inputs.parameters.urls}}"
+          - name: CI_REGISTRY
+            value: "{{inputs.parameters.registry}}"
+          # Missing when source gave links instead.
+          - name: SOURCE
+            valueFrom:
+              secretKeyRef:
+                name: "{{inputs.parameters.secret}}"
+                key: urls
+                optional: true
+          - name: DOCKER_HOST
+            value: tcp://127.0.0.1:2375
+          - name: HOME
+            value: /ci/home
+          - name: TMPDIR
+            value: /ci/tmp
+        volumeMounts:
+          - name: ci
+            mountPath: /ci
+          - name: ci-checks
+            mountPath: /ci-checks
+            readOnly: true
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+        # A check runs either here (its script) or in the docker sidecar
+        # (ci_run), rarely both at once. A small request lets two VMs fit on
+        # the VM nodes (ci-limits/vm). The node caps the VM at the sum
+        # of both containers' CPU limits plus the RuntimeClass overhead, so
+        # keep that sum well under a VM node's 4 CPUs: the node's own
+        # pods need the rest.
+        resources:
+          requests:
+            cpu: 25m
+            memory: 256Mi
+          limits:
+            cpu: 1250m
+            memory: 1Gi
+      sidecars:
+        - name: docker
+          image: docker.io/library/docker:28.5.1-dind@sha256:ea9d20492ca1caaaba78e68453433895d256173c79281756e88b745647fcbcfd
+          # Only on the pod's own 127.0.0.1, so no other pod can use it (the
+          # image's entrypoint would add 0.0.0.0:2375, so call dind directly).
+          # The registry mirror is the Overlay's vm-registry-mirror
+          # (mirror.gcr.io by default, which serves Docker Hub images without
+          # Docker Hub's anonymous pull limit); dockerd falls back to Docker
+          # Hub.
+          # The VM shares docker-data with the node over virtiofs, which
+          # can't hold overlay layers, so dockerd falls back to vfs and copies
+          # every image whole. Instead, put an ext4 disk image on docker-data
+          # and loop-mount it at /var/lib/docker, so overlay2 works. If the
+          # loop mount fails, bind docker-data there as before (vfs).
+          command: [sh, -c]
+          args:
+            - |
+              set -u
+              disk=/var/lib/docker-disk/disk.img
+              [ -e /dev/loop-control ] || mknod /dev/loop-control c 10 237 || true
+              for i in 0 1 2 3; do [ -e /dev/loop$i ] || mknod /dev/loop$i b 7 $i || true; done
+              mkdir -p /var/lib/docker
+              if truncate -s 18G "$disk" && mkfs.ext4 -q -F "$disk" &&
+                mount -o loop "$disk" /var/lib/docker; then
+                echo "docker-data: ext4 on a loop device"
+              else
+                echo "docker-data: loop mount failed, dockerd will use vfs" >&2
+                rm -f "$disk"
+                mount --bind /var/lib/docker-disk /var/lib/docker || exit 1
+              fi
+              exec dind dockerd "$@"
+            - dockerd
+            - --host=tcp://127.0.0.1:2375
+            - --tls=false
+            - --registry-mirror=$(VM_REGISTRY_MIRROR)
+            # Below the pod network's MTU (VXLAN), so large packets
+            # from nested containers aren't dropped.
+            - --mtu=1400
+          # Privileged only with components/vm-lane, which puts the pod in
+          # a VM first (see run-vm above).
+          volumeMounts:
+            - name: ci
+              mountPath: /ci
+            - name: docker-data
+              mountPath: /var/lib/docker-disk
+          # The CPU limit pairs with the main container's; see there. The
+          # request is small on purpose: the scheduler adds the RuntimeClass
+          # overhead (250m) to the pod's requests, and on 18 Oct a
+          # 650m pod found no room on the only VM node for hours. dockerd
+          # only bursts while it pulls or builds; the limit lets it.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 768Mi
+            limits:
+              cpu: 1250m
+              memory: 3Gi
+
+    # One sandbox check: its download (source), the check's pod, the report. It
+    # holds a place in the Sandbox Lane (ci-limits/sandbox, at most that
+    # many checks at once across all runs, by the run's priority, then age)
+    # from its source step to its report. As for a vm check, a pod that
+    # couldn't start, download or revoke its token runs the whole check
+    # again, once (one automatic CI retry per Check, spec #817): a pod
+    # evicted by a higher-priority pod (the Sandbox Lane's priority is below
+    # every other pod's) is the same case.
+    - name: sandbox-check
+      # A sandbox check that broke runs again once, after a short wait. After
+      # a Fallback (input fallback) it runs again only when no host ever
+      # started it: the router gave up before an Agent claimed the Job
+      # (no-tools, bad-timeout, no-link, no-seal-token, seal-failed,
+      # bad-services, refused, no-claim; the codes router.yaml's `route`
+      # gives before its claim), so this run is the Check's first. After a
+      # claim (download, podman, agent-error, no-result, ...) the host's run
+      # was the first try and this is the second, so no retry. A pod evicted
+      # from the Sandbox Lane (priority -100) on a full cluster is then run
+      # again, as the lane's priority class says (#1218). The list must match
+      # the router's; tests/argo_ci_properties/test_sandbox_retry_props.py
+      # checks it.
+      retryStrategy:
+        limit: "{{=inputs.parameters.fallback == '' || inputs.parameters.fallback == 'no-tools' || inputs.parameters.fallback == 'bad-timeout' || inputs.parameters.fallback == 'no-link' || inputs.parameters.fallback == 'no-seal-token' || inputs.parameters.fallback == 'seal-failed' || inputs.parameters.fallback == 'bad-services' || inputs.parameters.fallback == 'refused' || inputs.parameters.fallback == 'no-claim' ? 1 : 0}}"
+        retryPolicy: Always
+        backoff:
+          duration: 30s
+          factor: 2
+      synchronization:
+        semaphores:
+          - configMapKeyRef:
+              name: ci-limits
+              key: sandbox
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: image
+          - name: services
+          # A sharded check's group (its name without the shard), and which
+          # shard of how many this is (CI_SHARD, CI_SHARDS); empty for a check
+          # run whole. No default, so the render test's step-arguments makes
+          # every caller pass them on.
+          - name: group
+          - name: shard
+          - name: shards
+          # Why a Pull Lane host did not run the check (the router's reason
+          # code, e.g. download); empty when it was never offered.
+          - name: fallback
+            value: ""
+      steps:
+        - - name: source
+            template: source
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: tested
+                  value: "{{workflow.parameters.tested}}"
+                - name: lane
+                  value: sandbox
+        - - name: run
+            template: run-sandbox
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: urls
+                  value: "{{steps.source.outputs.parameters.urls}}"
+                - name: secret
+                  value: "{{steps.source.outputs.parameters.secret}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: timeout
+                  value: "{{steps.source.outputs.parameters.timeout}}"
+                - name: deadline
+                  value: "{{steps.source.outputs.parameters.deadline}}"
+        - - name: report
+            continueOn:
+              failed: true
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: rc
+                  value: "{{steps.run.outputs.parameters.rc}}"
+                - name: why
+                  value: "{{steps.run.outputs.parameters.why}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: phases
+                  value: "{{=inputs.parameters.fallback == '' ? steps.run.outputs.parameters.phases : 'pull host fallback (' + inputs.parameters.fallback + ')' + (steps.run.outputs.parameters.phases == '' ? '' : ', ' + steps.run.outputs.parameters.phases)}}"
+                - name: lane
+                  value: sandbox
+                - name: check-seconds
+                  value: "{{steps.run.outputs.parameters.phase_check}}"
+                # After a fallback the router recorded the first Attempt.
+                - name: attempt-bump
+                  value: "{{=inputs.parameters.fallback == '' ? '0' : '1'}}"
+
+    # The Sandbox Lane: checks that run the PR's code with no VM and no
+    # Docker, in the check's own image (its header's image), with its
+    # Services beside it on 127.0.0.1. Nothing secret reaches the check or
+    # its Services: no App key, no clone volume, no ServiceAccount token
+    # (only Argo's executor has one, to report the step), and the download
+    # container revokes its read-only tokens before they start. Every
+    # container runs as uid 65534 (nobody, in every common image), with no
+    # privilege escalation and no capabilities.
+    #
+    # The sandbox itself comes from components/sandbox-lane, which an
+    # Overlay turns on (docs/sandbox-lane.md): it adds the Overlay's
+    # sandbox-runtime-class and the argo-ci-sandbox PriorityClass to podSpecPatch, whose own scheduling picks the
+    # nodes, and the guard that refuses a pod labelled argo-ci/lane: sandbox
+    # without it. Without it the Sandbox Lane is off (ci-limits
+    # sandbox-lane), and this template never runs.
+    #
+    # Services: repo-ci's clone turns each `argo-ci service:` header line
+    # into a container (services, a JSON list), and podSpecPatch adds them
+    # to the pod. Argo applies podSpecPatch before it wraps each container
+    # for its executor, so they are sidecars like any declared here: Argo
+    # stops them once the check ends.
+    - name: run-sandbox
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: urls
+          # From source: the Secret with its token lines, when it made them.
+          - name: secret
+          - name: image
+          - name: services
+          # A sharded check's turn, for the check: CI_SHARD and CI_SHARDS.
+          - name: shard
+          - name: shards
+          # Seconds: the Check's "# argo-ci timeout:" (40 minutes if none),
+          # and the pod's deadline, 5 minutes more (source).
+          - name: timeout
+          - name: deadline
+      outputs:
+        parameters:
+          - name: rc
+            valueFrom:
+              path: /tmp/rc
+          - name: why
+            valueFrom:
+              path: /tmp/why
+              default: ""
+          - name: log
+            valueFrom:
+              path: /tmp/log
+              default: ""
+          # Seconds from the commit's first Run's creation to this pod starting (the
+          # metrics' ci_time_to_start_seconds below); empty if it never did.
+          - name: time-to-start
+            valueFrom:
+              path: /tmp/time-to-start
+              default: ""
+          # The Check's moment (baseline, fast or gate) and the seconds from
+          # the commit's first Run's creation to this attempt's result (the metrics'
+          # ci_check_feedback_seconds below); empty if the pod never got there.
+          - name: moment
+            valueFrom:
+              path: /tmp/moment
+              default: ""
+          - name: feedback
+            valueFrom:
+              path: /tmp/feedback
+              default: ""
+          # Phase times in seconds (#402): startup, from the download's start
+          # to the check's, and the check; phases is the Status text.
+          - name: phase_startup
+            valueFrom:
+              path: /tmp/phase-startup
+              default: ""
+          # The same split in two (#834): the source's download, and the pull
+          # of the check's image with the Services' start.
+          - name: phase_download
+            valueFrom:
+              path: /tmp/phase-download
+              default: ""
+          - name: phase_pull
+            valueFrom:
+              path: /tmp/phase-pull
+              default: ""
+          - name: phase_check
+            valueFrom:
+              path: /tmp/phase-check
+              default: ""
+          - name: phases
+            valueFrom:
+              path: /tmp/phases
+              default: ""
+      activeDeadlineSeconds: "{{inputs.parameters.deadline}}"
+      metrics:
+        prometheus:
+          # This attempt's Outcome, as run-vm's, lane sandbox. After a
+          # Fallback it is the attempt's one Outcome: the router counted only
+          # the Fallback.
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: passed}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' == '0'"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: failed}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' != '0'"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: broke}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == ''"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: stopped}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' != ''"
+            counter:
+              value: "1"
+          # Time to Start, as on the vm Lane (RUN_CREATED is the commit's
+          # first Run's creation time in epoch seconds).
+          - name: ci_time_to_start_seconds
+            help: "Seconds from an Argo CI Run being made to a Check attempt starting."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.time-to-start}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400]
+              value: "{{outputs.parameters.time-to-start}}"
+          # Time to feedback of one Check attempt, by its moment (#548): the commit's
+          # first Run's creation to this attempt's result. Empty if the pod never got there.
+          - name: ci_check_feedback_seconds
+            help: "Seconds from an Argo CI Run being made to a Check attempt's result, by the Check's moment."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: moment, value: "{{outputs.parameters.moment}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.feedback}}' != ''"
+            histogram:
+              buckets: [30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 7200]
+              value: "{{outputs.parameters.feedback}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: phase, value: startup}
+            when: "'{{outputs.parameters.phase_startup}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_startup}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: phase, value: download}
+            when: "'{{outputs.parameters.phase_download}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_download}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: phase, value: pull}
+            when: "'{{outputs.parameters.phase_pull}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_pull}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: sandbox}
+              - {key: phase, value: check}
+            when: "'{{outputs.parameters.phase_check}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_check}}"
+      automountServiceAccountToken: false
+      executor:
+        serviceAccountName: ci-runner
+      # The Sandbox Lane's pods, for the guard and network policy.
+      metadata:
+        labels:
+          argo-ci/lane: sandbox
+          argo-ci/repo: "{{=sprig.trimAll('-_.', sprig.trunc(63, sprig.replace('/', '_', workflow.parameters.repo)))}}"
+          argo-ci/check: "{{=sprig.trimAll('-_.', sprig.trunc(63, inputs.parameters.name))}}"
+        annotations:
+          argo-ci/check: "{{inputs.parameters.name}}"
+      # A RuntimeClass no cluster has, so the pod is refused unless the
+      # sandbox-lane component puts the real one here: ci-limits
+      # sandbox-lane "on" alone must never run a PR's code on the node's
+      # own kernel. ndots 1: with the default 5, every outside name is first
+      # tried with each search suffix (about 4 queries a lookup), and on a
+      # busy node one slow answer made wget fail with "bad address".
+      podSpecPatch: '{"runtimeClassName": "argo-ci-no-sandbox-runtime", "dnsConfig": {"options": [{"name": "ndots", "value": "1"}]}, "containers": {{inputs.parameters.services}}}'
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      # The download, before the check's image starts (it may have no
+      # curl; busybox's wget can't revoke), in a container of its own: the
+      # tokens are in this container's environment only, never the check's.
+      # Token lines (SOURCE, from source's Secret: "dir url token") are the
+      # API's tarball URL and a token that reads only that repo; curl
+      # doesn't send it on to the codeload host GitHub redirects to. Every
+      # token is revoked, whether or not its download worked, before the
+      # check starts. If a download failed or a token can't be revoked, the
+      # attempt stops: the check never runs while a token lives. 401:
+      # already revoked (a retried DELETE whose 204 was lost). Link lines
+      # (URLS, "dir link", when source gave no Secret) last about five
+      # minutes.
+      initContainers:
+        - name: source
+          image: docker.io/library/buildpack-deps:bookworm-curl@sha256:a74523d7cca2436f4e3b6f5e47049d1830efbf473c33ebdf5a666f6f77425ebf
+          command: [sh, -c]
+          args:
+            - |
+              set -eu
+              # The token lines go on disk first, and every way out of
+              # this container revokes the ones still there (INV-K2): a
+              # failed link download (set -e) exits before the token
+              # downloads below, and its tokens would otherwise live out
+              # GitHub's hour in the Secret. revoke clears ok on any answer
+              # but 204 or 401, so the attempt stops (INV-K1).
+              printf '%s\n' "${SOURCE:-}" >/tmp/source
+              unset SOURCE
+              ok=1
+              revoke() {
+                [ -e /tmp/source ] || return 0
+                while read -r dir url token; do
+                  [ -n "$token" ] || continue
+                  code=$(curl -sS -o /dev/null -w '%{http_code}' --retry 2 --max-time 60 -X DELETE \
+                    -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" \
+                    "${url%%/repos/*}/installation/token") || code=000
+                  case "$code" in
+                    204 | 401) ;;
+                    *) echo "couldn't revoke the token for /ci/$dir (HTTP $code)" >&2; ok= ;;
+                  esac
+                done </tmp/source
+                rm -f /tmp/source
+              }
+              trap 'set +e; revoke' EXIT
+              mkdir -p /ci/src /ci/home /ci/tmp
+              # When the pod got going, for the check's time (below).
+              date +%s >/ci/tmp/started
+              # get DIR URL [curl args]: download to a file, then unpack.
+              # Five tries, any error: a node's DNS sometimes fails a lookup
+              # for a moment ("bad address 'codeload.github.com'").
+              get() {
+                dir=$1 url=$2
+                shift 2
+                mkdir -p "/ci/$dir"
+                curl -fsSL --retry 4 --retry-all-errors --retry-delay 3 --retry-max-time 300 \
+                  --max-time 300 -o /ci/tmp/source.tgz "$@" "$url" &&
+                  tar -xzf /ci/tmp/source.tgz --strip-components=1 -C "/ci/$dir" &&
+                  rm -f /ci/tmp/source.tgz
+              }
+              printf '%s\n' "$URLS" | while read -r dir url; do
+                [ -n "$dir" ] || continue
+                get "$dir" "$url"
+                echo "downloaded /ci/$dir"
+              done
+              while read -r dir url token; do
+                [ -n "$token" ] || continue
+                if get "$dir" "$url" -H "Authorization: Bearer $token" \
+                    -H "Accept: application/vnd.github+json"; then
+                  echo "downloaded /ci/$dir"
+                else
+                  echo "couldn't download /ci/$dir" >&2
+                  ok=
+                fi
+              done </tmp/source
+              # When the downloads ended, for the check's download and pull
+              # times (CI speed 18, #834): the pod's start to here is the
+              # download, here to the check's start the image pull. A failed
+              # download marks none (the pod stops below anyway).
+              [ -z "$ok" ] || date +%s >/ci/tmp/downloaded
+              revoke
+              [ -n "$ok" ]
+          env:
+            - name: URLS
+              value: "{{inputs.parameters.urls}}"
+            # Missing when source gave links instead.
+            - name: SOURCE
+              valueFrom:
+                secretKeyRef:
+                  name: "{{inputs.parameters.secret}}"
+                  key: urls
+                  optional: true
+          volumeMounts:
+            - name: ci
+              mountPath: /ci
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      container:
+        image: "{{inputs.parameters.image}}"
+        # The source is here. Not the image's own WORKDIR: cimg/* images
+        # set /home/circleci/project, owned by uid 3434, which this pod's
+        # uid 65534 can't enter ("failed to find initial working
+        # directory ... permission denied", exit 128, no container).
+        workingDir: /ci/src
+        command: [sh, -c]
+        # The check runs with bash, as a vm check does (set -o pipefail,
+        # `. tools.sh <tool>`), or with sh if the image has no bash. It stops
+        # itself before the pod's deadline, as a vm check does; rc comes out
+        # of the pipe through a file, since this sh may have no pipefail.
+        args:
+          - |
+            : >/tmp/why
+            : >/tmp/log
+            : >/tmp/phases
+            echo $(( $(date +%s) - RUN_CREATED )) >/tmp/time-to-start
+            . /ci-scripts/phases.sh
+            trap 'phase_summary startup check' EXIT
+            phase_set startup $(($(date +%s) - $(cat /ci/tmp/started)))
+            # The same time split in two (#834): the source's download, then the
+            # pull of the check's image and the Services' start. None when the
+            # download container wrote no end time.
+            d1=$(cat /ci/tmp/downloaded 2>/dev/null || true)
+            case "$d1" in
+              "" | *[!0-9]*) ;;
+              *) phase_set download $((d1 - $(cat /ci/tmp/started)))
+                 phase_set pull $(($(date +%s) - d1)) ;;
+            esac
+            cd /ci/src || exit 1
+            # The check stops itself before the pod's deadline, as a vm
+            # check does: a pod past it counts as "couldn't run", and the
+            # whole check runs again. A slow download (or a slow pull of
+            # the check's image) leaves the check less time; 300 seconds
+            # cover the pull of the download's image and the Services'.
+            left=$((DEADLINE - ($(date +%s) - $(cat /ci/tmp/started)) - 300))
+            if [ "$left" -lt 60 ]; then
+              echo "no time left to run the check" >&2
+              exit 1
+            fi
+            if [ "$left" -lt "$CHECK_TIMEOUT" ]; then
+              echo "the check gets $((left / 60)) of its $((CHECK_TIMEOUT / 60)) minutes"
+              CHECK_TIMEOUT=$left
+            fi
+            run=sh
+            if command -v bash >/dev/null 2>&1; then run=bash; fi
+            { timeout -k 30 "$CHECK_TIMEOUT" "$run" "/ci-checks/$CHECK_FILE" 2>&1; echo "$?" >/tmp/rc; } | tee /tmp/check.log
+            rc=$(cat /tmp/rc)
+            # Time to feedback and the Check's moment (no line means gate).
+            echo $(( $(date +%s) - RUN_CREATED )) >/tmp/feedback
+            m=$(sed -n 's/^# argo-ci moment: *//p' "/ci-checks/$CHECK_FILE" 2>/dev/null | head -n 1 | tr -d ' ')
+            echo "${m:-gate}" >/tmp/moment
+            phase_done check
+            # 124: stopped by TERM (busybox's timeout: 143); 137: killed.
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ] || [ "$rc" -eq 137 ]; then
+              echo "check timed out after $((CHECK_TIMEOUT / 60)) minutes" | tee -a /tmp/check.log
+            fi
+            sh /ci-scripts/check-result.sh "$rc"
+        env:
+          - name: CHECK_FILE
+            value: "{{inputs.parameters.file}}"
+          # The commit's first Run's creation, in epoch seconds, for Time to
+          # Start and feedback (GLOSSARY.md): repo-ci's, handed over as
+          # parent-created, so its slot wait, clone and hand-off count; this
+          # Run's own for a VM Run made before parent-created existed.
+          - name: RUN_CREATED
+            value: "{{=workflow.parameters['parent-created'] != '' ? workflow.parameters['parent-created'] : workflow.creationTimestamp.s}}"
+          # Seconds; leaves the pod's start, the download and the Services'
+          # start inside activeDeadlineSeconds.
+          - name: CHECK_TIMEOUT
+            value: "{{inputs.parameters.timeout}}"
+          # activeDeadlineSeconds, above.
+          - name: DEADLINE
+            value: "{{inputs.parameters.deadline}}"
+          - name: HOME
+            value: /ci/home
+          - name: TMPDIR
+            value: /ci/tmp
+          - name: CI
+            value: "true"
+          - name: USER
+            value: nobody
+          # Which shard of how many (ci_shard_pick); empty for a check run whole.
+          - name: CI_SHARD
+            value: "{{inputs.parameters.shard}}"
+          - name: CI_SHARDS
+            value: "{{inputs.parameters.shards}}"
+          # The PR's base commit; empty on a branch. The secret scans read
+          # only base..HEAD when it is set.
+          - name: CI_BASE_SHA
+            value: "{{workflow.parameters.base}}"
+        volumeMounts:
+          - name: ci
+            mountPath: /ci
+          - name: ci-checks
+            mountPath: /ci-checks
+            readOnly: true
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+        # From the gVisor trial (#177): a Python check's pod peaked at
+        # 292Mi, one with a Postgres Service at 439Mi, the sandbox's own
+        # processes included. Each Service asks for its own (repo-ci.yaml,
+        # clone).
+        resources:
+          requests:
+            cpu: 100m
+            memory: 320Mi
+          limits:
+            cpu: "1"
+            memory: 1Gi
+
+    # The stale-commit gate: is this run's commit still the head of its PR
+    # (ref pull/<n>) or branch? If not, stale holds the new head's first 7
+    # characters and the check ends "superseded by <sha>" without taking a VM
+    # (the poller only supersedes runs still queued). Fails open: if GitHub
+    # can't say, the check goes ahead, and the log says so. Runs after the
+    # check has its VM turn, so it has the freshest answer to give.
+    - name: stale-gate
+      # CI's own small step (status post, clone, hand-off): it takes the control
+      # class so a short-handed cluster does not leave a Run Pending with no
+      # check started (8 Nov 2026). Empty where an Overlay sets none.
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      activeDeadlineSeconds: 180
+      inputs:
+        parameters:
+          - name: name
+      outputs:
+        parameters:
+          - name: stale
+            valueFrom:
+              path: /tmp/stale
+      # A superseded commit ends the attempt here: its Outcome is stopped.
+      metrics:
+        prometheus:
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: vm}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: stopped}
+            when: "'{{outputs.parameters.stale}}' != ''"
+            counter:
+              value: "1"
+      script:
+        image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        command: [sh]
+        env:
+          - name: REPO
+            value: "{{workflow.parameters.repo}}"
+          - name: SHA
+            value: "{{workflow.parameters.sha}}"
+          - name: REF
+            value: "{{workflow.parameters.ref}}"
+        volumeMounts:
+          - name: github-app
+            mountPath: /github-app
+            readOnly: true
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        source: |
+          set -u
+          : >/tmp/stale
+          # The work runs under its own time budget, well inside the pod's
+          # deadline (gh_api alone can wait 2 x 60 s), so a slow GitHub ends
+          # as "going ahead" rather than as a failed gate.
+          cat >/tmp/gate.sh <<'GATE'
+          . /ci-scripts/github.sh
+          case "$REF" in
+            pull/[0-9]*) path="/repos/$REPO/pulls/${REF#pull/}" field=.head.sha ;;
+            "" | *[!A-Za-z0-9._/-]*) echo "stale-commit gate: no usable ref '$REF'; going ahead" >&2; exit 0 ;;
+            *) path="/repos/$REPO/commits/$REF" field=.sha ;;
+          esac
+          TOKEN=$(installation_token "$REPO") || { echo "stale-commit gate: no GitHub token; going ahead" >&2; exit 0; }
+          head=$(gh_api GET "$path" | jq -r "$field // empty") || head=
+          case "$head" in
+            "") echo "stale-commit gate: GitHub can't say what $REF is; going ahead" >&2 ;;
+            "$SHA") echo "$SHA is still the head of $REF" ;;
+            *) echo "$SHA is no longer the head of $REF: $head is"
+               printf '%.7s' "$head" >/tmp/stale ;;
+          esac
+          GATE
+          timeout 120 sh /tmp/gate.sh || { echo "stale-commit gate: no answer in time; going ahead" >&2; : >/tmp/stale; }
+          exit 0
+
+    # One sandbox check that a Pull Lane host may run (docs/pull-lane.md,
+    # "Checks on a host"): the router sends it and waits for the result,
+    # holding no place in the Sandbox Lane; its report is the Check's. If the
+    # host did not run it (nobody claimed it, or it could not download or
+    # start the image) the check goes the usual way, sandbox-check. Its
+    # Services go to the host with it, and to sandbox-check on a fallback.
+    # A check marked `# argo-ci fallback: none` (the router's reoffer) needs
+    # the host: the Sandbox Lane's download has no git history, so there it
+    # fails or times out whatever the PR changed (#1124). It is offered to
+    # the host again instead, as a vm check is (routed-vm-second-offer), and
+    # never runs in the cluster.
+    #
+    # The repo's share of the route slots is taken by routed-offer, around
+    # the offer alone, so a check that fell back gives its route slot back
+    # before it waits for the Sandbox Lane: the slot is for offering to a
+    # host, and on 3 Dec 2026 three of one repo's seven were held by checks
+    # queued for the sandbox while pull-host-1 sat idle (#1228).
+    - name: routed-check
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: image
+          - name: runon
+          - name: services
+          # A sharded check's group (its name without the shard), and which
+          # shard of how many this is (CI_SHARD, CI_SHARDS); empty for a check
+          # run whole. No default, so the render test's step-arguments makes
+          # every caller pass them on.
+          - name: group
+          - name: shard
+          - name: shards
+      steps:
+        - - name: route
+            template: routed-offer
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: lane
+                  value: "{{inputs.parameters.runon}}"
+                # The Run Record Attempt this offer is recorded under (the
+                # router's): the run's, plus one per earlier offer.
+                - name: attempt
+                  value: "{{=(workflow.parameters.attempt != '' ? asInt(workflow.parameters.attempt) : asInt(workflow.parameters['parent-created']) - 1767225600)}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: base
+                  value: "{{workflow.parameters.base}}"
+        # A fallback: none Check whose fallback another offer would only
+        # repeat (the router's reoffer "stop") is reported "Did not run"
+        # here, with no exit code.
+        - - name: report
+            when: "'{{steps.route.outputs.parameters.fallback}}' == '' || '{{steps.route.outputs.parameters.reoffer}}' == 'stop'"
+            continueOn:
+              failed: true
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: rc
+                  value: "{{=steps.route.outputs.parameters.fallback == '' ? steps.route.outputs.parameters.rc : ''}}"
+                - name: why
+                  value: "{{steps.route.outputs.parameters.why}}"
+                - name: phases
+                  value: "{{=steps.route.outputs.parameters.fallback == '' ? steps.route.outputs.parameters.phases : inputs.parameters.runon + ' did not run it, and another offer would not help: ' + steps.route.outputs.parameters.fallback}}"
+                - name: lane
+                  value: "{{inputs.parameters.runon}}"
+                - name: check-seconds
+                  value: "{{steps.route.outputs.parameters.phase_check}}"
+          - name: sandbox
+            when: "'{{steps.route.outputs.parameters.fallback}}' != '' && '{{steps.route.outputs.parameters.reoffer}}' == ''"
+            template: sandbox-check
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: fallback
+                  value: "{{steps.route.outputs.parameters.fallback}}"
+          # `# argo-ci fallback: none`: offer it to the host again, under the
+          # repo's share (routed-reoffer).
+          - name: again
+            when: "'{{steps.route.outputs.parameters.fallback}}' != '' && '{{steps.route.outputs.parameters.reoffer}}' == 'yes'"
+            template: routed-reoffer
+            arguments:
+              parameters:
+                - name: since
+                  value: "{{steps.route.outputs.parameters.offered-at}}"
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: runon
+                  value: "{{inputs.parameters.runon}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+
+    # One vm check that a Pull Lane host may run first (the same as
+    # routed-check, docs/pull-lane.md). The host boots the golden VM image
+    # named by `image`. If it did not run the check (nobody claimed it, the
+    # image would not boot, the download failed) that offer is a Fallback and
+    # the check is offered again (routed-vm-second-offer), never run in the
+    # cluster.
+    - name: routed-vm-check
+      # The repo's share of the route slots (limits.yaml, "Shares"): at most
+      # route.<share> of this repo's routed checks are offered at once, across
+      # all its runs. It is taken here, around the router's route (which takes
+      # route itself), and not beside route in the router: Argo hands a lock
+      # only to the front of its queue, so with both on one template a check
+      # whose repo is at its share would stand at the front of route's queue
+      # and hold back every other repo. Taken first, the share only ever holds
+      # back its own repo. It is held for the whole check, a fallback's run
+      # in the Sandbox Lane or the cluster's VM included.
+      synchronization:
+        semaphores:
+          - configMapKeyRef:
+              name: ci-limits
+              key: "route.{{workflow.parameters.share}}"
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: image
+          - name: runon
+          # A sharded check's group (its name without the shard), and which
+          # shard of how many this is; empty for a check run whole.
+          - name: group
+            value: ""
+          - name: shard
+            value: ""
+          - name: shards
+            value: ""
+      steps:
+        - - name: route
+            templateRef:
+              name: pull-lane-router
+              template: route
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: lane
+                  value: "{{inputs.parameters.runon}}"
+                # The Run Record Attempt this offer is recorded under (the
+                # router's): the run's, plus one per earlier offer.
+                - name: attempt
+                  value: "{{=(workflow.parameters.attempt != '' ? asInt(workflow.parameters.attempt) : asInt(workflow.parameters['parent-created']) - 1767225600)}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: base
+                  value: "{{workflow.parameters.base}}"
+        - - name: report
+            when: "'{{steps.route.outputs.parameters.fallback}}' == ''"
+            continueOn:
+              failed: true
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: rc
+                  value: "{{steps.route.outputs.parameters.rc}}"
+                - name: why
+                  value: "{{steps.route.outputs.parameters.why}}"
+                - name: phases
+                  value: "{{steps.route.outputs.parameters.phases}}"
+                - name: lane
+                  value: "{{inputs.parameters.runon}}"
+                - name: check-seconds
+                  value: "{{steps.route.outputs.parameters.phase_check}}"
+          # The host did not run it (nobody claimed it, the image would not
+          # boot, the download failed): offer it again. A vm check never
+          # takes the cluster's VM, a single slot a run could wait hours for
+          # (30 Oct 2026: the node was overloaded).
+          - name: again
+            when: "'{{steps.route.outputs.parameters.fallback}}' != ''"
+            template: routed-vm-second-offer
+            arguments:
+              parameters:
+                - name: since
+                  value: "{{steps.route.outputs.parameters.offered-at}}"
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: runon
+                  value: "{{inputs.parameters.runon}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+
+    # The re-offer of routed-vm-check, and of a routed-check marked
+    # `# argo-ci fallback: none`: offered to the host again after a
+    # pause that doubles (30s, 60s, ...; a suspend holds no pod), up to the
+    # Overlay's vm-reoffer-cap offers in all (the first and one re-offer at
+    # least). It never takes the cluster's VM or the Sandbox Lane. A host
+    # that is busy rather than gone (#1271: its Agent holds claimed Jobs, so
+    # the router's host-state is "busy") gets more offers past the cap, 30s
+    # apart, until vm-busy-wait-seconds from the first offer (since). If the
+    # last offer falls back too, the router counts the attempt broke and the
+    # check is reported with no exit code: "Did not run", saying whether the
+    # host stayed busy the whole wait or had no Agent working, which
+    # ci-rerun retries once per commit, the one CI retry. A failure here
+    # would blame the PR for a host problem.
+    - name: routed-vm-second-offer
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: image
+          - name: runon
+          # A routed-check's Services, which go to the host with it; a vm
+          # check has none.
+          - name: services
+            value: "[]"
+          # A sharded check's group (its name without the shard), and which
+          # shard of how many this is; empty for a check run whole.
+          - name: group
+            value: ""
+          - name: shard
+            value: ""
+          - name: shards
+            value: ""
+          - name: try
+            value: "2"
+          # The epoch second of the Check's first offer (its route's
+          # offered-at): the busy wait counts from it. Empty: no busy wait.
+          - name: since
+            value: ""
+      steps:
+        # A busy host's offers past the cap come 30s apart: a longer pause
+        # is time the Check is not on offer when a slot frees.
+        - - name: pause
+            template: pause
+            arguments:
+              parameters:
+                - name: seconds
+                  value: "{{=asInt(inputs.parameters.try) > asInt(workflow.parameters['vm-reoffer-cap']) ? 30 : 30 * 2 ** (asInt(inputs.parameters.try) - 2)}}"
+        - - name: route
+            templateRef:
+              name: pull-lane-router
+              template: route
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: lane
+                  value: "{{inputs.parameters.runon}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                # The Run Record Attempt this offer is recorded under (the
+                # router's): the run's, plus one per earlier offer.
+                - name: attempt
+                  value: "{{=(workflow.parameters.attempt != '' ? asInt(workflow.parameters.attempt) : asInt(workflow.parameters['parent-created']) - 1767225600) + asInt(inputs.parameters.try) - 1}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: base
+                  value: "{{workflow.parameters.base}}"
+                # The last offer: if it falls back, the attempt broke,
+                # unless the router finds the host busy within the wait.
+                - name: final
+                  value: "{{=asInt(inputs.parameters.try) >= asInt(workflow.parameters['vm-reoffer-cap']) ? 'yes' : ''}}"
+                - name: since
+                  value: "{{inputs.parameters.since}}"
+                - name: wait-seconds
+                  value: "{{workflow.parameters.vm-busy-wait-seconds}}"
+        - - name: report
+            when: "'{{steps.route.outputs.parameters.fallback}}' == '' || ({{inputs.parameters.try}} >= {{workflow.parameters.vm-reoffer-cap}} && '{{steps.route.outputs.parameters.host-state}}' != 'busy') || '{{steps.route.outputs.parameters.reoffer}}' == 'stop'"
+            continueOn:
+              failed: true
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: rc
+                  value: "{{=steps.route.outputs.parameters.fallback == '' ? steps.route.outputs.parameters.rc : ''}}"
+                # "Did not run: ..." is the Status itself (ci-report): which
+                # case it was, a host busy the whole wait or one with no
+                # Agent working.
+                - name: why
+                  value: "{{=steps.route.outputs.parameters.fallback == '' ? steps.route.outputs.parameters.why : (steps.route.outputs.parameters['host-state'] == 'busy-cap' ? 'Did not run: ' + inputs.parameters.runon + ' stayed busy for the whole wait (vm-busy-wait-seconds)' : (steps.route.outputs.parameters['host-state'] == 'gone' ? 'Did not run: no Agent on ' + inputs.parameters.runon + ' is working (gone?)' : steps.route.outputs.parameters.why))}}"
+                - name: phases
+                  value: "{{=steps.route.outputs.parameters.fallback == '' ? steps.route.outputs.parameters.phases : (steps.route.outputs.parameters.reoffer == 'stop' ? inputs.parameters.runon + ' did not run it, and another offer would not help: ' : (steps.route.outputs.parameters['host-state'] == 'busy-cap' ? inputs.parameters.runon + ' was busy and took it in none of ' + inputs.parameters.try + ' offers in the wait: ' : (steps.route.outputs.parameters['host-state'] == 'gone' ? inputs.parameters.runon + ' took it in none of ' + inputs.parameters.try + ' offers and holds no claimed Job: ' : inputs.parameters.runon + ' took it in none of ' + inputs.parameters.try + ' offers: '))) + steps.route.outputs.parameters.fallback}}"
+                - name: lane
+                  value: "{{inputs.parameters.runon}}"
+                - name: check-seconds
+                  value: "{{steps.route.outputs.parameters.phase_check}}"
+                # The offer that ran it is Attempt try; the verdict that no
+                # host took it is the next one.
+                - name: attempt-bump
+                  value: "{{=steps.route.outputs.parameters.fallback == '' ? asInt(inputs.parameters.try) - 1 : asInt(inputs.parameters.try)}}"
+          - name: again
+            when: "'{{steps.route.outputs.parameters.fallback}}' != '' && ({{inputs.parameters.try}} < {{workflow.parameters.vm-reoffer-cap}} || '{{steps.route.outputs.parameters.host-state}}' == 'busy') && '{{steps.route.outputs.parameters.reoffer}}' != 'stop'"
+            template: routed-vm-second-offer
+            arguments:
+              parameters:
+                - name: since
+                  value: "{{inputs.parameters.since}}"
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: runon
+                  value: "{{inputs.parameters.runon}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: try
+                  value: "{{=asInt(inputs.parameters.try) + 1}}"
+
+    # A vm check that makes images (its "publish" header). The VM pushes
+    # them, with no credential, to a registry that lives only for this
+    # check, and reports each image's digest; then publish, which runs no
+    # PR code, copies those digests to the Overlay's publish-registry with
+    # the credential the VM never sees. The registry has no login, so
+    # publish trusts digests, never tags: an image swapped in under the same
+    # tag isn't the digest the VM reported. Only the run-vm and publish pods
+    # of a publishing check carry the label that lets them reach a registry
+    # (components/cilium, netpol-ci-registry). It takes the VM and this
+    # run's mutex as vm-check does, from its registry to its report.
+    # A release run of the release header's branch also takes the one
+    # ci-release-<owner>.<repo> mutex (release_lock, set by repo-ci), so
+    # two commits of the branch can never release at once (#1206). Argo
+    # takes a template's locks together, so a run waiting for that mutex
+    # holds no VM (janitor rule 1c never sees it as stalled); once it has
+    # it, its stale gate skips it if a newer commit came. Any other publish
+    # check's release_lock is a name only its run uses, so it never waits.
+    - name: vm-publish-check
+      retryStrategy:
+        limit: 1
+        retryPolicy: Always
+      synchronization:
+        semaphores:
+          - configMapKeyRef:
+              name: ci-limits
+              key: vm
+        mutexes:
+          - name: "{{workflow.name}}-vm"
+          - name: "{{inputs.parameters.release_lock}}"
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: publish
+          # A releasing check's release header, "<branch> <secret>
+          # <owner/repo>", in three, and the release step's pinned image
+          # (release-image); empty for a check that only publishes images.
+          - name: release
+            default: ""
+          - name: release_secret
+            default: ""
+          - name: release_repo
+            default: ""
+          - name: release_image
+            default: ""
+          # The publish check's own mutex (above); repo-ci always sets it.
+          - name: release_lock
+      steps:
+        # As vm-check's: a newer commit makes the check pointless, so no
+        # registry, no VM and nothing published.
+        - - name: gate
+            template: stale-gate
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+        - - name: registry
+            when: "'{{steps.gate.outputs.parameters.stale}}' == ''"
+            template: registry
+        - - name: source
+            when: "'{{steps.gate.outputs.parameters.stale}}' == ''"
+            template: source
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: tested
+                  value: "{{workflow.parameters.tested}}"
+        - - name: run
+            when: "'{{steps.gate.outputs.parameters.stale}}' == ''"
+            template: run-vm
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: urls
+                  value: "{{steps.source.outputs.parameters.urls}}"
+                - name: secret
+                  value: "{{steps.source.outputs.parameters.secret}}"
+                - name: minted
+                  value: "{{steps.source.outputs.parameters.minted}}"
+                - name: timeout
+                  value: "{{steps.source.outputs.parameters.timeout}}"
+                - name: deadline
+                  value: "{{steps.source.outputs.parameters.deadline}}"
+                - name: registry
+                  value: "{{steps.registry.ip}}:5000"
+                - name: registry-client
+                  value: "true"
+        - - name: publish
+            when: "'{{steps.gate.outputs.parameters.stale}}' == ''"
+            template: publish
+            arguments:
+              parameters:
+                - name: images
+                  value: "{{inputs.parameters.publish}}"
+                - name: digests
+                  value: "{{steps.run.outputs.parameters.digests}}"
+                - name: registry
+                  value: "{{steps.registry.ip}}:5000"
+                - name: rc
+                  value: "{{steps.run.outputs.parameters.rc}}"
+                - name: why
+                  value: "{{steps.run.outputs.parameters.why}}"
+        # A releasing check on its release branch (the run's ref is the
+        # header's <branch>, so never a pull request): a fresh download of
+        # the tested commit for the release pod, then the release itself,
+        # which runs the check's release mode with the release App's token.
+        # Both decide from the inputs alone, so they are skipped (not run
+        # and failed) everywhere else; release passes a failed check's
+        # result through without releasing.
+        - - name: release-source
+            when: "'{{steps.gate.outputs.parameters.stale}}' == '' && '{{inputs.parameters.release}}' != '' && '{{inputs.parameters.release}}' == '{{workflow.parameters.ref}}'"
+            template: source
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: ""
+                - name: tested
+                  value: "{{workflow.parameters.tested}}"
+        - - name: release
+            when: "'{{steps.gate.outputs.parameters.stale}}' == '' && '{{inputs.parameters.release}}' != '' && '{{inputs.parameters.release}}' == '{{workflow.parameters.ref}}'"
+            template: release
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: app
+                  value: "{{inputs.parameters.release_secret}}"
+                - name: target
+                  value: "{{inputs.parameters.release_repo}}"
+                - name: image
+                  value: "{{inputs.parameters.release_image}}"
+                - name: secret
+                  value: "{{steps.release-source.outputs.parameters.secret}}"
+                - name: urls
+                  value: "{{steps.release-source.outputs.parameters.urls}}"
+                - name: digests
+                  value: "{{steps.run.outputs.parameters.digests}}"
+                - name: registry
+                  value: "{{steps.registry.ip}}:5000"
+                - name: rc
+                  value: "{{steps.publish.outputs.parameters.rc}}"
+                - name: why
+                  value: "{{steps.publish.outputs.parameters.why}}"
+        # As vm-check's report: a report that still fails doesn't run the
+        # whole check again; the vm run's finish closes its status. A check
+        # that released reports the release's result (report-release).
+        - - name: report
+            when: "'{{steps.gate.outputs.parameters.stale}}' == '' && ('{{inputs.parameters.release}}' == '' || '{{inputs.parameters.release}}' != '{{workflow.parameters.ref}}')"
+            continueOn:
+              failed: true
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: rc
+                  value: "{{steps.publish.outputs.parameters.rc}}"
+                - name: why
+                  value: "{{steps.publish.outputs.parameters.why}}"
+                - name: phases
+                  value: "{{steps.run.outputs.parameters.phases}}"
+                - name: lane
+                  value: vm
+                - name: check-seconds
+                  value: "{{steps.run.outputs.parameters.phase_check}}"
+          - name: report-release
+            when: "'{{steps.gate.outputs.parameters.stale}}' == '' && '{{inputs.parameters.release}}' != '' && '{{inputs.parameters.release}}' == '{{workflow.parameters.ref}}'"
+            continueOn:
+              failed: true
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: rc
+                  value: "{{steps.release.outputs.parameters.rc}}"
+                - name: why
+                  value: "{{steps.release.outputs.parameters.why}}"
+                - name: phases
+                  value: "{{steps.run.outputs.parameters.phases}}"
+                - name: lane
+                  value: vm
+                - name: check-seconds
+                  value: "{{steps.run.outputs.parameters.phase_check}}"
+          - name: report-stale
+            when: "'{{steps.gate.outputs.parameters.stale}}' != ''"
+            continueOn:
+              failed: true
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: why
+                  value: "superseded by {{steps.gate.outputs.parameters.stale}}"
+
+    # The throwaway registry: plain HTTP, no login, gone when the check ends.
+    - name: registry
+      daemon: true
+      metadata:
+        labels:
+          argo-ci/registry: "true"
+      container:
+        image: docker.io/library/registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+        readinessProbe:
+          httpGet:
+            path: /v2/
+            port: 5000
+          periodSeconds: 2
+        volumeMounts:
+          - name: ci
+            mountPath: /var/lib/registry
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+
+    # Copies a vm check's images from its registry to the Overlay's
+    # publish-registry, as pr-<n>-<sha> or <branch>-<sha>. Runs no PR code:
+    # the tag comes from the run's parameters, only the images the check's
+    # header (from the default branch) names are copied, and each by the
+    # digest the VM reported. Its rc and why are the check's: a check that
+    # failed publishes nothing, and a failed push fails the check.
+    - name: publish
+      metadata:
+        labels:
+          argo-ci/registry-client: "true"
+      inputs:
+        parameters:
+          - name: images
+          - name: digests
+          - name: registry
+          - name: rc
+          - name: why
+            default: ""
+      outputs:
+        parameters:
+          - name: rc
+            valueFrom:
+              path: /tmp/rc
+          - name: why
+            valueFrom:
+              path: /tmp/why
+              default: ""
+      script:
+        image: docker.io/library/alpine:3.22.4@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601
+        command: [sh]
+        env:
+          - name: SHA
+            value: "{{workflow.parameters.sha}}"
+          - name: REF
+            value: "{{workflow.parameters.ref}}"
+          - name: IMAGES
+            value: "{{inputs.parameters.images}}"
+          - name: DIGESTS
+            value: "{{inputs.parameters.digests}}"
+          - name: REGISTRY
+            value: "{{inputs.parameters.registry}}"
+          - name: RC
+            value: "{{inputs.parameters.rc}}"
+          - name: WHY
+            value: "{{inputs.parameters.why}}"
+          - name: PUBLISH_REGISTRY
+            value: "$(PUBLISH_REGISTRY)"
+          - name: DOCKER_CONFIG
+            value: /publish-push
+        volumeMounts:
+          - name: publish-push
+            mountPath: /publish-push
+            readOnly: true
+          - name: ci
+            mountPath: /ci
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        source: |
+          set -eu
+          printf '%s' "$RC" >/tmp/rc
+          printf '%s' "$WHY" >/tmp/why
+          [ "$RC" = 0 ] || exit 0
+          # A check that only releases (no publish header) has no images.
+          [ -n "$IMAGES" ] || exit 0
+          fail() { echo "$1" | tee /tmp/why >&2; echo 1 >/tmp/rc; exit 0; }
+          case "$REF" in
+            pull/*) tag="pr-${REF#pull/}-$SHA" ;;
+            *) tag="$REF-$SHA" ;;
+          esac
+          case "$tag" in *[!a-zA-Z0-9_.-]*) fail "can't tag images for $REF" ;; esac
+          [ -n "$PUBLISH_REGISTRY" ] || fail "no publish-registry set for this Install"
+          [ -s /publish-push/config.json ] || fail "no push credential for $PUBLISH_REGISTRY (Secret $(PUBLISH_SECRET))"
+          wget -qO /tmp/crane.tgz https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_x86_64.tar.gz
+          echo "c1d593d01551f2c9a3df5ca0a0be4385a839bd9b86d4a76e18d7b17d16559127  /tmp/crane.tgz" | sha256sum -c - >/dev/null
+          tar -xzf /tmp/crane.tgz -C /usr/local/bin crane
+          for i in $IMAGES; do
+            digest=$(printf '%s\n' "$DIGESTS" | sed -n "s|^$i \(sha256:[0-9a-f]\{64\}\)\$|\1|p" | head -n 1)
+            [ -n "$digest" ] || fail "the check made no image $i"
+            rm -rf /ci/image
+            crane pull --insecure --format oci "$REGISTRY/$i@$digest" /ci/image ||
+              fail "the check made no image $i"
+            crane push /ci/image "$PUBLISH_REGISTRY/$i:$tag" || fail "push to $PUBLISH_REGISTRY failed: $i:$tag"
+            echo "pushed $PUBLISH_REGISTRY/$i:$tag"
+          done
+
+    # A releasing check's release (its "release" header, "<branch> <secret>
+    # <owner/repo>"), after the check passed in its VM, on <branch> only:
+    # the step that holds the release App's key, which the VM never sees.
+    # It runs no pull request's code: only a run of the header's branch
+    # (never pull/<n>) gets here, and the check file comes from the
+    # default branch's ci-checks. Its own download of the tested commit
+    # (release-source's Secret, read and revoked by the init container, so
+    # the release never holds the CI App's token), then the check file's
+    # release mode, CI_RELEASE=1 in the source with GITHUB_TOKEN set to an
+    # installation token for <owner/repo> only (contents write), and
+    # CI_REGISTRY and CI_DIGESTS: what the VM built, by digest, in the
+    # check's throwaway registry (the release mode trusts digests, never
+    # tags, and need not build again). The token is minted
+    # from the App key in Secret <secret> (app-id, private-key) and revoked
+    # at the end. Exit 75 means "not yet" (EX_TEMPFAIL: what it needs is not
+    # there yet): tried again after 2, 4 and 8 minutes, then left for the
+    # next commit of the branch, which runs it again (the release mode must
+    # be safe to repeat), and the check passes. Any other non-zero fails the
+    # check. A check that failed in its VM is passed through: nothing is
+    # released. Runs as ci-release, the only ServiceAccount whose pods may
+    # name a ci-release-* Secret (rbac.yaml).
+    - name: release
+      serviceAccountName: ci-release
+      activeDeadlineSeconds: 1800
+      metadata:
+        labels:
+          argo-ci/registry-client: "true"
+        annotations:
+          argo-ci/check: "{{inputs.parameters.name}}"
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: app # the Secret with the release App's app-id and private-key
+          - name: target # owner/repo the release goes to
+          - name: image
+          - name: secret # release-source's Secret: the download line
+          - name: urls # release-source's links, when it made no Secret
+            default: ""
+          # What the VM handed over: "<project>/<name> <digest>" lines in
+          # its /tmp/digests, in this check's throwaway registry.
+          - name: digests
+            default: ""
+          - name: registry
+          - name: rc
+          - name: why
+            default: ""
+      outputs:
+        parameters:
+          - name: rc
+            valueFrom:
+              path: /tmp/rc
+          - name: why
+            valueFrom:
+              path: /tmp/why
+              default: ""
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        runAsNonRoot: true
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # As the Sandbox Lane's download: the token line is in this
+        # container's environment only, and is revoked whether or not the
+        # download worked. A check that failed downloads nothing.
+        - name: source
+          image: docker.io/library/buildpack-deps:bookworm-curl@sha256:a74523d7cca2436f4e3b6f5e47049d1830efbf473c33ebdf5a666f6f77425ebf
+          command: [sh, -c]
+          args:
+            - |
+              set -eu
+              mkdir -p /ci/src /ci/home /ci/tmp
+              printf '%s\n' "${SOURCE:-}" >/tmp/source
+              unset SOURCE
+              ok=1
+              if [ "$RC" = 0 ]; then
+                # Links (when source could make no Secret) carry no token.
+                printf '%s\n' "$URLS" | while read -r dir url; do
+                  [ -n "$url" ] || continue
+                  curl -fsSL --retry 4 --retry-all-errors --retry-delay 3 --max-time 300 -o /ci/tmp/source.tgz "$url" &&
+                    tar -xzf /ci/tmp/source.tgz --strip-components=1 -C /ci/src && rm -f /ci/tmp/source.tgz
+                done || ok=
+                while read -r dir url token; do
+                  [ -n "$token" ] || continue
+                  if curl -fsSL --retry 4 --retry-all-errors --retry-delay 3 --max-time 300 \
+                      -o /ci/tmp/source.tgz -H "Authorization: Bearer $token" \
+                      -H "Accept: application/vnd.github+json" "$url" &&
+                      tar -xzf /ci/tmp/source.tgz --strip-components=1 -C /ci/src; then
+                    rm -f /ci/tmp/source.tgz
+                    echo "downloaded /ci/$dir"
+                  else
+                    echo "couldn't download /ci/$dir" >&2
+                    ok=
+                  fi
+                done </tmp/source
+              fi
+              while read -r dir url token; do
+                [ -n "$token" ] || continue
+                code=$(curl -sS -o /dev/null -w '%{http_code}' --retry 2 --max-time 60 -X DELETE \
+                  -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" \
+                  "${url%%/repos/*}/installation/token") || code=000
+                case "$code" in
+                  204 | 401) ;;
+                  *) echo "couldn't revoke the token for /ci/$dir (HTTP $code)" >&2; ok= ;;
+                esac
+              done </tmp/source
+              rm -f /tmp/source
+              [ -n "$ok" ]
+          env:
+            - name: RC
+              value: "{{inputs.parameters.rc}}"
+            - name: URLS
+              value: "{{inputs.parameters.urls}}"
+            - name: SOURCE
+              valueFrom:
+                secretKeyRef:
+                  name: "{{inputs.parameters.secret}}"
+                  key: urls
+                  optional: true
+          volumeMounts:
+            - name: ci
+              mountPath: /ci
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      script:
+        image: "{{inputs.parameters.image}}"
+        command: [sh]
+        workingDir: /ci/src
+        env:
+          - name: REPO
+            value: "{{workflow.parameters.repo}}"
+          - name: SHA
+            value: "{{workflow.parameters.tested}}"
+          - name: REF
+            value: "{{workflow.parameters.ref}}"
+          - name: FILE
+            value: "{{inputs.parameters.file}}"
+          - name: TARGET
+            value: "{{inputs.parameters.target}}"
+          - name: APP
+            value: "{{inputs.parameters.app}}"
+          - name: RC
+            value: "{{inputs.parameters.rc}}"
+          - name: WHY
+            value: "{{inputs.parameters.why}}"
+          - name: CI_REGISTRY
+            value: "{{inputs.parameters.registry}}"
+          - name: CI_DIGESTS
+            value: "{{inputs.parameters.digests}}"
+          - name: HOME
+            value: /ci/home
+          - name: TMPDIR
+            value: /ci/tmp
+          # Seconds between tries after an exit 75 (tests make them short).
+          - name: RELEASE_WAITS
+            value: "120 240 480"
+          - name: APP_ID
+            valueFrom:
+              secretKeyRef:
+                name: "{{inputs.parameters.app}}"
+                key: app-id
+                optional: true
+          - name: APP_KEY
+            valueFrom:
+              secretKeyRef:
+                name: "{{inputs.parameters.app}}"
+                key: private-key
+                optional: true
+        volumeMounts:
+          - name: ci
+            mountPath: /ci
+          - name: release-app
+            mountPath: /github-app
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+          - name: ci-checks
+            mountPath: /ci-checks
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 1Gi
+        source: |
+          set -eu
+          printf '%s' "$RC" >/tmp/rc
+          printf '%s' "$WHY" >/tmp/why
+          # The check failed in its VM: its result stands, nothing is released.
+          if [ "$RC" != 0 ]; then
+            unset APP_ID APP_KEY
+            exit 0
+          fi
+          fail() { echo "$1" | tee /tmp/why >&2; echo 1 >/tmp/rc; exit 0; }
+          # The App key goes to a memory-only file for github.sh's token_for,
+          # never to the log, and out of this shell's environment.
+          # No Secret at all (the App and its Secret are made after
+          # the merge that wires this step): the Check's own result stands
+          # and nothing is released yet. A half-filled Secret still fails.
+          if [ -z "${APP_ID:-}" ] && [ -z "${APP_KEY:-}" ]; then
+            echo "release: no Secret $APP yet; check passed, nothing released" | tee /tmp/why
+            exit 0
+          fi
+          umask 077
+          printf '%s' "${APP_ID:-}" >/github-app/app-id
+          printf '%s\n' "${APP_KEY:-}" >/github-app/private-key
+          unset APP_ID APP_KEY
+          [ -s /github-app/app-id ] && [ "$(wc -c </github-app/private-key)" -gt 1 ] ||
+            fail "release: no GitHub App key in Secret $APP (app-id, private-key); nothing released"
+          . /ci-scripts/github.sh
+          token=$(token_for "$TARGET" '{"contents":"write"}' 2>/tmp/mint.err) || token=
+          rm -f /github-app/private-key
+          [ -n "$token" ] || fail "release: no token for $TARGET ($(head -c 200 /tmp/mint.err)); nothing released"
+          revoke() {
+            curl -sS -o /dev/null --max-time 30 -X DELETE -H "Authorization: Bearer $token" \
+              -H "Accept: application/vnd.github+json" "$API/installation/token" || true
+          }
+          try=1
+          for wait in $RELEASE_WAITS end; do
+            echo "release: $FILE, try $try, for $TARGET at $REF ${SHA%"${SHA#???????}"}"
+            rc=0
+            CI_RELEASE=1 GITHUB_TOKEN=$token bash "/ci-checks/$FILE" || rc=$?
+            [ "$rc" = 75 ] || break
+            [ "$wait" != end ] || break
+            echo "release: not ready yet (exit 75); trying again in ${wait}s"
+            sleep "$wait"
+            try=$((try + 1))
+          done
+          revoke
+          case "$rc" in
+            0) echo "release: done" ;;
+            75)
+              echo "release: still not ready after $try tries (exit 75); the next commit of $REF tries again" |
+                tee /tmp/why ;;
+            *) fail "release failed (exit $rc) for $TARGET" ;;
+          esac
+
+    # Waits, holding no pod: the pause before a vm check's next offer.
+    - name: pause
+      inputs:
+        parameters:
+          - name: seconds
+      suspend:
+        duration: "{{inputs.parameters.seconds}}"
+
+    # The sandbox checks this run offers to a Pull Lane host (a run-on
+    # header). parallelism is the per-run cap (#1052): at most 4 of them are
+    # active at once, so one big commit can't take every route slot (29 Nov
+    # 2026: two vm runs of one repo held 7 and 6 of 14) and the others wait
+    # for this run's own turn, not for a shared slot. Argo counts a routed
+    # check while it is active (offered, in its fallback, or waiting for a
+    # lock); one not yet started is not a node and holds nothing. The vm
+    # checks have their own cap (routed-vm-checks), so sandbox fallbacks
+    # never hold them back (#1228). An Overlay can patch either.
+    - name: routed-checks
+      parallelism: 4
+      steps:
+        # A sandbox check whose header says `run-on: <lane>` (and that the
+        # Install routes, ci-limits run-on-lanes) goes to a host's Pull
+        # Agent first; it runs in the Sandbox Lane only if that fails.
+        - - name: routed
+            template: routed-check
+            withParam: "{{workflow.parameters.sandbox}}"
+            when: "'{{item.runon}}' != ''"
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{item.name}}"
+                - name: file
+                  value: "{{item.file}}"
+                - name: fetch
+                  value: "{{item.fetch}}"
+                - name: image
+                  value: "{{item.image}}"
+                - name: runon
+                  value: "{{item.runon}}"
+                - name: services
+                  value: "{{item.services}}"
+                - name: group
+                  value: "{{item.group}}"
+                - name: shard
+                  value: "{{item.shard}}"
+                - name: shards
+                  value: "{{item.shards}}"
+
+    # With ci-limits vm-run-on set, every vm check goes to that Pull Lane
+    # host first, side by side (the host sizes its own slots); it takes the
+    # cluster's VM (vm-check) only if the host did not run it. Its own
+    # per-run cap, beside routed-checks' 4: on 3 Dec 2026 one run's five
+    # vm checks sat behind three sandbox fallbacks in one shared loop
+    # for over an hour, never offered to an idle pull-host-1 (#1228). 4 + 2 keeps
+    # one run under a share of 7, so another run of the repo still gets a
+    # route slot.
+    - name: routed-vm-checks
+      parallelism: 2
+      steps:
+        - - name: routed-vm
+            template: routed-vm-check
+            withParam: "{{workflow.parameters.checks}}"
+            when: "'{{item.runon}}' != ''"
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{item.name}}"
+                - name: file
+                  value: "{{item.file}}"
+                - name: fetch
+                  value: "{{item.fetch}}"
+                - name: image
+                  value: "{{item.image}}"
+                - name: runon
+                  value: "{{item.runon}}"
+                - name: group
+                  value: "{{item.group}}"
+                - name: shard
+                  value: "{{item.shard}}"
+                - name: shards
+                  value: "{{item.shards}}"
+
+    # A routed-check's offer to a Pull Lane host: the router's route, under
+    # the repo's share of the route slots (limits.yaml, "Shares"): at most
+    # route.<share> of this repo's routed checks are offered at once, across
+    # all its runs. It is taken here, around the router's route (which takes
+    # route itself), and not beside route in the router: Argo hands a lock
+    # only to the front of its queue, so with both on one template a check
+    # whose repo is at its share would stand at the front of route's queue
+    # and hold back every other repo. Taken first, the share only ever holds
+    # back its own repo. It is held for the offer only: a check that fell
+    # back runs in the Sandbox Lane under the sandbox lock alone (#1228).
+    # The outputs routed-check reads are passed on, with the router's
+    # defaults.
+    - name: routed-offer
+      synchronization:
+        semaphores:
+          - configMapKeyRef:
+              name: ci-limits
+              key: "route.{{workflow.parameters.share}}"
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: image
+          - name: lane
+          - name: attempt
+          - name: services
+          - name: shard
+          - name: shards
+          - name: base
+      steps:
+        - - name: route
+            templateRef:
+              name: pull-lane-router
+              template: route
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: lane
+                  value: "{{inputs.parameters.lane}}"
+                - name: attempt
+                  value: "{{inputs.parameters.attempt}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: base
+                  value: "{{inputs.parameters.base}}"
+      outputs:
+        parameters:
+          - name: fallback
+            valueFrom:
+              parameter: "{{steps.route.outputs.parameters.fallback}}"
+              default: router-died
+          - name: reoffer
+            valueFrom:
+              parameter: "{{steps.route.outputs.parameters.reoffer}}"
+              default: ""
+          - name: rc
+            valueFrom:
+              parameter: "{{steps.route.outputs.parameters.rc}}"
+              default: ""
+          - name: why
+            valueFrom:
+              parameter: "{{steps.route.outputs.parameters.why}}"
+              default: ""
+          - name: phases
+            valueFrom:
+              parameter: "{{steps.route.outputs.parameters.phases}}"
+              default: ""
+          - name: phase_check
+            valueFrom:
+              parameter: "{{steps.route.outputs.parameters.phase_check}}"
+              default: ""
+          - name: offered-at
+            valueFrom:
+              parameter: "{{steps.route.outputs.parameters.offered-at}}"
+              default: ""
+
+    # A `# argo-ci fallback: none` routed-check's re-offers to the host
+    # (routed-vm-second-offer), under the repo's share of the route slots, as
+    # routed-vm-check holds it around its own: they are offers to a host, so
+    # they count against the share across the repo's runs (#1052), as they
+    # did when routed-check held it for its whole body (before #1228). It is
+    # a template of its own, not a lock on routed-vm-second-offer, because
+    # routed-vm-check already holds the share around that template, and a
+    # second take of the same share inside it could wait forever.
+    - name: routed-reoffer
+      synchronization:
+        semaphores:
+          - configMapKeyRef:
+              name: ci-limits
+              key: "route.{{workflow.parameters.share}}"
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: image
+          - name: runon
+          - name: services
+          - name: group
+          - name: shard
+          - name: shards
+          # The first offer's offered-at: the busy wait counts from it.
+          - name: since
+            value: ""
+      steps:
+        - - name: again
+            template: routed-vm-second-offer
+            arguments:
+              parameters:
+                - name: since
+                  value: "{{inputs.parameters.since}}"
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: runon
+                  value: "{{inputs.parameters.runon}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"

@@ -1,0 +1,21 @@
+# The Run Record service: a Kustomize base like the Engine's. It names no repo,
+# organisation or cluster. An Install lists this folder as a resource, sets
+# the values in overlay-values.yaml, and supplies the Secret
+# run-record-postgres (README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - overlay-values.yaml
+  - deployment.yaml
+  - service.yaml
+  - cronjob.yaml
+vars:
+  - name: RUN_RECORD_NAMESPACE
+    objref: {apiVersion: v1, kind: ConfigMap, name: run-record-overlay}
+    fieldref: {fieldpath: data.namespace}
+  - name: LOG_LINK_TEMPLATE
+    objref: {apiVersion: v1, kind: ConfigMap, name: run-record-overlay}
+    fieldref: {fieldpath: data.log-link-template}
+  - name: RETENTION_DAYS
+    objref: {apiVersion: v1, kind: ConfigMap, name: run-record-overlay}
+    fieldref: {fieldpath: data.retention-days}

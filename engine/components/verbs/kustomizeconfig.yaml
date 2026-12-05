@@ -1,0 +1,6 @@
+# The guards' CEL holds the Engine's $(CI_NAMESPACE) (admission.yaml).
+varReference:
+  - kind: ValidatingAdmissionPolicy
+    path: spec/matchConditions/expression
+  - kind: WorkflowTemplate
+    path: spec/templates/priorityClassName

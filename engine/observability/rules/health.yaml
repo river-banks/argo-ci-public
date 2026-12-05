@@ -1,0 +1,366 @@
+# Health signals (spec #476): each component says which dependency it can't
+# reach and why, when it last worked, and a component that stops saying so is
+# itself an alert. Tests: health.test.yaml.
+#
+# argo_ci_dependency_up{component, dependency, reason} is 1 (reason ok) when
+# the component's last call to the dependency worked, else 0 with one reason
+# from the fixed list in watch/dep-reason.sh. One series per (component,
+# dependency), so a new reason replaces the old one. The long-running
+# components (ci-watch, the reconciler) serve their own series; ci-watch
+# serves the short-lived components': the poller's and the janitor's (#483)
+# from the `deps` output of their latest finished run, the Pull Lane router's
+# and status reporting's (#486) from the `deps` output of the route step and
+# of the exit handler's finish step in the latest runs, the pull agent's (#484)
+# from the requests it counts (ci_agent_api_requests_total, pushed by the
+# host through the Intake) with one series per lane.
+#
+# argo_ci:last_success_timestamp_seconds{component} is when each component
+# last did its job, under one name, built from the series that already exist
+# (the reconciler's last good sweep, ci-watch's last read, the Pull Lane
+# router's last decision, and status reporting's last posted Status) and, for the poller and the janitor, the time of
+# the last run of their CronWorkflow that succeeded, which ci-watch keeps
+# (argo_ci_cron_last_success_timestamp_seconds), and for the pull agent, the
+# last time one of its requests got a 2xx, per lane. Whoever adds a periodic component
+# records its argo_ci:expected_interval_seconds too, and ArgoCIComponentStale
+# covers it with no new alert. An empty query is Unknown, never fine: see
+# ArgoCISignalMissing.
+#
+# The alerts carry component: argo-ci, which the Overlay's route matches on,
+# so the component the signal is about is the `part` label.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-health
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: health
+spec:
+  groups:
+    - name: argo-ci-health
+      rules:
+        # A dependency that has not worked for 5 minutes; a short blip does
+        # not page. The reason is in the labels and the summary, so the
+        # first look tells a credential problem from a network one.
+        - alert: ArgoCIDependencyDown
+          expr: >-
+            label_replace(
+              argo_ci_dependency_up{namespace="$(CI_NAMESPACE)"} == 0,
+              "part", "$1", "component", "(.+)"
+            )
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            cause: "A component of Argo CI can't reach something it depends on"
+            summary: "Argo CI: {{ $labels.part }} can't reach {{ $labels.dependency }} ({{ $labels.reason }})"
+            description: >-
+              {{ $labels.part }} has not reached {{ $labels.dependency }} for
+              5 minutes, because of {{ $labels.reason }}. The runbook says what
+              each reason means.
+            dashboard_url: "$(GRAFANA)/d/argo-ci-overview"
+            runbook_url: "$(RUNBOOK)#argocidependencydown"
+        # A component that stopped reporting its dependency, or its last
+        # success, reads as unknown, never as fine: an empty query is the
+        # same blind spot as a 0. A reconciler held at 0 replicas (an
+        # Overlay that has not built its image) is meant to be quiet.
+        # The pull agent is judged per lane, and only for a lane that has
+        # polled in the last day: a lane that never polled is not expected to
+        # report.
+        - alert: ArgoCISignalMissing
+          expr: >-
+            (
+              label_replace(
+                absent(argo_ci_dependency_up{namespace="$(CI_NAMESPACE)",component="reconciler",dependency="kubernetes-api"}),
+                "part", "reconciler", "dependency", ".*"
+              )
+              unless on () (max(kube_deployment_spec_replicas{namespace="$(CI_NAMESPACE)",deployment="ci-reconciler"}) == 0)
+            )
+            or
+            label_replace(
+              absent(argo_ci_dependency_up{namespace="$(CI_NAMESPACE)",component="ci-watch",dependency="kubernetes-api"}),
+              "part", "ci-watch", "dependency", ".*"
+            )
+            or
+            (
+              label_replace(
+                absent(argo_ci:last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",component="reconciler"}),
+                "part", "reconciler", "component", ".*"
+              )
+              unless on () (max(kube_deployment_spec_replicas{namespace="$(CI_NAMESPACE)",deployment="ci-reconciler"}) == 0)
+            )
+            or
+            label_replace(
+              absent(argo_ci:last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",component="ci-watch"}),
+              "part", "ci-watch", "component", ".*"
+            )
+            or
+            label_replace(
+              absent(argo_ci_dependency_up{namespace="$(CI_NAMESPACE)",component="poller",dependency="github-api"}),
+              "part", "poller", "dependency", ".*"
+            )
+            or
+            label_replace(
+              absent(argo_ci_dependency_up{namespace="$(CI_NAMESPACE)",component="janitor",dependency="kubernetes-api"}),
+              "part", "janitor", "dependency", ".*"
+            )
+            or
+            (
+              label_replace(
+                absent(argo_ci_dependency_up{namespace="$(CI_NAMESPACE)",component="router",dependency="kubernetes-api"}),
+                "part", "router", "dependency", ".*"
+              )
+              and on () (count(count_over_time(argo_ci_pull_decision_timestamp_seconds{namespace="$(CI_NAMESPACE)"}[1d])) > 0)
+            )
+            or
+            (
+              label_replace(
+                absent(argo_ci_dependency_up{namespace="$(CI_NAMESPACE)",component="status-reporting",dependency="github-api"}),
+                "part", "status-reporting", "dependency", ".*"
+              )
+              and on () (max_over_time(sum(argo_ci_runs{namespace="$(CI_NAMESPACE)"})[1d:5m]) > 0)
+            )
+            or
+            (
+              label_replace(
+                absent(argo_ci:last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",component="status-reporting"}),
+                "part", "status-reporting", "component", ".*"
+              )
+              and on () (max_over_time(sum(argo_ci_runs{namespace="$(CI_NAMESPACE)"})[1d:5m]) > 0)
+            )
+            or
+            label_replace(
+              absent(argo_ci:last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",component="poller"}),
+              "part", "poller", "component", ".*"
+            )
+            or
+            label_replace(
+              absent(argo_ci:last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",component="janitor"}),
+              "part", "janitor", "component", ".*"
+            )
+            or
+            label_replace(
+              label_replace(
+                label_replace(
+                  group by (lane) (count_over_time(ci_agent_polls_total[1d]))
+                  unless on (lane) group by (lane) (argo_ci_dependency_up{namespace="$(CI_NAMESPACE)",component="pull-agent",dependency="argo-server"}),
+                  "part", "pull-agent", "lane", ".*"
+                ),
+                "dependency", "argo-server", "lane", ".*"
+              ),
+              "namespace", "$(CI_NAMESPACE)", "lane", ".*"
+            )
+            or
+            label_replace(
+              label_replace(
+                group by (lane) (count_over_time(ci_agent_polls_total[1d]))
+                unless on (lane) group by (lane) (argo_ci:last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",component="pull-agent"}),
+                "part", "pull-agent", "lane", ".*"
+              ),
+              "namespace", "$(CI_NAMESPACE)", "lane", ".*"
+            )
+          for: 15m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            cause: "A component of Argo CI stopped reporting whether it can reach its dependencies"
+            summary: "Argo CI: {{ $labels.part }} no longer reports its health"
+            description: >-
+              No argo_ci_dependency_up or last-success series for
+              {{ $labels.part }} in 15 minutes. The component is down, its
+              metrics are not scraped, or it was changed so that it no longer
+              reports. Nobody can tell what it can reach, or when it last
+              worked.
+            dashboard_url: "$(GRAFANA)/d/argo-ci-overview"
+            runbook_url: "$(RUNBOOK)#argocisignalmissing"
+    # The pull agent (ci-pull-agent on a host such as pull-host-1) counts every
+    # request it makes to Argo's job source: ci_agent_api_requests_total
+    # {lane, op, code}, code the HTTP status or `error`. A lane/op/code is
+    # failing when it got that code in the last 5 minutes and that op got
+    # no 2xx and no 409 (a lost claim race) in the same time. The code maps
+    # to one of dep-reason.sh's reasons: 401, 403, 404, 400 or 422 (admission
+    # refused the run), 5xx, else other (error, timeout, anything else).
+    - name: argo-ci-health-pull-agent
+      rules:
+        - record: argo_ci:pull_agent_failing_requests:increase5m
+          expr: >-
+            sum by (lane, op, code) (increase(ci_agent_api_requests_total{code!~"2..|409"}[5m])) > 0
+            unless on (lane, op)
+            sum by (lane, op) (increase(ci_agent_api_requests_total{code=~"2..|409"}[5m])) > 0
+        # One series per lane: 0 with the reason of its most frequent failing
+        # code, else 1 (ok) for a lane that is making requests.
+        - record: argo_ci_dependency_up
+          labels:
+            component: pull-agent
+            dependency: argo-server
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            0 * max by (lane, reason) (
+              label_replace(
+                label_replace(
+                  label_replace(
+                    label_replace(
+                      label_replace(
+                        label_replace(
+                          topk by (lane) (1, sum by (lane, code) (argo_ci:pull_agent_failing_requests:increase5m)),
+                          "reason", "other", "code", ".*"
+                        ),
+                        "reason", "unauthorized_401", "code", "401"
+                      ),
+                      "reason", "forbidden_403", "code", "403"
+                    ),
+                    "reason", "not_found_404", "code", "404"
+                  ),
+                  "reason", "admission_denied", "code", "400|422"
+                ),
+                "reason", "server_5xx", "code", "5.."
+              )
+            )
+        - record: argo_ci_dependency_up
+          labels:
+            component: pull-agent
+            dependency: argo-server
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            label_replace(
+              group by (lane) (ci_agent_api_requests_total)
+              unless on (lane) argo_ci:pull_agent_failing_requests:increase5m,
+              "reason", "ok", "lane", ".*"
+            )
+    - name: argo-ci-health-last-success
+      rules:
+        - record: argo_ci:last_success_timestamp_seconds
+          labels:
+            component: reconciler
+            namespace: $(CI_NAMESPACE)
+          expr: max(argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="$(CI_NAMESPACE)"})
+        - record: argo_ci:last_success_timestamp_seconds
+          labels:
+            component: ci-watch
+            namespace: $(CI_NAMESPACE)
+          expr: max(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"})
+        # The router decides only when a Check goes to a host, and ci-watch
+        # lists the last 2 hours of decisions, so this one is empty after a
+        # quiet night. That is why it has no expected interval below: a
+        # quiet router is not a stale one.
+        - record: argo_ci:last_success_timestamp_seconds
+          labels:
+            component: router
+            namespace: $(CI_NAMESPACE)
+          expr: max(argo_ci_pull_decision_timestamp_seconds{namespace="$(CI_NAMESPACE)"})
+        # The poller and the janitor are CronWorkflows: their last success is
+        # the end of the last run that succeeded, which ci-watch publishes
+        # and keeps after Argo deletes the run. A poller that is scheduled but
+        # fails every run therefore reads as stale, not as healthy.
+        - record: argo_ci:last_success_timestamp_seconds
+          labels:
+            component: poller
+            namespace: $(CI_NAMESPACE)
+          expr: max(argo_ci_cron_last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="github-poller"})
+        - record: argo_ci:last_success_timestamp_seconds
+          labels:
+            component: janitor
+            namespace: $(CI_NAMESPACE)
+          expr: max(argo_ci_cron_last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="ci-janitor"})
+        # The pull agent: the last time any request of a lane got a 2xx, found
+        # as the last minute in the past day in which that lane's 2xx counters
+        # went up (they only count what the host pushed, so a host that goes
+        # silent stops here). One series per lane.
+        - record: argo_ci:last_success_timestamp_seconds
+          labels:
+            component: pull-agent
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            max by (lane) (
+              max_over_time(
+                timestamp(
+                  sum by (lane) (ci_agent_api_requests_total{code=~"2.."})
+                  > sum by (lane) (ci_agent_api_requests_total{code=~"2.."} offset 1m)
+                )[1d:1m]
+              )
+            )
+        # Status reporting is the Run's exit handler: its last success is when
+        # ci-watch last saw one post (it keeps that after Argo deletes the
+        # run). It has no expected interval: a repo with no commits posts
+        # nothing, and that is not a stale component.
+        - record: argo_ci:last_success_timestamp_seconds
+          labels:
+            component: status-reporting
+            namespace: $(CI_NAMESPACE)
+          expr: max(argo_ci_status_post_last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)"})
+        # How often each periodic component should succeed, in seconds: the
+        # Overlay's values (reconciler-interval-seconds, watch-interval-seconds,
+        # poller-interval-seconds, janitor-interval-seconds,
+        # pull-agent-interval-seconds).
+        - record: argo_ci:expected_interval_seconds
+          labels:
+            component: reconciler
+            namespace: $(CI_NAMESPACE)
+          expr: vector($(RECONCILER_INTERVAL))
+        - record: argo_ci:expected_interval_seconds
+          labels:
+            component: ci-watch
+            namespace: $(CI_NAMESPACE)
+          expr: vector($(WATCH_INTERVAL))
+        - record: argo_ci:expected_interval_seconds
+          labels:
+            component: poller
+            namespace: $(CI_NAMESPACE)
+          expr: vector($(POLLER_INTERVAL))
+        - record: argo_ci:expected_interval_seconds
+          labels:
+            component: janitor
+            namespace: $(CI_NAMESPACE)
+          expr: vector($(JANITOR_INTERVAL))
+        - record: argo_ci:expected_interval_seconds
+          labels:
+            component: pull-agent
+            namespace: $(CI_NAMESPACE)
+          expr: vector($(PULL_AGENT_INTERVAL))
+        # A last success older than 3 of its component's intervals. A
+        # component with no last success at all is ArgoCISignalMissing's.
+        - alert: ArgoCIComponentStale
+          expr: >-
+            label_replace(
+              (time() - argo_ci:last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)"})
+              > on (component, namespace) group_left () (3 * argo_ci:expected_interval_seconds{namespace="$(CI_NAMESPACE)"}),
+              "part", "$1", "component", "(.+)"
+            )
+          for: 2m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            cause: "A component of Argo CI is running late, or stuck"
+            summary: "Argo CI: {{ $labels.part }} last worked {{ $value | humanizeDuration }} ago"
+            description: >-
+              {{ $labels.part }} has not done its job for more than three of its
+              usual intervals. See the runbook for what each component's last
+              success means.
+            dashboard_url: "$(GRAFANA)/d/argo-ci-overview"
+            runbook_url: "$(RUNBOOK)#argocicomponentstale"
+        # A part judged "can't see" (argo_ci:component_state 3): the data it
+        # is judged by is missing or stale, so nobody knows. This is the
+        # alert for what the Overview shows as a grey tile.
+        - alert: ArgoCIComponentBlind
+          expr: >-
+            label_replace(
+              argo_ci:component_state{namespace="$(CI_NAMESPACE)"} == 3,
+              "part", "$1", "component", "(.+)"
+            )
+          for: 15m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            cause: "Argo CI can't see a part of itself, so nobody can tell whether it works"
+            summary: "Argo CI: can't see {{ $labels.part }} {{ $labels.lane }}"
+            description: >-
+              The data {{ $labels.part }} {{ $labels.lane }} is judged by has
+              been missing or stale for 15 minutes (argo_ci:component_state is
+              3). Usually ci-watch is down or stale, which ArgoCIWatchDown also
+              says; otherwise the part's own series stopped.
+            dashboard_url: "$(GRAFANA)/d/argo-ci-overview"
+            runbook_url: "$(RUNBOOK)#argocicomponentblind"

@@ -1,0 +1,9 @@
+# The Engine with the Pull Lane on, at the Engine's Overlay defaults: what
+# `run.sh outcomes` renders for outcomes.py (repo-ci, repo-ci-vm, ci-report
+# and the router).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../engine
+components:
+  - ../../../engine/components/pull-lane

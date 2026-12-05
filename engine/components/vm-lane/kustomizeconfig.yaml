@@ -1,0 +1,8 @@
+# The fields that hold this component's $(VM_RUNTIME_CLASS): run-vm's
+# podSpecPatch and the guard's CEL. (The guard's message is in
+# ../../kustomizeconfig.yaml.)
+varReference:
+  - kind: WorkflowTemplate
+    path: spec/templates/podSpecPatch
+  - kind: ValidatingAdmissionPolicy
+    path: spec/validations/expression

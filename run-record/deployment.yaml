@@ -1,0 +1,62 @@
+# The Run Record service. It reads its database from the Secret
+# run-record-postgres (key `uri`: a libpq connection URI), which the Install
+# makes however it makes Secrets; the Product never creates it. The service
+# creates and migrates its own tables on start. If it is down, Engine steps
+# still pass: the event sender never fails the step that calls it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: run-record
+  namespace: $(RUN_RECORD_NAMESPACE)
+  labels:
+    app.kubernetes.io/name: run-record
+    app.kubernetes.io/part-of: argo-ci
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: run-record
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: run-record
+        app.kubernetes.io/part-of: argo-ci
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: run-record
+          # A placeholder (no such image): the Install builds the Dockerfile
+          # next to this file and sets kustomize `images:` for this name.
+          image: docker.io/library/argo-ci-run-record:product@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: run-record-postgres
+                  key: uri
+            - name: LOG_LINK_TEMPLATE
+              value: "$(LOG_LINK_TEMPLATE)"
+            - name: PORT
+              value: "8080"
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 30
+          resources:
+            # CPU request cut 3 Dec 2026 to free a worker's kubelet CPU reserve: p95 9m over 24h (50m -> 20m).
+            requests: {cpu: 20m, memory: 64Mi}
+            # A CPU limit too (#1069): a busy API is throttled, not given the
+            # node's idle CPU, which the kubelet needs most when CI is busiest.
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]

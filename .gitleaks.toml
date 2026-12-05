@@ -1,0 +1,12 @@
+# Use gitleaks' default rules, plus one narrow exception.
+[extend]
+useDefault = true
+
+# The CI's dependency report names a failure reason, "forbidden_403" (GitHub or
+# Kubernetes answered 403), next to the dependency's name, for example
+# 'github-api': 'forbidden_403'. The generic-api-key rule reads that pair as a
+# key. It is a status word, not a credential. Only that one word, only for that rule.
+[[allowlists]]
+description = "the dependency failure word forbidden_403 is not a key"
+targetRules = ["generic-api-key"]
+regexes = ['''^forbidden_403$''']

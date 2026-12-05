@@ -1,0 +1,1192 @@
+{
+  "uid": "argo-ci-savings",
+  "title": "Argo CI: Activity and savings",
+  "description": "What Argo CI ran, what the runs contain, and what the same minutes would cost on GitHub-hosted runners against the free allowance.",
+  "tags": [
+    "argo-ci"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now/M",
+    "to": "now"
+  },
+  "refresh": "5m",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "namespace",
+        "label": "Install namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+          "refId": "namespace"
+        },
+        "definition": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+        "refresh": 1,
+        "current": {
+          "text": "$(CI_NAMESPACE)",
+          "value": "$(CI_NAMESPACE)"
+        },
+        "hide": 0
+      },
+      {
+        "name": "repo",
+        "label": "Watched Repo",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+          "refId": "repo"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "sort": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "hide": 0
+      },
+      {
+        "name": "check",
+        "label": "Check",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+          "refId": "check"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "sort": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "hide": 0
+      },
+      {
+        "name": "rate_usd",
+        "label": "USD per GitHub minute (Linux 2-core)",
+        "type": "textbox",
+        "query": "0.006",
+        "current": {
+          "text": "0.006",
+          "value": "0.006"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "0.006",
+            "value": "0.006"
+          }
+        ],
+        "hide": 0
+      },
+      {
+        "name": "included_usd",
+        "label": "Plan's included USD a month (Free 12, Pro/Team 18)",
+        "type": "textbox",
+        "query": "12",
+        "current": {
+          "text": "12",
+          "value": "12"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "12",
+            "value": "12"
+          }
+        ],
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "How to read this",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 5
+      },
+      "targets": [],
+      "options": {
+        "mode": "markdown",
+        "content": "**What it shows.** What Argo CI ran in the time range (default: this month so far), and what the same work would have cost on GitHub-hosted runners.\n\n**Savings model.** Each attempt's run time is rounded up to whole minutes as GitHub does (an average half-minute is added per attempt), priced at the Linux 2-core rate (`$rate_usd` USD per minute; the VM Lane is priced the same, a floor, since GitHub's own VM-capable runners are dearer). GitHub's included usage for private repos is a dollar amount per month, set below as `included_usd` (GitHub Free $12, Pro and Team $18, Enterprise Cloud $300). Defaults: $0.006 per minute and $12, from docs.github.com/billing. **Check the plan variable at the top matches the real one.** Public repos cost nothing on GitHub; set the repo filter to the private ones.\n\n**Limits.** Counted from the Workflows controller's Outcome metrics, so a Run that never reached a Check is missing, and queue wait is not counted (GitHub doesn't bill it either). Pull Agent (pull-host-1) jobs appear once they publish Outcomes."
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Attempts",
+      "description": "Check attempts in the time range.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Pass rate",
+      "description": "Attempts that passed.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range))) or 0 * sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))) / sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Run time",
+      "description": "Total time Checks ran, in hours.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))/3600",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "h",
+          "decimals": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Average run",
+      "description": "Mean time of one attempt.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 5,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range))) / sum(((increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "GitHub-equivalent minutes",
+      "description": "Run time rounded up per attempt, as GitHub bills it.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum(((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))/60 + sum(((increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))*0.5)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Included minutes",
+      "description": "included_usd divided by the per-minute rate: the month's free allowance.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 9,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "($included_usd/$rate_usd)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Value of minutes run",
+      "description": "What these minutes are worth at the GitHub rate, whether or not they would have been billed.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 9,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum(((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))/60 + sum(((increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))*0.5)*$rate_usd",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "type": "stat",
+      "title": "Would have been billed",
+      "description": "Cost beyond the included allowance if this range were one calendar month: what Argo CI avoided paying.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 9,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "clamp_min((sum(((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))/60 + sum(((increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))*0.5)-($included_usd/$rate_usd),0)*$rate_usd",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Cumulative minutes against the free allowance",
+      "description": "GitHub-equivalent minutes added up across the time range, with the included allowance as a line. Above the line is paid time on GitHub.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__interval]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__interval) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__interval]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__interval)))/60 + sum(((increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__interval]) and argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__interval) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__interval]) unless argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__interval)))*0.5",
+          "legendFormat": "CI minutes (cumulative)",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "($included_usd/$rate_usd)",
+          "legendFormat": "Included allowance",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "calculateField",
+          "options": {
+            "mode": "cumulativeFunctions",
+            "field": "CI minutes (cumulative)",
+            "cumulative": {
+              "field": "CI minutes (cumulative)",
+              "reducer": "sum"
+            },
+            "alias": "CI minutes (cumulative)",
+            "replaceFields": false
+          }
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Included allowance"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Attempts per day, by Lane",
+      "description": "How much CI ran each day, split by how it ran.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[1d]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 1d) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[1d]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 1d)))",
+          "legendFormat": "{{lane}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "stacking": {
+              "mode": "normal"
+            },
+            "fillOpacity": 70
+          }
+        },
+        "overrides": []
+      },
+      "interval": "1d"
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Minutes run per day, by Lane",
+      "description": "GitHub-equivalent minutes each day, split by Lane.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 22,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (lane) (((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[1d]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 1d) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[1d]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 1d)))/60 + sum by (lane) (((increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[1d]) and argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 1d) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[1d]) unless argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 1d)))*0.5",
+          "legendFormat": "{{lane}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "custom": {
+            "drawStyle": "bars",
+            "stacking": {
+              "mode": "normal"
+            },
+            "fillOpacity": 70
+          }
+        },
+        "overrides": []
+      },
+      "interval": "1d"
+    },
+    {
+      "id": 13,
+      "type": "text",
+      "title": "What the runs contain",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 24,
+        "h": 3
+      },
+      "targets": [],
+      "options": {
+        "mode": "markdown",
+        "content": "Runs of one repo's Checks are alike, so the mix is shown by kind of work: the Lane says how it ran (plain: reads files; sandbox: runs PR code under gVisor; vm: needs a full VM), the branch says whether it was a pull request or the default branch, and the table names every Check."
+      }
+    },
+    {
+      "id": 14,
+      "type": "piechart",
+      "title": "Attempts by Lane",
+      "description": "Share of attempts in each Lane.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))",
+          "legendFormat": "{{lane}}",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "pieType": "donut",
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "values": [
+            "value",
+            "percent"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 15,
+      "type": "piechart",
+      "title": "Attempts by Watched Repo",
+      "description": "Share of attempts per repo.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 33,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))",
+          "legendFormat": "{{repo}}",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "pieType": "donut",
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "values": [
+            "value",
+            "percent"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 16,
+      "type": "piechart",
+      "title": "Attempts by branch",
+      "description": "pr: a pull request's commit. default: the repo's default branch.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 33,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (branch) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))",
+          "legendFormat": "{{branch}}",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "pieType": "donut",
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "values": [
+            "value",
+            "percent"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 17,
+      "type": "bargauge",
+      "title": "Minutes by Check",
+      "description": "Which Checks use the time: GitHub-equivalent minutes per Check.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 41,
+        "w": 24,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sort_desc((sum by (repo, check, lane)(((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))/60 + sum by (repo, check, lane)(((increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))*0.5))",
+          "legendFormat": "{{repo}} / {{check}} ({{lane}})",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 18,
+      "type": "table",
+      "title": "Every Check: how often, how long, how it ends",
+      "description": "One row per Watched Repo, Check and Lane. Pass rate is passed attempts over all attempts; value is what the Check would cost on GitHub at the rate above.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 53,
+        "w": 24,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo, check, lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo, check, lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range))) or 0 * sum by (repo, check, lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum by (repo, check, lane)(((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))/60 + sum by (repo, check, lane)(((increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))*0.5)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo, check, lane) (((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range))) / sum by (repo, check, lane) (((increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) and argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[$__range]) unless argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset $__range)))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "calculateField",
+          "options": {
+            "mode": "binary",
+            "binary": {
+              "left": "Value #B",
+              "operator": "/",
+              "right": "Value #A"
+            },
+            "alias": "Pass rate"
+          }
+        },
+        {
+          "id": "calculateField",
+          "options": {
+            "mode": "binary",
+            "binary": {
+              "left": "Value #C",
+              "operator": "*",
+              "right": "$rate_usd"
+            },
+            "alias": "Value (USD)"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value #B": true
+            },
+            "renameByName": {
+              "Value #A": "Attempts",
+              "Value #C": "GitHub minutes",
+              "Value #D": "Avg run",
+              "repo": "Repo",
+              "check": "Check",
+              "lane": "Lane"
+            },
+            "indexByName": {
+              "repo": 0,
+              "check": 1,
+              "lane": 2,
+              "Value #A": 3,
+              "Pass rate": 4,
+              "Value #D": 5,
+              "Value #C": 6,
+              "Value (USD)": 7
+            }
+          }
+        }
+      ],
+      "options": {
+        "sortBy": [
+          {
+            "displayName": "GitHub minutes",
+            "desc": true
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pass rate"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Avg run"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GitHub minutes"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "m"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value (USD)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "links": [
+    {
+      "title": "Argo UI: this Install's Runs",
+      "type": "link",
+      "url": "$(ARGO_UI)/workflows/${namespace}",
+      "targetBlank": true
+    },
+    {
+      "title": "Argo CI",
+      "type": "dashboards",
+      "tags": [
+        "argo-ci"
+      ],
+      "asDropdown": false,
+      "keepTime": true,
+      "includeVars": true
+    }
+  ]
+}

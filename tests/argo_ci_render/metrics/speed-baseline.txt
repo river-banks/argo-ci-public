@@ -1,0 +1,10 @@
+# An Install's Speed Baseline and Tweak markers (ADR 0023): constant
+# recording rules the Overlay holds, not the Engine, so an Engine render has
+# none; the "speed before and after" board reads them. The metrics rule
+# (rules/metrics.py) reads this.
+argo_ci:baseline:time_to_feedback_seconds
+argo_ci:baseline:time_to_notice_seconds
+argo_ci:baseline:time_to_start_seconds
+argo_ci:baseline:startup_chain_seconds
+argo_ci:tweak:live_timestamp_seconds
+argo_ci:tweak:time_to_feedback_seconds

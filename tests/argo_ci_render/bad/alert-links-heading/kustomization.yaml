@@ -1,0 +1,11 @@
+# Breaks alert-links: the runbook the links name lacks an alert's heading.
+resources:
+  - ../../../../engine
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        runbook: tests/argo_ci_render/bad/alert-links-heading/runbook.md

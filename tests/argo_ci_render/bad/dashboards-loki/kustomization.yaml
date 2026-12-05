@@ -1,0 +1,14 @@
+# Breaks dashboards: a dashboard whose log panel names its Loki's uid
+# instead of the optional loki variable (ADR 0013).
+resources:
+  - ../../../../engine
+configMapGenerator:
+  - name: argo-ci-dashboard-fixed-loki
+    namespace: argo-ci
+    files:
+      - fixed-loki.json
+    options:
+      labels:
+        grafana_dashboard: "1"
+      annotations:
+        grafana_folder: Argo CI

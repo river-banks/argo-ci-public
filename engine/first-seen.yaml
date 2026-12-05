@@ -1,0 +1,14 @@
+# ci-first-seen: when github-poller first saw each head commit that has no
+# argo-ci/ Status, while the direct route is on (the Overlay's
+# direct-route-login). One key per commit, its full SHA, valued in epoch seconds.
+# The poller waits 5 minutes from that sighting before it starts the commit
+# itself, so the pull host claims it first; a key is dropped once the commit has a
+# claim, and after a day. With the route off nothing reads or writes it.
+#
+# Shipped with no data: Argo CD applies it server-side and so leaves the
+# keys the poller adds alone.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-first-seen
+  namespace: $(CI_NAMESPACE)

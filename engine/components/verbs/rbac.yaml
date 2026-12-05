@@ -1,0 +1,132 @@
+# One service account a verb, so a leaked token of one can do only that
+# verb. None can read a Secret. The Roles for restart and for get and logs
+# sit in the namespaces they touch: the Overlay's.
+#
+# ci-verbs: the CronWorkflow (verbs.yaml). It starts a verb's Workflow and
+# reads it back for the result. It can't patch, delete or stop a run, and it
+# touches no workload.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-verbs
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-verbs
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["create", "get", "list"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtemplates"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-verbs
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-verbs
+subjects:
+  - kind: ServiceAccount
+    name: ci-verbs
+    namespace: $(CI_NAMESPACE)
+---
+# verb-stop-run: tells a CI run to stop (spec.shutdown: Stop, so its exit
+# handlers still post the statuses). admission.yaml allows nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: verb-stop-run
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: verb-stop-run
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: verb-stop-run
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: verb-stop-run
+subjects:
+  - kind: ServiceAccount
+    name: verb-stop-run
+    namespace: $(CI_NAMESPACE)
+---
+# verb-restart and verb-read: no Role here. The Overlay binds each to a Role
+# in every namespace it may touch (restart: get and patch on named
+# Deployments; read: get and list, no Secrets).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: verb-restart
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: verb-read
+  namespace: $(CI_NAMESPACE)
+---
+# verb-diff and verb-apply: no Role here either. The Overlay binds each to a
+# Role in the namespace of every release it lists (helm-releases): diff reads
+# the release record, apply is tier 3 and waits for the owner's phone tap.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: verb-diff
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: verb-apply
+  namespace: $(CI_NAMESPACE)
+---
+# Argo's executor reports each verb pod's result through WorkflowTaskResults,
+# as for every CI step (rbac.yaml, Role ci-step).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-step-verbs
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-step
+subjects:
+  - kind: ServiceAccount
+    name: ci-verbs
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: verb-stop-run
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: verb-restart
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: verb-read
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: verb-diff
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: verb-apply
+    namespace: $(CI_NAMESPACE)

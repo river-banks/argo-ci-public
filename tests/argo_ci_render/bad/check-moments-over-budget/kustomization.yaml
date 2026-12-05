@@ -1,0 +1,10 @@
+# Breaks check-moments: a fast Check whose timeout is over the 5 minute fast budget.
+# Breaks sandbox-checks: a service-command names no Service of its Sandbox Check.
+resources:
+  - ../../../../engine
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.fast.sh=checks/fast.sh

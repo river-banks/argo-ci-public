@@ -1,0 +1,4 @@
+# Breaks intake: a RoleBinding gives the Intake's ServiceAccount the view role.
+resources:
+  - ../../samples/intake
+  - binding.yaml

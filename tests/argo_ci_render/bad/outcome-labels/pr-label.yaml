@@ -1,0 +1,21 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: pr-label
+  namespace: argo-ci
+spec:
+  entrypoint: wait
+  arguments:
+    parameters:
+      - name: ref
+  templates:
+    - name: wait
+      suspend: {}
+      metrics:
+        prometheus:
+          - name: ci_runs_by_pr_total
+            help: "Runs by pull request."
+            labels:
+              - {key: pr, value: "{{workflow.parameters.ref}}"}
+            counter:
+              value: "1"

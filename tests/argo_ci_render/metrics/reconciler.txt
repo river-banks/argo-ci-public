@@ -1,0 +1,5 @@
+# ci-reconciler (reconciler/reconciler.sh) writes these itself, not through ci-watch.sh.
+argo_ci_reconciler_last_successful_sweep_timestamp_seconds
+argo_ci_reconciler_sweeps_total
+argo_ci_reconciler_last_sweep_duration_seconds
+kube_deployment_spec_replicas

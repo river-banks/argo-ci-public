@@ -1,0 +1,1423 @@
+{
+  "uid": "argo-ci-history",
+  "title": "Argo CI: Failures",
+  "description": "Whose fault is it, what fails and what's flaky: failed, broke and stopped apart, Checks ranked by failure rate and by Flips, the top reasons CI broke and CI reliability against 99% with burn rate. Keeps History's address (argo-ci-history) so alert links and bookmarks still work.",
+  "tags": [
+    "argo-ci"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "namespace",
+        "label": "Install namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+          "refId": "namespace"
+        },
+        "definition": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+        "refresh": 1,
+        "current": {
+          "text": "$(CI_NAMESPACE)",
+          "value": "$(CI_NAMESPACE)"
+        },
+        "hide": 0
+      },
+      {
+        "name": "repo",
+        "label": "Watched Repo",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+          "refId": "repo"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "check",
+        "label": "Check",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+          "refId": "check"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "sort": 1,
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Failed",
+      "description": "Attempts in the time range where the Check itself failed: the code's fault.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset $__range)) or vector(0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Broke",
+      "description": "Attempts in the time range where CI itself broke: not the Check's fault. Counts against CI reliability.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset $__range)) or vector(0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Stopped",
+      "description": "Attempts in the time range ended on purpose (a newer commit replaced them, or a hung Run was cleared). Neither the Check nor CI is at fault; left out of reliability.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"} offset $__range)) or vector(0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "CI reliability",
+      "description": "1 - broke / all attempts except stopped, over the time range. Target 99%.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "1 - (sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset $__range)) or vector(0)) / sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.9
+              },
+              {
+                "color": "green",
+                "value": 0.99
+              }
+            ]
+          },
+          "min": 0.9,
+          "max": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Burn rate, 1h",
+      "description": "How fast the 1% error budget is spent: (1 - reliability) / 0.01 over the last hour. 1 uses it exactly at the target pace; above 6 is fast.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(1 - (1 - (sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 1h)) or vector(0)) / sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 1h)))) / 0.01",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 6
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Burn rate, 6h",
+      "description": "The same over the last 6 hours. Both high means a real, lasting problem; only 1h high may be a blip.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(1 - (1 - (sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[6h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 6h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[6h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 6h)) or vector(0)) / sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[6h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 6h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[6h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 6h)))) / 0.01",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 6
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Failed, broke and stopped per hour",
+      "description": "Attempts each hour by whose fault: failed is the Check, broke is CI, stopped is neither.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset 1h))",
+          "legendFormat": "failed",
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 1h))",
+          "legendFormat": "broke",
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"} offset 1h))",
+          "legendFormat": "stopped",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "stacking": {
+              "mode": "normal"
+            },
+            "fillOpacity": 80
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "failed"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "broke"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "stopped"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "CI reliability burn rate",
+      "description": "Error-budget burn over 1h and 6h against the 99% target. 1 is exactly on budget.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(1 - (1 - (sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 1h)) or vector(0)) / sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 1h)))) / 0.01",
+          "legendFormat": "1h",
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(1 - (1 - (sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[6h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 6h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[6h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset 6h)) or vector(0)) / sum((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[6h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 6h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[6h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 6h)))) / 0.01",
+          "legendFormat": "6h",
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 6
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "Checks by failure rate",
+      "description": "Failed / (passed + failed) in the time range, worst first: how often the Check itself fails. Broke and stopped attempts are left out. Click a Check to open Investigate. A Check that never failed shows 0%.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum by (repo, check, lane)((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset $__range)) or (sum by (repo, check, lane)((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=~\"passed|failed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=~\"passed|failed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=~\"passed|failed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=~\"passed|failed\"} offset $__range))) * 0) / sum by (repo, check, lane)((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=~\"passed|failed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=~\"passed|failed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=~\"passed|failed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=~\"passed|failed\"} offset $__range))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo, check, lane)((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset $__range))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value #A": "failure rate",
+              "Value #B": "failed"
+            }
+          }
+        }
+      ],
+      "options": {
+        "sortBy": [
+          {
+            "displayName": "failure rate",
+            "desc": true
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "check"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Investigate this Check",
+                    "url": "/d/argo-ci-investigate?var-repo=${__data.fields.repo}&var-check=${__data.fields.check}&${datasource:queryparam}&var-namespace=${namespace}&${__url_time_range}",
+                    "targetBlank": false
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "failure rate"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 0.05
+                    },
+                    {
+                      "color": "red",
+                      "value": 0.2
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "failed"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "Checks by Flips (7 days)",
+      "description": "Times a Check's latest default-branch Outcome changed between passed and not passed in the last 7 days. More than 2 is flaky. Click a Check to open Investigate. Always 7 days, whatever the time range.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 12,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo, check, lane) (changes((argo_workflows_ci_latest_default_outcome{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} == bool 0)[7d:5m]))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value": "flips"
+            }
+          }
+        }
+      ],
+      "options": {
+        "sortBy": [
+          {
+            "displayName": "flips",
+            "desc": true
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "check"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Investigate this Check",
+                    "url": "/d/argo-ci-investigate?var-repo=${__data.fields.repo}&var-check=${__data.fields.check}&${datasource:queryparam}&var-namespace=${namespace}&${__url_time_range}",
+                    "targetBlank": false
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "flips"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 3
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 11,
+      "type": "bargauge",
+      "title": "Top steps CI broke at",
+      "description": "Where Runs broke in the time range: the step of the CI template that failed. Top 10. Ignores the Check picker: broken Runs are counted per repo and Lane, not per Check.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 21,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(10, sum by (step)((increase(argo_workflows_ci_broken_runs_total{namespace=\"$namespace\",repo=~\"$repo\"}[$__range]) and argo_workflows_ci_broken_runs_total{namespace=\"$namespace\",repo=~\"$repo\"} offset $__range) or (max_over_time(argo_workflows_ci_broken_runs_total{namespace=\"$namespace\",repo=~\"$repo\"}[$__range]) unless argo_workflows_ci_broken_runs_total{namespace=\"$namespace\",repo=~\"$repo\"} offset $__range)))",
+          "legendFormat": "{{step}}",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "orientation": "horizontal",
+        "displayMode": "gradient"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "orange"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 12,
+      "type": "bargauge",
+      "title": "Top causes CI broke",
+      "description": "Why Runs broke in the time range, from a fixed list: stopped, out of memory, deadline, pod error, step error. Top 10. Ignores the Check picker: broken Runs are counted per repo and Lane, not per Check.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 21,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(10, sum by (cause)((increase(argo_workflows_ci_broken_runs_total{namespace=\"$namespace\",repo=~\"$repo\"}[$__range]) and argo_workflows_ci_broken_runs_total{namespace=\"$namespace\",repo=~\"$repo\"} offset $__range) or (max_over_time(argo_workflows_ci_broken_runs_total{namespace=\"$namespace\",repo=~\"$repo\"}[$__range]) unless argo_workflows_ci_broken_runs_total{namespace=\"$namespace\",repo=~\"$repo\"} offset $__range)))",
+          "legendFormat": "{{cause}}",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "orientation": "horizontal",
+        "displayMode": "gradient"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "orange"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 14,
+      "type": "stat",
+      "title": "Pass rate",
+      "description": "Attempts that passed, of all attempts in the time range. Stopped attempts are left out.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 29,
+        "w": 24,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range))) or 0 * sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range)))) / sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range)))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "time_series"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.8
+              },
+              {
+                "color": "green",
+                "value": 0.95
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 15,
+      "type": "table",
+      "title": "Per Watched Repo, Check and Lane",
+      "description": "Pass rate, and attempts by how they ended, over the time range. The repo links to its Runs in the Argo UI. Stopped attempts are left out.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 34,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace((sum by (repo, check, lane) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range)) or 0 * sum by (repo, check, lane) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range))) / sum by (repo, check, lane) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset $__range)), \"run_prefix\", \"ci-$1-$2-\", \"repo\", \"([^/]+)/(.+)\")",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(sum by (repo, check, lane) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset $__range)), \"run_prefix\", \"ci-$1-$2-\", \"repo\", \"([^/]+)/(.+)\")",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(sum by (repo, check, lane) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"failed\"} offset $__range)), \"run_prefix\", \"ci-$1-$2-\", \"repo\", \"([^/]+)/(.+)\")",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(sum by (repo, check, lane) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"broke\"} offset $__range)), \"run_prefix\", \"ci-$1-$2-\", \"repo\", \"([^/]+)/(.+)\")",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(sum by (repo, check, lane) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"}[$__range]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"} offset $__range) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"}[$__range]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"stopped\"} offset $__range)), \"run_prefix\", \"ci-$1-$2-\", \"repo\", \"([^/]+)/(.+)\")",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "run_prefix": false
+            },
+            "renameByName": {
+              "Value #A": "pass rate",
+              "Value #B": "passed",
+              "Value #C": "failed",
+              "Value #D": "broke",
+              "Value #E": "stopped"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "pass rate"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "passed|failed|broke|stopped"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "noValue",
+                "value": "0"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "run_prefix"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "repo"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Its Runs in the Argo UI",
+                    "url": "$(ARGO_UI)/workflows/${namespace}?Prefix=${__data.fields.run_prefix}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Pass rate per day, by repo",
+      "description": "Attempts that passed in the day before each point. Stopped attempts are left out.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 44,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum by (repo) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[1d]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset 1d) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"}[1d]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result=\"passed\"} offset 1d)) or 0 * sum by (repo) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[1d]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 1d) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[1d]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 1d))) / sum by (repo) ((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[1d]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 1d) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"}[1d]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",result!=\"stopped\"} offset 1d))",
+          "legendFormat": "{{repo}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series",
+          "interval": "1h"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "How long Checks take",
+      "description": "Median and 90th percentile of each Check's attempts in the 6 hours before each point, every attempt however it ended. A VM Lane attempt includes the VM's start.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 52,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (check, lane, le) ((increase(argo_workflows_ci_outcome_duration_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[6h]) and argo_workflows_ci_outcome_duration_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 6h) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[6h]) unless argo_workflows_ci_outcome_duration_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 6h)))",
+          "legendFormat": "{{check}} ({{lane}}) median",
+          "range": true,
+          "instant": false,
+          "format": "time_series",
+          "interval": "1h"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (check, lane, le) ((increase(argo_workflows_ci_outcome_duration_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[6h]) and argo_workflows_ci_outcome_duration_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 6h) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}[6h]) unless argo_workflows_ci_outcome_duration_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"} offset 6h)))",
+          "legendFormat": "{{check}} ({{lane}}) 90%",
+          "range": true,
+          "instant": false,
+          "format": "time_series",
+          "interval": "1h"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 19,
+      "type": "table",
+      "title": "Default branch now",
+      "description": "Each Check's latest Outcome on the default branch. Empty for a Check that hasn't run on the default branch since the controller last restarted. ArgoCIMainRed fires when one stays failed.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 61,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(argo_workflows_ci_latest_default_outcome{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\"}, \"run_prefix\", \"ci-$1-$2-\", \"repo\", \"([^/]+)/(.+)\")",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true
+            },
+            "renameByName": {
+              "Value": "latest"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "passed",
+                  "color": "green"
+                },
+                "1": {
+                  "text": "failed",
+                  "color": "red"
+                },
+                "2": {
+                  "text": "broke",
+                  "color": "orange"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "latest"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "run_prefix"
+            },
+            "properties": [
+              {
+                "id": "custom.hidden",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "repo"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Its Runs in the Argo UI",
+                    "url": "$(ARGO_UI)/workflows/${namespace}?Prefix=${__data.fields.run_prefix}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "links": [
+    {
+      "title": "Argo UI: this Install's Runs",
+      "type": "link",
+      "url": "$(ARGO_UI)/workflows/${namespace}",
+      "targetBlank": true
+    },
+    {
+      "title": "Argo CI",
+      "type": "dashboards",
+      "tags": [
+        "argo-ci"
+      ],
+      "asDropdown": false,
+      "keepTime": true,
+      "includeVars": true
+    }
+  ]
+}

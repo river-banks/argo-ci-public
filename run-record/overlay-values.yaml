@@ -1,0 +1,23 @@
+# The values an Overlay sets for the Run Record service, with its defaults
+# (README.md, "Overlay values"). An Overlay patches this ConfigMap, and
+# kustomize puts each value wherever the files say $(NAME) (vars in
+# kustomization.yaml). The ConfigMap itself is never applied (local-config).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: run-record-overlay
+  annotations:
+    config.kubernetes.io/local-config: "true"
+data:
+  # $(RUN_RECORD_NAMESPACE): the namespace the service runs in, and where the
+  # Secret run-record-postgres is. Set it here, not with kustomize's
+  # namespace: field.
+  namespace: argo-ci
+  # $(LOG_LINK_TEMPLATE): the link each Entry carries to its run's log, with
+  # {repo}, {pr}, {head}, {check}, {run} and {attempt} swapped for the Entry's
+  # (URL-quoted) values. For example https://argo.example.org/workflows/argo-ci/{run}.
+  # Empty: Entries carry no link.
+  log-link-template: ""
+  # $(RETENTION_DAYS): how many days the daily prune keeps Entries, Attempts
+  # and their events. A whole number, 1 or more; the prune refuses anything else.
+  retention-days: "90"

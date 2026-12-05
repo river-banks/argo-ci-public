@@ -1,0 +1,12 @@
+# Breaks pods-inside-quota: ci-limits lacks the label Argo needs to read it as
+# an input parameter's source, so route-shares would read as empty and every
+# repo would share route.default.
+resources:
+  - ../../samples/pull-lane
+patches:
+  - target:
+      kind: ConfigMap
+      name: ci-limits
+    patch: |
+      - op: remove
+        path: /metadata/labels/workflows.argoproj.io~1configmap-type

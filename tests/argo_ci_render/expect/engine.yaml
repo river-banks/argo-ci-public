@@ -1,0 +1,17 @@
+# The Engine alone renders its defaults (engine/overlay-values.yaml).
+namespace: argo-ci
+workflows-namespace: argo
+workflows-controller: workflow-controller
+argo-ui: http://localhost:2746
+image-prefix: docker.io/library/
+limits: {repo-ci: "2", vm: "1", vm-lane: "off", sandbox: "2", sandbox-lane: "off"}
+fast-paths: ""
+publish-registry: ""
+publish-secret: ci-publish-push
+tiers: {urgent: 10, ci-main: 9, normal: 1}
+control-priority-class: ""
+targets: {plain-p95-seconds: "300", vm-p95-seconds: "1800", broken-share: "0.02", push-p50-seconds: "180", push-p95-seconds: "360"}
+# The CI speed settings (spec #817), the Engine's defaults (engine/overlay-values.yaml).
+settings: {vm-reoffer-cap: "3", stale-pr-days: "30"}
+# The goal's Review values (spec #1243), the Engine's defaults: no due dates.
+review: {JUDGED_REPO_PUSHES: "20", FLAKY_LIST_CAP: "3", FLAKY_AGE_LIMIT_DAYS: "7", TARGET_TRUST_DUE: "", TARGET_SPEED_DUE: "", TARGET_PORTABLE_DUE: "", TARGET_SECOND_INSTALL_DUE: ""}

@@ -1,0 +1,50 @@
+# The Sandbox Lane: Checks that run the code in a sandbox apart from the
+# node's kernel, with their Services beside them and no Docker
+# (docs/sandbox-lane.md). An Overlay turns it on by listing this folder
+# under `components:` and setting sandbox-runtime-class in argo-ci-overlay:
+# the RuntimeClass of the cluster's sandbox runtime (gVisor, or a VM
+# runtime: the pod has no Docker either way). The build stops if it is
+# missing. Turning it on always
+# brings, together:
+#   - run-sandbox's RuntimeClass, so its pod is sandboxed; that
+#     RuntimeClass's own scheduling (nodeSelector, tolerations) picks the
+#     nodes, and its overhead is counted;
+#   - a low PriorityClass (priority.yaml) on its pod, so a VM Check's pod
+#     takes node room from Sandbox pods instead of waiting behind them;
+#   - the guard (admission.yaml): a pod labelled argo-ci/lane: sandbox only
+#     under that RuntimeClass;
+#   - ci-limits sandbox-lane "on"; an Overlay's own ci-limits patch still
+#     wins.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - admission.yaml
+  - priority.yaml
+configurations:
+  - kustomizeconfig.yaml
+vars:
+  - name: SANDBOX_RUNTIME_CLASS
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.sandbox-runtime-class}
+patches:
+  # Index 6 is run-sandbox; the test op stops the build if that ever moves.
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci-vm
+    patch: |-
+      - op: test
+        path: /spec/templates/6/name
+        value: run-sandbox
+      - op: replace
+        path: /spec/templates/6/podSpecPatch
+        value: '{"runtimeClassName": "$(SANDBOX_RUNTIME_CLASS)", "priorityClassName": "argo-ci-sandbox", "dnsConfig": {"options": [{"name": "ndots", "value": "1"}]}, "containers": {{inputs.parameters.services}}}'
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: ci-limits
+        namespace: $(CI_NAMESPACE)
+      data:
+        sandbox-lane: "on"

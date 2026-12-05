@@ -1,0 +1,169 @@
+# promtool tests for performance.yaml's alerts, against the Engine's own
+# render (namespace argo-ci). The render test's alerts rule runs them.
+rule_files: [performance.yaml]
+evaluation_interval: 1m
+tests:
+  # argo-ci-speed: the board's recorded speed numbers and their ratios to
+  # the Engine's default targets (push 180 s and 360 s, CI broke 2%).
+  - name: speed numbers and their ratios to the targets
+    interval: 5m
+    input_series:
+      # Half the pushes answered within 180 s, the rest within 360 s.
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace="argo-ci",install="main",repo="a",le="180"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace="argo-ci",install="main",repo="a",le="360"}'
+        values: '0+2x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace="argo-ci",install="main",repo="a",le="+Inf"}'
+        values: '0+2x24'
+      # Superseded pushes (Stopped for a newer one) are left out of the timings.
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace="argo-ci",install="main",repo="a",superseded="true",le="15"}'
+        values: '0+10x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace="argo-ci",install="main",repo="a",superseded="true",le="180"}'
+        values: '0+10x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace="argo-ci",install="main",repo="a",superseded="true",le="360"}'
+        values: '0+10x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace="argo-ci",install="main",repo="a",superseded="true",le="+Inf"}'
+        values: '0+10x24'
+      - series: 'argo_workflows_ci_time_to_start_seconds_bucket{namespace="argo-ci",install="main",repo="a",lane="plain",le="60"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_time_to_start_seconds_bucket{namespace="argo-ci",install="main",repo="a",lane="plain",le="+Inf"}'
+        values: '0+1x24'
+      # One attempt in ten broke.
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",repo="a",lane="plain",result="passed"}'
+        values: '0+9x24'
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",repo="a",lane="plain",result="broke"}'
+        values: '0+1x24'
+      # Another namespace is not this Install's.
+      - series: 'argo_workflows_ci_outcomes_total{namespace="other",repo="a",lane="plain",result="broke"}'
+        values: '0+50x24'
+    promql_expr_test:
+      - expr: argo_ci:push_to_answer_seconds:p50_7d
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:push_to_answer_seconds:p50_7d{namespace="argo-ci",install="main"}'
+            value: 180
+      - expr: argo_ci:push_to_answer_seconds:p95_7d
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:push_to_answer_seconds:p95_7d{namespace="argo-ci",install="main"}'
+            value: 342
+      - expr: argo_ci:time_to_start_seconds:p50_7d
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:time_to_start_seconds:p50_7d{namespace="argo-ci",install="main"}'
+            value: 30
+      - expr: argo_ci:broke_share:7d
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:broke_share:7d{namespace="argo-ci"}'
+            value: 0.1
+      - expr: argo_ci:speed_target_ratio:7d
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:speed_target_ratio:7d{namespace="argo-ci",install="main",target="push p50"}'
+            value: 1
+          - labels: 'argo_ci:speed_target_ratio:7d{namespace="argo-ci",install="main",target="push p95"}'
+            value: 0.95
+          - labels: 'argo_ci:speed_target_ratio:7d{namespace="argo-ci",target="CI broke"}'
+            value: 5
+  # Per repo (#1251): busy has 26 counted pushes, a Judged Repo; q1 and q2
+  # have 12 and 4, pooled as the Quiet Repos. Superseded commits are left out.
+  # A Second Install's series on the same Prometheus add nothing here: each
+  # Install's rule group reads only its own (install="argo-ci", the Engine's
+  # install-name).
+  - name: each Judged Repo and the Quiet Repos against the speed Targets
+    interval: 5m
+    input_series:
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="second-install",repo="busy",vm="false",route="direct",superseded="false",le="180"}'
+        values: '0+5x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="second-install",repo="busy",vm="false",route="direct",superseded="false",le="+Inf"}'
+        values: '0+5x24'
+      # busy: half within 180 s, half within 360 s, on both routes; and 4
+      # commits that needed a VM Run, within 2,700 s.
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="false",route="direct",superseded="false",le="180"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="false",route="direct",superseded="false",le="360"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="false",route="direct",superseded="false",le="+Inf"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="false",route="cluster",superseded="false",le="180"}'
+        values: '0+0x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="false",route="cluster",superseded="false",le="360"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="false",route="cluster",superseded="false",le="+Inf"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="true",route="direct",superseded="false",le="1800"}'
+        values: '0+0x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="true",route="direct",superseded="false",le="2700"}'
+        values: '0x6 2x18'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="true",route="direct",superseded="false",le="+Inf"}'
+        values: '0x6 2x18'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="busy",vm="false",route="direct",superseded="true",le="+Inf"}'
+        values: '0+50x24'
+      # q1 and q2: all within 120 s.
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="q1",vm="false",route="direct",superseded="false",le="120"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="q1",vm="false",route="direct",superseded="false",le="+Inf"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="q2",vm="false",route="cluster",superseded="false",le="120"}'
+        values: '0x4 4x20'
+      - series: 'argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="argo-ci",repo="q2",vm="false",route="cluster",superseded="false",le="+Inf"}'
+        values: '0x4 4x20'
+    promql_expr_test:
+      - expr: argo_ci:repo_pushes:7d
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:repo_pushes:7d{install="argo-ci",repo="busy"}'
+            value: 26
+          - labels: 'argo_ci:repo_pushes:7d{install="argo-ci",repo="q1"}'
+            value: 12
+          - labels: 'argo_ci:repo_pushes:7d{install="argo-ci",repo="q2"}'
+            value: 4
+      - expr: argo_ci:repo_push_to_answer_seconds:p50_7d
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:repo_push_to_answer_seconds:p50_7d{install="argo-ci",repo="busy",vm="false"}'
+            value: 180
+          - labels: 'argo_ci:repo_push_to_answer_seconds:p50_7d{install="argo-ci",repo="busy",vm="true"}'
+            value: 2250
+          - labels: 'argo_ci:repo_push_to_answer_seconds:p50_7d{install="argo-ci",repo="Quiet Repos",vm="false"}'
+            value: 60
+      # The VM commits' p95, and that it is judged (its ratio's value
+      # depends on the Overlay's VM Target, which a bad case changes).
+      - expr: argo_ci:repo_push_to_answer_seconds:p95_7d{vm="true"}
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:repo_push_to_answer_seconds:p95_7d{install="argo-ci",repo="busy",vm="true"}'
+            value: 2655
+      - expr: count by (repo) (argo_ci:repo_speed_target_ratio:7d{target="VM p95"})
+        eval_time: 1h
+        exp_samples:
+          - labels: '{repo="busy"}'
+            value: 1
+      - expr: argo_ci:repo_speed_target_ratio:7d{target!="VM p95"}
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:repo_speed_target_ratio:7d{install="argo-ci",repo="busy",vm="false",target="push p50"}'
+            value: 1
+          - labels: 'argo_ci:repo_speed_target_ratio:7d{install="argo-ci",repo="busy",vm="false",target="push p95"}'
+            value: 0.95
+          - labels: 'argo_ci:repo_speed_target_ratio:7d{install="argo-ci",repo="Quiet Repos",vm="false",target="push p50"}'
+            value: 0.3333333333333333
+          - labels: 'argo_ci:repo_speed_target_ratio:7d{install="argo-ci",repo="Quiet Repos",vm="false",target="push p95"}'
+            value: 0.31666666666666665
+  - name: a week with attempts and none broke is 0, not empty
+    interval: 5m
+    input_series:
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",repo="a",lane="plain",result="passed"}'
+        values: '0+3x24'
+    promql_expr_test:
+      - expr: argo_ci:broke_share:7d
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:broke_share:7d{namespace="argo-ci"}'
+            value: 0
+      - expr: argo_ci:speed_target_ratio:7d{target="CI broke"}
+        eval_time: 1h
+        exp_samples:
+          - labels: 'argo_ci:speed_target_ratio:7d{namespace="argo-ci",target="CI broke"}'
+            value: 0

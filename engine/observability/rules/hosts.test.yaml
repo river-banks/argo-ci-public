@@ -1,0 +1,390 @@
+# promtool tests for hosts.yaml's alerts, against the Engine's own render
+# (namespace argo-ci, limits at their placeholder defaults: pressure 0.25 for
+# 15m, silent after 900s, Backlog 30m, PBS overrun 14400s). The render
+# test's alerts rule runs them. An Overlay that sets host-alerts-enabled "0"
+# brings its own copy showing every alert quiet.
+rule_files: [hosts.yaml]
+evaluation_interval: 1m
+tests:
+  # ArgoCIHostPressureHigh: stalled over 25% of the time for 15 minutes.
+  - name: CPU pressure stays high
+    interval: 1m
+    input_series:
+      - series: 'node_pressure_cpu_waiting_seconds_total{host="h1"}'
+        values: '0+30x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHostPressureHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1}
+      - eval_time: 10m
+        alertname: ArgoCIHostPressureHigh
+        exp_alerts: []
+  - name: IO pressure counts too
+    interval: 1m
+    input_series:
+      - series: 'node_pressure_cpu_waiting_seconds_total{host="h1"}'
+        values: '0+1x60'
+      - series: 'node_pressure_io_waiting_seconds_total{host="h1"}'
+        values: '0+30x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHostPressureHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1}
+  - name: a spike is not sustained
+    interval: 1m
+    input_series:
+      - series: 'node_pressure_cpu_waiting_seconds_total{host="h1"}'
+        values: '0+30x5 150x55'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCIHostPressureHigh
+        exp_alerts: []
+  - name: light pressure
+    interval: 1m
+    input_series:
+      - series: 'node_pressure_cpu_waiting_seconds_total{host="h1"}'
+        values: '0+6x60'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCIHostPressureHigh
+        exp_alerts: []
+
+  # ArgoCIHostSilent: nothing seen for over 900s, for 5 minutes.
+  - name: the Shipper stops pushing
+    interval: 1m
+    input_series:
+      - series: 'node_load1{host="h1"}'
+        values: '1x30 _x90'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: ArgoCIHostSilent
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1}
+      - eval_time: 40m
+        alertname: ArgoCIHostSilent
+        exp_alerts: []
+  - name: the Agent stops polling while the Shipper pushes
+    interval: 1m
+    input_series:
+      - series: 'node_load1{host="h1"}'
+        values: '1x120'
+      - series: 'ci_agent_polls_total{host="h1",lane="l1"}'
+        values: '0+1x30 _x90'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: ArgoCIHostSilent
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1}
+  - name: both keep pushing
+    interval: 1m
+    input_series:
+      - series: 'node_load1{host="h1"}'
+        values: '1x120'
+      - series: 'ci_agent_polls_total{host="h1",lane="l1"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: ArgoCIHostSilent
+        exp_alerts: []
+  - name: a short gap
+    interval: 1m
+    input_series:
+      - series: 'node_load1{host="h1"}'
+        values: '1x30 _x8 1x80'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: ArgoCIHostSilent
+        exp_alerts: []
+
+  # ArgoCIHostLaneNotStarting: Backlog, free slots, a trickle of claims and
+  # almost nothing running (4 Dec 2026).
+  - name: Backlog and the lane starts almost nothing
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '200x60'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '2x60'
+      - series: 'ci_agent_slots{host="h1",lane="l1"}'
+        values: '12x60'
+      - series: 'ci_agent_claimed_runs_total{host="h1",lane="l1",repo="r",check="c"}'
+        values: '0+1x60'
+      - series: 'ci_agent_guard_paused{host="h1",lane="l1"}'
+        values: '0x60'
+      - series: 'ci_agent_pbs_tasks_running{host="h1"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHostLaneNotStarting
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1, lane: l1}
+      - eval_time: 30m
+        alertname: ArgoCIHostBacklogUnclaimed
+        exp_alerts: []
+  - name: a full lane with Backlog is busy, not stuck
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '100x60'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '12x60'
+      - series: 'ci_agent_slots{host="h1",lane="l1"}'
+        values: '12x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHostLaneNotStarting
+        exp_alerts: []
+  - name: a lane running exactly a quarter of its slots is not stuck
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '100x60'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '3x60'
+      - series: 'ci_agent_slots{host="h1",lane="l1"}'
+        values: '12x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHostLaneNotStarting
+        exp_alerts: []
+  - name: a quiet lane with no Backlog is idle, not stuck
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '0x60'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '0x60'
+      - series: 'ci_agent_slots{host="h1",lane="l1"}'
+        values: '12x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHostLaneNotStarting
+        exp_alerts: []
+  - name: a backup task explains a quiet lane
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '50x60'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '1x60'
+      - series: 'ci_agent_slots{host="h1",lane="l1"}'
+        values: '12x60'
+      - series: 'ci_agent_pbs_tasks_running{host="h1"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHostLaneNotStarting
+        exp_alerts: []
+  - name: the PBS Guard explains a quiet lane
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '50x60'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '0x60'
+      - series: 'ci_agent_slots{host="h1",lane="l1"}'
+        values: '12x60'
+      - series: 'ci_agent_guard_paused{host="h1",lane="l1"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHostLaneNotStarting
+        exp_alerts: []
+  # ArgoCIHostBacklogUnclaimed: Backlog and no claim for 30 minutes, with
+  # the PBS Guard not paused.
+  - name: Backlog and nothing claimed
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '3x60'
+      - series: 'ci_agent_claimed_runs_total{host="h1",lane="l1",repo="r",check="c"}'
+        values: '5x60'
+      - series: 'ci_agent_guard_paused{host="h1",lane="l1"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCIHostBacklogUnclaimed
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1, lane: l1}
+  - name: Backlog and the Agent never claimed anything
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '3x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCIHostBacklogUnclaimed
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1, lane: l1}
+      - eval_time: 10m
+        alertname: ArgoCIHostBacklogUnclaimed
+        exp_alerts: []
+  - name: Runs are being claimed
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '3x60'
+      - series: 'ci_agent_claimed_runs_total{host="h1",lane="l1",repo="r",check="c"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCIHostBacklogUnclaimed
+        exp_alerts: []
+  - name: the PBS Guard is holding the Agent
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '3x60'
+      - series: 'ci_agent_claimed_runs_total{host="h1",lane="l1",repo="r",check="c"}'
+        values: '5x60'
+      - series: 'ci_agent_guard_paused{host="h1",lane="l1"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCIHostBacklogUnclaimed
+        exp_alerts: []
+  - name: no Backlog
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_backlog_runs{host="h1",lane="l1"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCIHostBacklogUnclaimed
+        exp_alerts: []
+
+  # ArgoCIHostPBSTaskTrouble: a failed or overrunning backup task while the
+  # host's Agent has Runs executing.
+  - name: a backup task fails while CI runs
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_pbs_task_failures_total{host="h1"}'
+        values: '0x10 1x50'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIHostPBSTaskTrouble
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1}
+  - name: a backup task overruns while CI runs
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_pbs_longest_task_seconds{host="h1"}'
+        values: '20000x60'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '2x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIHostPBSTaskTrouble
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1}
+  - name: a backup task fails with no CI running
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_pbs_task_failures_total{host="h1"}'
+        values: '0x10 1x50'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIHostPBSTaskTrouble
+        exp_alerts: []
+  - name: backup tasks are healthy while CI runs
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_pbs_task_failures_total{host="h1"}'
+        values: '3x60'
+      - series: 'ci_agent_pbs_longest_task_seconds{host="h1"}'
+        values: '600x60'
+      - series: 'ci_agent_active_runs{host="h1",lane="l1"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHostPBSTaskTrouble
+        exp_alerts: []
+
+  # ArgoCIHostScratchFilling: scratch over 80% full for 10 minutes.
+  - name: scratch stays over 80% full
+    interval: 1m
+    input_series:
+      - series: 'ci_slice_scratch_used_bytes{host="h1"}'
+        values: '85x30'
+      - series: 'ci_slice_scratch_total_bytes{host="h1"}'
+        values: '100x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIHostScratchFilling
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1}
+      - eval_time: 5m
+        alertname: ArgoCIHostScratchFilling
+        exp_alerts: []
+  - name: scratch at 50% is quiet
+    interval: 1m
+    input_series:
+      - series: 'ci_slice_scratch_used_bytes{host="h1"}'
+        values: '50x30'
+      - series: 'ci_slice_scratch_total_bytes{host="h1"}'
+        values: '100x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIHostScratchFilling
+  # ArgoCIHostScratchReaperFailing: the reaper's last success over an hour
+  # ago, for 5 minutes. The gauge's value is a Unix time; the test starts at 0.
+  - name: the scratch reaper stopped succeeding
+    interval: 1m
+    input_series:
+      - series: 'ci_scratch_reap_last_success_timestamp_seconds{host="h1"}'
+        values: '0x180'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: ArgoCIHostScratchReaperFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1}
+  - name: the scratch reaper succeeded 5 minutes ago
+    interval: 1m
+    input_series:
+      - series: 'ci_scratch_reap_last_success_timestamp_seconds{host="h1"}'
+        values: '-300+60x180'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: ArgoCIHostScratchReaperFailing
+        exp_alerts: []
+
+  # ArgoCIHostScratchReaperMissing: node metrics but no reaper gauge, for 1h.
+  - name: the host pushes no reaper gauge
+    interval: 1m
+    input_series:
+      - series: 'node_load1{host="h1"}'
+        values: '1x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: ArgoCIHostScratchReaperMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, host: h1}
+      - eval_time: 30m
+        alertname: ArgoCIHostScratchReaperMissing
+        exp_alerts: []
+  - name: the host pushes the reaper gauge
+    interval: 1m
+    input_series:
+      - series: 'node_load1{host="h1"}'
+        values: '1x120'
+      - series: 'ci_scratch_reap_last_success_timestamp_seconds{host="h1"}'
+        values: '0+60x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: ArgoCIHostScratchReaperMissing
+        exp_alerts: []
+  - name: a cluster node series without a host label is ignored
+    interval: 1m
+    input_series:
+      - series: 'node_load1{node="n1"}'
+        values: '1x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: ArgoCIHostScratchReaperMissing
+        exp_alerts: []

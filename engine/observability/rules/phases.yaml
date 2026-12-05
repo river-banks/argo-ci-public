@@ -1,0 +1,30 @@
+# Phase times of VM and Sandbox Check pods (#402): what the Performance Review
+# reads to say where a Check's time went and to propose a timeout. The
+# histogram argo_workflows_ci_phase_seconds is declared on run-vm and
+# run-sandbox (repo-ci-vm.yaml); the phase label is a fixed list.
+# A proposal is only made from at least 10 attempts in the 7 days: fewer is
+# a guess. It proposes; people change a Check's "# argo-ci timeout:".
+# Tests: phases.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-phases
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: phases
+spec:
+  groups:
+    - name: argo-ci-phases
+      rules:
+        # How long each phase of a Check's pod took, 95th percentile over 7 days.
+        - record: argo_ci_phase_seconds:p95_7d
+          expr: >-
+            histogram_quantile(0.95, sum by (repo, check, lane, phase, le) (increase(argo_workflows_ci_phase_seconds_bucket[7d])))
+        # The Check's timeout, as measured: its check phase's p95 times 1.5,
+        # in seconds, for a Check with at least 10 attempts in 7 days.
+        - record: argo_ci_check_timeout_proposal_seconds
+          expr: >-
+            1.5 * max by (repo, check, lane) (argo_ci_phase_seconds:p95_7d{phase="check"})
+            and on (repo, check, lane)
+            sum by (repo, check, lane) (increase(argo_workflows_ci_phase_seconds_count{phase="check"}[7d])) >= 10

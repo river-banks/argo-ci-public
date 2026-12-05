@@ -1,0 +1,44 @@
+# promtool tests for controller.yaml's alerts, against the Engine's own render
+# (namespace argo-ci). The render test's alerts rule runs them.
+rule_files: [controller.yaml]
+evaluation_interval: 1m
+tests:
+  # ArgoCIControllerDown: the controller's target down, or gone, 5 minutes.
+  - name: controller target down
+    interval: 1m
+    input_series:
+      - series: 'up{job="argo-ci/argo-ci-workflow-controller",namespace="argo-ci",pod="workflow-controller-0"}'
+        values: '1 1 0x10'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ArgoCIControllerDown
+        exp_alerts:
+          - exp_labels: {severity: critical, component: argo-ci, namespace: argo-ci}
+  - name: no controller target at all
+    interval: 1m
+    input_series:
+      - series: 'up{job="argo-ci/ci-watch",namespace="argo-ci",pod="ci-watch-0"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ArgoCIControllerDown
+        exp_alerts:
+          - exp_labels: {severity: critical, component: argo-ci, namespace: argo-ci, job: argo-ci/argo-ci-workflow-controller}
+  - name: controller scraped
+    interval: 1m
+    input_series:
+      - series: 'up{job="argo-ci/argo-ci-workflow-controller",namespace="argo-ci",pod="workflow-controller-0"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ArgoCIControllerDown
+        exp_alerts: []
+  - name: a short blip is not down
+    interval: 1m
+    input_series:
+      - series: 'up{job="argo-ci/argo-ci-workflow-controller",namespace="argo-ci",pod="workflow-controller-0"}'
+        values: '1 1 0 0 1x10'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ArgoCIControllerDown
+        exp_alerts: []

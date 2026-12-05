@@ -1,0 +1,75 @@
+# promtool tests for resources.yaml's recording rules, against the Engine's own
+# render (namespace argo-ci). The render test's alerts rule runs them.
+rule_files: [resources.yaml]
+evaluation_interval: 1m
+tests:
+  - name: throttling and memory peak by Check
+    interval: 1m
+    input_series:
+      - series: 'container_cpu_cfs_throttled_seconds_total{namespace="argo-ci",pod="p-1",container="main"}'
+        values: '0+60x10'
+      - series: 'container_cpu_cfs_throttled_seconds_total{namespace="argo-ci",pod="p-2",container="main"}'
+        values: '0+30x10'
+      - series: 'container_memory_working_set_bytes{namespace="argo-ci",pod="p-1",container="main"}'
+        values: '100 300 200x8'
+      - series: 'container_memory_working_set_bytes{namespace="argo-ci",pod="p-2",container="main"}'
+        values: '500x10'
+      - series: 'kube_pod_labels{namespace="argo-ci",pod="p-1",label_argo_ci_repo="octo-org_octo-repo",label_argo_ci_check="lint",label_argo_ci_lane="plain"}'
+        values: '1x10'
+      - series: 'kube_pod_labels{namespace="argo-ci",pod="p-2",label_argo_ci_repo="octo-org_octo-repo",label_argo_ci_check="lint",label_argo_ci_lane="plain"}'
+        values: '1x10'
+    promql_expr_test:
+      - expr: argo_ci_check_cpu_throttled_seconds
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci_check_cpu_throttled_seconds{namespace="argo-ci",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+            value: 1.5
+      - expr: argo_ci_check_memory_peak_bytes
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci_check_memory_peak_bytes{namespace="argo-ci",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+            value: 500
+  - name: a pod with no Check label is left out
+    interval: 1m
+    input_series:
+      - series: 'container_memory_working_set_bytes{namespace="argo-ci",pod="other",container="main"}'
+        values: '900x10'
+      - series: 'kube_pod_labels{namespace="argo-ci",pod="other"}'
+        values: '1x10'
+    promql_expr_test:
+      - expr: argo_ci_check_memory_peak_bytes
+        eval_time: 10m
+        exp_samples: []
+  - name: host-run Checks are renamed, in-cluster ones are not doubled
+    interval: 1m
+    input_series:
+      - series: 'ci_job_memory_peak_bytes{host="host-a",repo="octo-org/octo-repo",check="lint",lane="host-a-sandbox"}'
+        values: '700x10'
+      - series: 'ci_job_memory_peak_bytes{host="host-a",repo="octo-org/octo-repo",check="vmtest",lane="host-a-vm"}'
+        values: '900x10'
+      # A series with another lane is not a host's: left out.
+      - series: 'ci_job_memory_peak_bytes{host="x",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+        values: '5x10'
+      # Nor are the cluster's bare sandbox and vm lanes, though they end the same way.
+      - series: 'ci_job_memory_peak_bytes{host="x",repo="octo-org/octo-repo",check="lint",lane="sandbox"}'
+        values: '6x10'
+      - series: 'ci_job_memory_peak_bytes{host="x",repo="octo-org/octo-repo",check="vmtest",lane="vm"}'
+        values: '7x10'
+      # The same Check in the cluster keeps its own lane.
+      - series: 'container_memory_working_set_bytes{namespace="argo-ci",pod="p-1",container="main"}'
+        values: '500x10'
+      - series: 'kube_pod_labels{namespace="argo-ci",pod="p-1",label_argo_ci_repo="octo-org_octo-repo",label_argo_ci_check="lint",label_argo_ci_lane="plain"}'
+        values: '1x10'
+    promql_expr_test:
+      - expr: argo_ci_check_memory_peak_bytes
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci_check_memory_peak_bytes{namespace="argo-ci",repo="octo-org/octo-repo",check="lint",lane="host-a-sandbox"}'
+            value: 700
+          - labels: 'argo_ci_check_memory_peak_bytes{namespace="argo-ci",repo="octo-org/octo-repo",check="vmtest",lane="host-a-vm"}'
+            value: 900
+          - labels: 'argo_ci_check_memory_peak_bytes{namespace="argo-ci",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+            value: 500
+      - expr: argo_ci_check_cpu_throttled_seconds
+        eval_time: 10m
+        exp_samples: []

@@ -1,0 +1,89 @@
+# promtool tests for performance.yaml's weekly Performance Review alerts,
+# against the Engine's own render (namespace argo-ci). The render test's
+# alerts rule runs every <group>*.test.yaml for a group. These live apart
+# from performance.test.yaml for the evaluation interval alone: they span up
+# to 300 hours, and at 1 minute promtool spent 31 seconds evaluating every
+# rule in performance.yaml 18,000 times (29 Nov 2026). Neither alert has a
+# `for`, and every eval_time below is a whole number of hours.
+rule_files: [performance.yaml]
+evaluation_interval: 1h
+tests:
+  # ArgoCIPerformanceReviewFailed: a weekly run of the Review failed in the
+  # last two days.
+  - name: the review fails
+    interval: 1h
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '0x10 1x20'
+    alert_rule_test:
+      - eval_time: 12h
+        alertname: ArgoCIPerformanceReviewFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-performance-review}
+  - name: the review fails once and a retry works two days on
+    interval: 1h
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '0x10 1x60'
+    alert_rule_test:
+      - eval_time: 70h
+        alertname: ArgoCIPerformanceReviewFailed
+        exp_alerts: []
+  - name: the review never fails
+    interval: 1h
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '0x40'
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0x10 5x30'
+    alert_rule_test:
+      - eval_time: 30h
+        alertname: ArgoCIPerformanceReviewFailed
+        exp_alerts: []
+  # ArgoCIPerformanceReviewMissing: a week and a day since the Review was
+  # last scheduled, and it is not suspended.
+  - name: the review is not scheduled for over a week
+    interval: 6h
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '86400x50'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '0x50'
+    alert_rule_test:
+      - eval_time: 300h
+        alertname: ArgoCIPerformanceReviewMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-performance-review}
+  - name: the review ran this week
+    interval: 6h
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '86400x10 1000000x40'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '0x50'
+    alert_rule_test:
+      - eval_time: 300h
+        alertname: ArgoCIPerformanceReviewMissing
+        exp_alerts: []
+  - name: the review has never been scheduled yet
+    interval: 6h
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '0x50'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '0x50'
+    alert_rule_test:
+      - eval_time: 300h
+        alertname: ArgoCIPerformanceReviewMissing
+        exp_alerts: []
+  - name: the review is suspended, which has its own alert
+    interval: 6h
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '86400x50'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '1x50'
+    alert_rule_test:
+      - eval_time: 300h
+        alertname: ArgoCIPerformanceReviewMissing
+        exp_alerts: []

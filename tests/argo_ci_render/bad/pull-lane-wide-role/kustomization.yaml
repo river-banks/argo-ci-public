@@ -1,0 +1,20 @@
+# Breaks pull-lane: the Pull Agent's Role can also create and delete
+# Workflows, so a leaked token could start work in the cluster.
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/pull-lane
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        namespace: ci-pull
+        argo-ui: https://argo.example.org
+  - target: {kind: Role, name: pull-agent}
+    patch: |-
+      - op: add
+        path: /rules/0/verbs/-
+        value: create

@@ -1,0 +1,17 @@
+# An Install with the Pull Lane, in its own namespace so a value that
+# doesn't reach it shows.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/pull-lane
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        namespace: ci-pull
+        argo-ui: https://argo.example.org

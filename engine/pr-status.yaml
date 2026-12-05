@@ -1,0 +1,158 @@
+# ci-pr-status: the state of every open PR in the Watched Repos, as
+# Prometheus metrics, so the live board shows PR status without opening
+# GitHub. A plain Deployment like ci-watch. watch/ci-pr-status.sh reads
+# GitHub every 5 minutes and serves the numbers; Prometheus scrapes them
+# (PodMonitor).
+#
+# It mounts the ci-github-app Secret, as the poller and the Performance
+# Review do, and only reads: its tokens are limited to metadata, pull
+# requests and commit statuses, all read-only. It has no access to the
+# cluster API (no ServiceAccount token).
+#
+# The namespace is the Overlay's (overlay-values.yaml).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-pr-status
+  namespace: $(CI_NAMESPACE)
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ci-pr-status
+  namespace: $(CI_NAMESPACE)
+  labels:
+    app.kubernetes.io/name: ci-pr-status
+    app.kubernetes.io/part-of: argo-ci
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ci-pr-status
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ci-pr-status
+        app.kubernetes.io/part-of: argo-ci
+    spec:
+      serviceAccountName: ci-pr-status
+      automountServiceAccountToken: false
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: status
+          image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh, -c]
+          args:
+            - exec sh /watch/ci-pr-status.sh
+          env:
+            # Every 3 min, so a head with no Status is seen well inside the
+            # 5 min the healer allows it (docs/self-heal.md).
+            - name: INTERVAL
+              value: "180"
+            - name: PORT
+              value: "9101"
+            # Which PR heads the poller checks, and whose Statuses count, for
+            # argo_ci_pr_head_unchecked_seconds (#1063).
+            - name: STALE_PR_DAYS
+              value: "$(STALE_PR_DAYS)"
+            - name: DIRECT_ROUTE_LOGIN
+              value: "$(DIRECT_ROUTE_LOGIN)"
+          ports:
+            - name: metrics
+              containerPort: 9101
+          readinessProbe:
+            httpGet:
+              path: /metrics.txt
+              port: metrics
+            periodSeconds: 30
+          # Restart it if its web server stopped, or it hasn't read GitHub
+          # for 30 minutes (the file is only replaced after a good read).
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  wget -q -O /dev/null http://127.0.0.1:9101/metrics.txt &&
+                  test $(($(date +%s) - $(stat -c %Y /tmp/www/metrics.txt))) -lt 1800
+            initialDelaySeconds: 600
+            periodSeconds: 60
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [NET_RAW]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 48Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          volumeMounts:
+            - name: script
+              mountPath: /watch
+              readOnly: true
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+            - name: ci-checks
+              mountPath: /ci-checks
+              readOnly: true
+            - name: github-app
+              mountPath: /github-app
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: ci-pr-status
+        - name: ci-scripts
+          configMap:
+            name: ci-scripts
+        - name: ci-checks
+          configMap:
+            name: ci-checks
+        - name: github-app
+          secret:
+            secretName: ci-github-app
+            defaultMode: 0400
+---
+# The healer (heal/heal.sh, in ci-reconciler) reads /dispatch.json here: the
+# PR heads with no argo-ci/ Status, straight from the pod that read GitHub.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ci-pr-status
+  namespace: $(CI_NAMESPACE)
+  labels:
+    app.kubernetes.io/name: ci-pr-status
+spec:
+  selector:
+    app.kubernetes.io/name: ci-pr-status
+  ports:
+    - name: metrics
+      port: 9101
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: ci-pr-status
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ci-pr-status
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics.txt
+      interval: 60s
+  fallbackScrapeProtocol: PrometheusText0.0.4

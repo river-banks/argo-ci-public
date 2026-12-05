@@ -1,0 +1,134 @@
+# Alerts on the weekly Performance Review job (performance.yaml, #371): a
+# failed or missing review must not look like a quiet week. Then the speed
+# numbers the Performance board's top row reads (CI speed 22, #939), recorded
+# every 5 minutes so a phone loads them fast: push to answer p50 and p95, the
+# CI broke share and Time to Start p50 over 7 days, and each one divided by
+# its target from the Overlay values. Tests: performance.test.yaml. The generic cron alerts in backlog.yaml watch jobs
+# that run every few minutes, so they skip this weekly one.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-performance
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: performance
+spec:
+  groups:
+    - name: argo-ci-performance
+      rules:
+        - alert: ArgoCIPerformanceReviewFailed
+          expr: increase(argo_ci_cron_failed_total{namespace="$(CI_NAMESPACE)",cron="ci-performance-review"}[2d]) > 0
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-performance
+            runbook_url: $(RUNBOOK)#argociperformancereviewfailed
+            cause: "Prometheus was unreachable or has no data, the Config Repo write was refused, or the job's image or token failed"
+            summary: "Argo CI: the weekly Performance Review failed"
+            description: "Its logs are in the Argo UI (workflows named ci-performance-review-<number>). No issue was opened for the week."
+        - alert: ArgoCIPerformanceReviewMissing
+          expr: >-
+            (time() - argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="ci-performance-review"} > 8 * 86400)
+            and on(namespace, cron) (argo_ci_cron_last_scheduled_timestamp_seconds > 0)
+            and on(namespace, cron) (argo_ci_cron_suspended == 0)
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-performance
+            runbook_url: $(RUNBOOK)#argociperformancereviewmissing
+            cause: "The workflow controller isn't scheduling cron workflows, or the CronWorkflow was removed or suspended"
+            summary: "Argo CI: the weekly Performance Review hasn't started for over 8 days"
+            description: The workflow controller isn't scheduling it. Check the controller in $(WORKFLOWS_NAMESPACE).
+    - name: argo-ci-speed
+      interval: 5m
+      rules:
+        - record: argo_ci:push_to_answer_seconds:p50_7d
+          expr: >-
+            histogram_quantile(0.5, sum by (namespace, install, le) (
+              increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace="$(CI_NAMESPACE)", superseded!="true"}[7d])))
+        - record: argo_ci:push_to_answer_seconds:p95_7d
+          expr: >-
+            histogram_quantile(0.95, sum by (namespace, install, le) (
+              increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace="$(CI_NAMESPACE)", superseded!="true"}[7d])))
+        - record: argo_ci:time_to_start_seconds:p50_7d
+          expr: >-
+            histogram_quantile(0.5, sum by (namespace, install, le) (
+              increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace="$(CI_NAMESPACE)"}[7d])))
+        # Outcomes carry no install label. A week with attempts but none broke
+        # is 0, not empty.
+        - record: argo_ci:broke_share:7d
+          expr: >-
+            (
+              sum by (namespace) (increase(argo_workflows_ci_outcomes_total{namespace="$(CI_NAMESPACE)",result="broke"}[7d]))
+              or
+              0 * sum by (namespace) (increase(argo_workflows_ci_outcomes_total{namespace="$(CI_NAMESPACE)",result=~"passed|failed|broke"}[7d]))
+            )
+            / sum by (namespace) (increase(argo_workflows_ci_outcomes_total{namespace="$(CI_NAMESPACE)",result=~"passed|failed|broke"}[7d]))
+        # Each number over its target: 1 is on target, 2 is twice it. The
+        # board's verdict is the worst of these.
+        - record: argo_ci:speed_target_ratio:7d
+          labels:
+            target: push p50
+          expr: argo_ci:push_to_answer_seconds:p50_7d / $(TARGET_PUSH_P50)
+        - record: argo_ci:speed_target_ratio:7d
+          labels:
+            target: push p95
+          expr: argo_ci:push_to_answer_seconds:p95_7d / $(TARGET_PUSH_P95)
+        - record: argo_ci:speed_target_ratio:7d
+          labels:
+            target: CI broke
+          expr: argo_ci:broke_share:7d / $(TARGET_BROKEN_SHARE)
+        # Time to Feedback from the push for each Judged Repo and for the
+        # Quiet Repos as one group (spec #1243, ticket #1251): the same
+        # measurements the weekly Review judges (sections/speed.jq), from
+        # the histogram both routes record, Superseded commits left out, so
+        # the board and the Review agree. Each Install's repos are its own
+        # (install="$(INSTALL_NAME)", the scope the Review reads), whatever
+        # namespace a route's series carry. A Judged Repo has at least
+        # $(JUDGED_REPO_PUSHES) counted pushes in the 7 days. vm is "true" for
+        # commits that needed a VM Run, judged against the VM Target.
+        - record: argo_ci:repo_pushes:7d
+          expr: >-
+            sum by (install, repo) (
+              increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="$(INSTALL_NAME)", superseded!="true", le="+Inf"}[7d]))
+        - record: argo_ci:repo_push_to_answer_seconds:p50_7d
+          expr: >-
+            histogram_quantile(0.5, sum by (install, repo, vm, le) (
+              increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="$(INSTALL_NAME)", superseded!="true"}[7d])
+              and on (install, repo) (argo_ci:repo_pushes:7d >= $(JUDGED_REPO_PUSHES))))
+        - record: argo_ci:repo_push_to_answer_seconds:p95_7d
+          expr: >-
+            histogram_quantile(0.95, sum by (install, repo, vm, le) (
+              increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="$(INSTALL_NAME)", superseded!="true"}[7d])
+              and on (install, repo) (argo_ci:repo_pushes:7d >= $(JUDGED_REPO_PUSHES))))
+        - record: argo_ci:repo_push_to_answer_seconds:p50_7d
+          labels:
+            repo: Quiet Repos
+          expr: >-
+            histogram_quantile(0.5, sum by (install, vm, le) (
+              increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="$(INSTALL_NAME)", superseded!="true"}[7d])
+              and on (install, repo) (argo_ci:repo_pushes:7d < $(JUDGED_REPO_PUSHES))))
+        - record: argo_ci:repo_push_to_answer_seconds:p95_7d
+          labels:
+            repo: Quiet Repos
+          expr: >-
+            histogram_quantile(0.95, sum by (install, vm, le) (
+              increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install="$(INSTALL_NAME)", superseded!="true"}[7d])
+              and on (install, repo) (argo_ci:repo_pushes:7d < $(JUDGED_REPO_PUSHES))))
+        # Each repo's numbers over their Target: over 1 is red. The board's
+        # Speed Target is the worst of these.
+        - record: argo_ci:repo_speed_target_ratio:7d
+          labels:
+            target: push p50
+          expr: argo_ci:repo_push_to_answer_seconds:p50_7d{vm!="true"} / $(TARGET_PUSH_P50)
+        - record: argo_ci:repo_speed_target_ratio:7d
+          labels:
+            target: push p95
+          expr: argo_ci:repo_push_to_answer_seconds:p95_7d{vm!="true"} / $(TARGET_PUSH_P95)
+        - record: argo_ci:repo_speed_target_ratio:7d
+          labels:
+            target: VM p95
+          expr: argo_ci:repo_push_to_answer_seconds:p95_7d{vm="true"} / $(TARGET_VM_P95)

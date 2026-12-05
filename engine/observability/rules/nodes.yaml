@@ -1,0 +1,60 @@
+# Alerts on the cluster's own nodes under CI churn (#1069). The quota and the
+# slots cap CI's pods at once; these watch what they don't: how many pods a
+# node starts an hour, and how much CPU its hypervisor takes back (steal).
+# A burst of failing runs once started hundreds of pods an hour on one worker,
+# with a quarter of its CPU stolen, until its kubelet stopped answering and
+# the node went NotReady; a second worker followed once it took the pods.
+# Both signals were high for hours before. Tests: nodes.test.yaml.
+#
+# The limits and duration are Overlay values (node-pod-starts-limit,
+# node-steal-limit, node-churn-duration in argo-ci-overlay). Pod starts come
+# from the kubelet's own counter (labelled node by the Prometheus Operator);
+# steal from node-exporter, per instance. A node whose kubelet or exporter has
+# stopped answering has no series, so these go quiet then: the node's
+# NotReady is its own alert.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-nodes
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: nodes
+spec:
+  groups:
+    - name: argo-ci-nodes
+      rules:
+        # Pods a node's kubelet started in the last hour, every namespace:
+        # each one goes through the admission webhooks, the kubelet, the
+        # container runtime and the CNI of that node.
+        - alert: ArgoCINodePodChurn
+          expr: >-
+            sum by (node) (increase(kubelet_started_pods_total[1h])) > $(NODE_POD_STARTS_LIMIT)
+          for: $(NODE_CHURN_DURATION)
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocinodepodchurn
+            cause: "A burst of runs, most likely failing ones, is starting pods faster than the node can take"
+            summary: "Argo CI: {{ $labels.node }} started {{ $value | humanize }} pods in the last hour"
+            description: The node starts pods faster than it can serve them, and its kubelet may stop answering. Stop the runs first (the runbook says how); do not reset the node.
+        # The share of a node's CPU time its hypervisor gave to something
+        # else (0 to 1), averaged over its CPUs: the host has fewer threads
+        # free than its VMs want.
+        - alert: ArgoCINodeCPUStealHigh
+          expr: >-
+            avg by (instance) (rate(node_cpu_seconds_total{mode="steal"}[5m])) > $(NODE_STEAL_LIMIT)
+          for: $(NODE_CHURN_DURATION)
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocinodecpustealhigh
+            cause: "The host under the node is short of CPU: its VMs together want more than it has"
+            summary: "Argo CI: {{ $labels.instance }} has {{ $value | humanizePercentage }} of its CPU stolen"
+            description: The node's hypervisor is taking back its CPU, so everything on it, the kubelet included, runs slower. Look at the pod churn on the host's nodes first.

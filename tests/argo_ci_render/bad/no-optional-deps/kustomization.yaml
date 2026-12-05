@@ -1,0 +1,6 @@
+# Breaks no-optional-deps: Kyverno's exception without the VM Lane, so it
+# names a RuntimeClass the Install doesn't have (and leaves its var unfilled).
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/kyverno

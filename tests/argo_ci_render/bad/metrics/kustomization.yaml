@@ -1,0 +1,13 @@
+# Breaks metrics: a dashboard panel reads a metric nothing serves.
+resources:
+  - ../../../../engine
+configMapGenerator:
+  - name: argo-ci-dashboard-misspelt-metric
+    namespace: argo-ci
+    files:
+      - misspelt.json
+    options:
+      labels:
+        grafana_dashboard: "1"
+      annotations:
+        grafana_folder: Argo CI

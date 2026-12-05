@@ -1,0 +1,118 @@
+# Shared by the diff and apply verbs (templates.yaml): helm.sh for the release
+# helper functions, tap-ask for the owner's phone tap (a copy of
+# scripts/tap-ask in the pilot repo, ADR 0026: change both together).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-verbs-lib
+  namespace: $(CI_NAMESPACE)
+data:
+  helm.sh: |
+    # helm.sh: what `diff` and `apply` share. Sourced by their pods, after they
+    # have set RELEASE and REF ("" means the head of main) and defined say().
+    # It needs curl, jq, helm and the GitHub App mounted at /github-app.
+    #
+    # A release is one line of ci-verbs-config `helm-releases`:
+    #   <release> <namespace> <chart-repo-url> <chart> <version> <values file in the source repo>[,<more>]
+    # The source repo is ci-verbs-config `helm-source-repo`; the values come from
+    # its commit REF. REF must be main's head or a
+    # commit already on main, so only merged code is ever rendered or applied.
+    # Secret objects are dropped from both sides before anything is compared or
+    # printed, and *.sops.yaml and *.gotmpl values are refused: their secrets
+    # never reach this pod.
+    REPO=$(cat /verbs-config/helm-source-repo)
+    . /ci-scripts/github.sh
+    line=$(awk -v r="$RELEASE" '$1 == r' /verbs-config/helm-releases | head -n 1)
+    [ -n "$line" ] || { say "refused: $RELEASE is not a release helm may touch"; exit 1; }
+    set -- $line
+    NS=$2; CHART_REPO=$3; CHART=$4; VERSION=$5; VALUES=$6
+    case "$VALUES" in *.sops.yaml*|*.gotmpl*) say "refused: $RELEASE needs secret values"; exit 1 ;; esac
+
+    TOKEN=$(repo_token "$REPO") || { say "couldn't get a read token for $REPO"; exit 1; }
+    ref_sha() {
+      head=$(gh_api GET "/repos/$REPO/commits/main" | jq -r .sha)
+      if [ -z "$REF" ]; then SHA=$head; return 0; fi
+      st=$(gh_api GET "/repos/$REPO/compare/$REF...$head" | jq -r .status 2>/dev/null) || st=""
+      case "$st" in identical|ahead) SHA=$REF ;; *) say "refused: $REF is not on main"; return 1 ;; esac
+    }
+    # For compare base...head, "ahead" means head is ahead of base: base is on main.
+
+    # fetch_chart: pulls the chart archive once, into /tmp/chart, and sets CHART_FILE and
+    # CHART_SHA. Everything after (the diff, the digest the owner is asked about and the
+    # upgrade) uses this one file, so a chart changed upstream meanwhile is never applied.
+    fetch_chart() {
+      rm -rf /tmp/chart; mkdir -p /tmp/chart
+      helm pull "$CHART" --repo "$CHART_REPO" --version "$VERSION" -d /tmp/chart >/tmp/helm.err 2>&1 \
+        || { say "couldn't fetch chart $CHART $VERSION: $(head -c 300 /tmp/helm.err)"; return 1; }
+      CHART_FILE=$(ls /tmp/chart/*.tgz | head -n 1)
+      CHART_SHA=$(sha256sum "$CHART_FILE" | cut -c1-16)
+    }
+    # render: the manifests the chart makes from REF's values, without Secrets, in /tmp/new.yaml.
+    render() {
+      rm -rf /tmp/vals; mkdir -p /tmp/vals; vf=""
+      for v in $(printf '%s' "$VALUES" | tr , ' '); do
+        printf '%s' "$v" | grep -Eq '^[A-Za-z0-9._/-]+\.yaml$' || { say "refused: bad values path"; return 1; }
+        case "$v" in *..*) say "refused: bad values path"; return 1 ;; esac
+        f=/tmp/vals/$(printf '%s' "$v" | tr / _)
+        curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.github.raw+json' \
+          "https://api.github.com/repos/$REPO/contents/$v?ref=$SHA" -o "$f" || { say "couldn't read $v at $SHA"; return 1; }
+        vf="$vf -f $f"
+      done
+      # shellcheck disable=SC2086
+      helm template "$RELEASE" "$CHART_FILE" -n "$NS" --is-upgrade --no-hooks $vf >/tmp/new.raw 2>/tmp/helm.err \
+        || { say "helm couldn't render $RELEASE: $(head -c 400 /tmp/helm.err)"; return 1; }
+      nosecrets /tmp/new.raw >/tmp/new.yaml
+    }
+    # nosecrets FILE: the documents of a manifest stream that are not Secrets.
+    nosecrets() {
+      awk 'function flush() { if (doc != "" && !secret) printf "%s---\n", doc; doc = ""; secret = 0 }
+         /^---/ { flush(); next }
+         /^kind: Secret[ \t]*$/ { secret = 1 }
+         { doc = doc $0 "\n" }
+         END { flush() }' "$1"
+    }
+    # live: what the release has installed now, in /tmp/old.yaml.
+    live() {
+      helm get manifest "$RELEASE" -n "$NS" >/tmp/old.raw 2>/tmp/helm.err \
+        || { say "no release $RELEASE in $NS: $(head -c 300 /tmp/helm.err)"; return 1; }
+      nosecrets /tmp/old.raw >/tmp/old.yaml
+    }
+    # difference: sets CHANGED (lines) and writes the unified diff to /tmp/diff.txt.
+    difference() {
+      diff -u /tmp/old.yaml /tmp/new.yaml >/tmp/diff.txt || true
+      CHANGED=$(grep -Ec '^[+-][^+-]' /tmp/diff.txt || true)
+    }
+  tap-ask: |
+    #!/usr/bin/env bash
+    # Ask the owner's phone one question and wait for the tap (ADR 0026).
+    #   tap-ask "<question>" <bind>      bind = a full commit SHA, or the digest of the exact action
+    # Prints the approver's name on stdout and exits 0 only on an Approve tap. Exits 1 on Reject, timeout,
+    # or any failure to ask: there is no yes by default. A GitHub comment is never an answer.
+    # Needs: TAP_URL (the callers' port, e.g. http://tap.<ns>:3003) and TAP_TOKEN_FILE (this caller's token;
+    # the token is read from the file and never printed or put on a command line).
+    # Optional: TAP_WAIT_SECONDS (10-600, default 600).
+    set -euo pipefail
+    [[ $# -eq 2 ]] || { echo "usage: tap-ask <question> <bind>" >&2; exit 2; }
+    question=$1 bind=$2
+    : "${TAP_URL:?TAP_URL is not set}" "${TAP_TOKEN_FILE:?TAP_TOKEN_FILE is not set}"
+    [[ -r $TAP_TOKEN_FILE ]] || { echo "tap-ask: can't read the token file" >&2; exit 1; }
+    wait=${TAP_WAIT_SECONDS:-600}
+    # The token goes in through a curl config on stdin, so it never shows in the process list.
+    auth() { printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '\n' <"$TAP_TOKEN_FILE")"; }
+    call() { auth | curl -fsS --max-time "$1" -K - "${@:2}"; }
+
+    body=$(jq -nc --arg q "$question" --arg b "$bind" --argjson w "$wait" '{question: $q, bind: $b, wait: $w}')
+    resp=$(call 15 -X POST -H 'Content-Type: application/json' -d "$body" "$TAP_URL/ask") || { echo "tap-ask: the question was not sent" >&2; exit 1; }
+    id=$(jq -er .id <<<"$resp") || { echo "tap-ask: no ask id" >&2; exit 1; }
+    deadline=$(jq -er .deadline <<<"$resp")
+
+    while (( $(date +%s) < deadline + 5 )); do
+      r=$(call 40 "$TAP_URL/ask/$id?timeout=25") || { sleep 2; continue; }
+      case "$(jq -r .state <<<"$r")" in
+        approved) jq -r .by <<<"$r"; exit 0 ;;
+        rejected) echo "tap-ask: rejected" >&2; exit 1 ;;
+        expired|unknown|used) echo "tap-ask: no tap in time" >&2; exit 1 ;;
+      esac
+    done
+    echo "tap-ask: no tap in time" >&2
+    exit 1

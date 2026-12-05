@@ -1,0 +1,9 @@
+# Report to GitHub (ci-report.yaml, template github; repo-ci and repo-ci-vm
+# reach it by templateRef, so only ci-report declares it): attempts to post a run's statuses,
+# by action and result (ok, failed). rules/outcome-labels.py checks the labels.
+argo_workflows_ci_github_posts_total
+# The goal's measurements (spec #1243), from ci-report's github template. pull-host-1's
+# Agent serves the attempts counter under the same name and labels, as it does
+# Time to Feedback from the push (speed-s2.txt; engine/docs/logs.md).
+argo_workflows_ci_check_attempts_total
+argo_workflows_ci_flaky_runs_total

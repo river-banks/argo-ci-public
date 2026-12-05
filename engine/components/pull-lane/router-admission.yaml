@@ -1,0 +1,70 @@
+# What ci-router may do with its Role (which can't say which Workflows):
+#   - create a Workflow that is exactly a Pull Lane Job: spec only a
+#     reference to the pull-job template, a ci-pull-agent/lane label, the
+#     ci-pull-agent/job annotation and nothing else, owned by Workflows only;
+#   - delete a Workflow of the pull-job template that has the lane label;
+#   - mark such a Workflow claimed: add the label ci-pull-agent/claimed=true
+#     and change nothing else, which takes it out of the Agents' poll;
+#   - nothing else (no other update, no other Workflow).
+# So a leaked ci-router token can't start a pod or read anything.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ci-router-only-submits-jobs
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["argoproj.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["workflows", "workflows/*"]
+  matchConditions:
+    - name: ci-router
+      expression: request.userInfo.username == 'system:serviceaccount:$(CI_NAMESPACE):ci-router'
+  validations:
+    - expression: request.operation in ['CREATE', 'UPDATE', 'DELETE']
+      message: ci-router may only create, mark claimed or delete a Pull Lane Job.
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        (oldObject.spec.?workflowTemplateRef.name.orValue('') == 'pull-job' &&
+        oldObject.metadata.?labels[?'ci-pull-agent/lane'].orValue('') != '' &&
+        object.spec == oldObject.spec &&
+        object.?status.orValue({}) == oldObject.?status.orValue({}) &&
+        object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({}) &&
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]) &&
+        object.metadata.?labels.orValue({}).all(k, k == 'ci-pull-agent/claimed' ?
+        object.metadata.labels[k] == 'true' :
+        (k in oldObject.metadata.?labels.orValue({}) && object.metadata.labels[k] == oldObject.metadata.labels[k])) &&
+        oldObject.metadata.?labels.orValue({}).all(k, k in object.metadata.?labels.orValue({})))
+      message: ci-router may only mark a Pull Lane Job claimed (label ci-pull-agent/claimed=true) and change nothing else.
+    - expression: >-
+        request.operation != 'DELETE' ||
+        (oldObject.spec.?workflowTemplateRef.name.orValue('') == 'pull-job' &&
+        oldObject.metadata.?labels[?'ci-pull-agent/lane'].orValue('') != '')
+      message: ci-router may only delete a Workflow of the pull-job template that has a ci-pull-agent/lane label.
+    - expression: >-
+        request.operation != 'CREATE' ||
+        object.spec == {'workflowTemplateRef': {'name': 'pull-job'}}
+      message: ci-router may only create a Workflow whose spec is a reference to the pull-job template.
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (object.metadata.?labels[?'ci-pull-agent/lane'].orValue('') != '' &&
+        object.metadata.labels.all(k, k in ['ci-pull-agent/lane', 'app.kubernetes.io/part-of']) &&
+        object.metadata.?annotations.orValue({}).all(k, k == 'ci-pull-agent/job') &&
+        object.metadata.?finalizers.orValue([]).size() == 0 &&
+        object.metadata.?ownerReferences.orValue([]).all(o, o.kind == 'Workflow'))
+      message: ci-router may only set the lane label, the job annotation and a Workflow owner on a Job.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ci-router-only-submits-jobs
+spec:
+  policyName: ci-router-only-submits-jobs
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: $(CI_NAMESPACE)

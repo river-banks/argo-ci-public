@@ -1,0 +1,14 @@
+# Breaks schema: a quota patch with a misspelt field (hardd), which the
+# cluster would refuse.
+resources:
+  - ../../../../engine
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ResourceQuota
+      metadata:
+        name: argo-ci
+        namespace: $(CI_NAMESPACE)
+      spec:
+        hardd:
+          pods: "10"

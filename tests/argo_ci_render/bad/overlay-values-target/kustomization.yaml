@@ -1,0 +1,12 @@
+# Breaks overlay-values: the Overlay sets a Target that is not above 0, so
+# the Performance Review could not compare against it.
+resources:
+  - ../../../../engine
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        target-vm-p95-seconds: "-5"

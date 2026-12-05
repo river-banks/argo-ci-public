@@ -1,0 +1,26 @@
+# An Install with the Sandbox Lane (its own RuntimeClass and namespace) and
+# no VM Lane, and a Sandbox Check with two Services, so a value that doesn't
+# reach the pod or the guard shows (docs/sandbox-lane.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/sandbox-lane
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        namespace: ci-sandbox
+        argo-ui: https://argo.example.org
+        sandbox-runtime-class: sandboxed
+        image-mirror: docker.io/=registry.example.org/hub/
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.api.sh=checks/octo-org.octo-repo/api.sh

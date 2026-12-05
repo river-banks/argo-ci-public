@@ -1,0 +1,23 @@
+{
+  "uid": "argo-ci-misspelt",
+  "title": "Argo CI: Misspelt",
+  "panels": [
+    {
+      "title": "Runs",
+      "type": "stat",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "${datasource}"},
+         "expr": "sum(argo_ci_run{namespace=\"$namespace\"})"}
+      ]
+    }
+  ],
+  "templating": {
+    "list": [
+      {"name": "datasource", "type": "datasource", "query": "prometheus"},
+      {"name": "namespace", "type": "query",
+       "datasource": {"type": "prometheus", "uid": "${datasource}"},
+       "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)"}
+    ]
+  }
+}

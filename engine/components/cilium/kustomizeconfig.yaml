@@ -1,0 +1,6 @@
+# The field of this component's that holds a $(VAR) beyond those in
+# ../../kustomizeconfig.yaml: netpol-ci-registry's egress names the
+# namespace ($(CI_NAMESPACE)).
+varReference:
+  - kind: CiliumNetworkPolicy
+    path: spec/egress/toEndpoints/matchLabels

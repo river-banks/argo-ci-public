@@ -1,0 +1,59 @@
+# The healer's own alerts (heal/heal.sh, docs/self-heal.md). The healer is
+# what acts on every other Argo CI alert, so these are the two ways it can
+# fail: it gave up on a fault (3 tries, or a node NotReady for 70 minutes),
+# or it stopped running. Both go, like every Argo CI alert, through the
+# Overlay's alert route; nobody is paged. A fault given up on is written to
+# ConfigMap ci-heal-state (escalated.tsv), which the agents that own CI read
+# (the worker health issue mirrors it); the person who owns the lab
+# hears only their short summary. Tests: heal.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-heal
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: heal
+spec:
+  groups:
+    - name: argo-ci-heal
+      rules:
+        - alert: ArgoCIHealGaveUp
+          expr: max by (namespace, kind, fault) (argo_ci_heal_escalated{namespace="$(CI_NAMESPACE)"}) > 0
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocihealgaveup
+            cause: "Argo CI's healer tried to fix a fault 3 times (or a node stayed NotReady for 70 minutes) and it is still there"
+            summary: "Argo CI: the healer gave up on {{ $labels.fault }}"
+            description: >-
+              The healer could not fix {{ $labels.fault }} ({{ $labels.kind }}).
+              ConfigMap ci-heal-state in {{ $labels.namespace }} says what it saw
+              and tried (state.json, escalated.tsv). This is for the agents that
+              own CI to fix; the runbook's "Self-heal" section says how.
+        # The healer runs after every sweep, about once a minute. 10 minutes
+        # without a pass, 15 of passes that could not read or write what they
+        # need, or no pass ever published in 15 minutes (a healer that stops
+        # before its first pass writes nothing), and nothing is being healed.
+        - alert: ArgoCIHealerStale
+          expr: >-
+            (time() - max by (namespace) (argo_ci_heal_last_pass_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) > 600)
+            or on (namespace)
+            (max by (namespace) (max_over_time(argo_ci_heal_last_pass_ok{namespace="$(CI_NAMESPACE)"}[15m])) == 0)
+            or on (namespace)
+            absent_over_time(argo_ci_heal_last_pass_timestamp_seconds{namespace="$(CI_NAMESPACE)"}[15m])
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocihealerstale
+            cause: "Argo CI's healer has not finished a good pass for 10 minutes: CI faults are not being fixed"
+            summary: "Argo CI: the healer is not healing"
+            description: >-
+              ci-reconciler's healer pass has not run, or could not read or write
+              what it needs, for over 10 minutes. Read ci-reconciler's log; the
+              janitor's ArgoCIReconcilerStale says whether the loop itself stopped.

@@ -1,0 +1,59 @@
+# The VM Lane: Checks that run the code, each in a throwaway VM with its own
+# Docker (docs/vm-lane.md). An Overlay turns it on by listing this folder
+# under `components:` and setting vm-runtime-class in argo-ci-overlay: the
+# RuntimeClass of the cluster's VM runtime (Kata Containers, say). The
+# build stops if it is missing. Turning it on always brings, together:
+#   - run-vm's RuntimeClass, so its pod is a VM; that RuntimeClass's own
+#     scheduling (nodeSelector, tolerations) picks the VM nodes;
+#   - the privileged docker sidecar, which runs nothing privileged in the
+#     base;
+#   - the guard (admission.yaml): privileged only under that RuntimeClass,
+#     no host access, in the namespace;
+#   - ci-limits vm-lane "on"; an Overlay's own ci-limits patch still wins.
+# The namespace's Pod Security must admit privileged pods; the Overlay (or
+# whatever makes the namespace) labels it so.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - admission.yaml
+configurations:
+  - kustomizeconfig.yaml
+vars:
+  - name: VM_RUNTIME_CLASS
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.vm-runtime-class}
+patches:
+  # Index 4 is run-vm; the test op stops the build if that ever moves.
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci-vm
+    patch: |-
+      - op: test
+        path: /spec/templates/4/name
+        value: run-vm
+      - op: test
+        path: /spec/templates/4/sidecars/0/name
+        value: docker
+      # ndots 1: with the default 5, every outside name is first tried
+      # with each of the cluster's search suffixes (about 4 queries a
+      # lookup), and on a busy node one slow answer fails the lookup
+      # ("Could not resolve host"). Kata gives the VM's containers the
+      # pod's resolv.conf; not yet checked on a live VM Check, nor what
+      # Docker's networks inside the VM copy from it.
+      - op: add
+        path: /spec/templates/4/podSpecPatch
+        value: '{"runtimeClassName": "$(VM_RUNTIME_CLASS)", "dnsConfig": {"options": [{"name": "ndots", "value": "1"}]}}'
+      - op: add
+        path: /spec/templates/4/sidecars/0/securityContext
+        value:
+          privileged: true
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: ci-limits
+        namespace: $(CI_NAMESPACE)
+      data:
+        vm-lane: "on"

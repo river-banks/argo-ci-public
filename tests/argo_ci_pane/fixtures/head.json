@@ -1,0 +1,367 @@
+{
+ "repo": "octo-org/octo-repo",
+ "pr": 7,
+ "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "seen": "2026-11-08T12:00:00Z",
+ "title": "Fix the retry loop so a slow server does not hang the build",
+ "blurb": "The loop waited forever when the server answered slowly. It now gives up after three tries.",
+ "git_title": "fix: bound retry loop (#7)",
+ "merge_gate": {
+  "passed": false,
+  "counting": [
+   {
+    "check": "checkov",
+    "state": "Failed"
+   },
+   {
+    "check": "router-check",
+    "state": "Broke"
+   },
+   {
+    "check": "fork-check",
+    "state": "Not Offered"
+   },
+   {
+    "check": "openbao-server",
+    "state": "Queued"
+   },
+   {
+    "check": "container-test",
+    "state": "Running"
+   }
+  ]
+ },
+ "time_to_feedback_seconds": null,
+ "entries": [
+  {
+   "check": "checkov",
+   "name": "Cluster and container safety",
+   "looks_for": "Looks for risky settings in Kubernetes and Docker files.",
+   "plain": "It reads your manifests and Dockerfiles and warns about things like containers running as root.",
+   "band": "repos like this one",
+   "state": "Failed",
+   "ring": "type",
+   "lane": "plain",
+   "host": null,
+   "report_only": false,
+   "reason": {
+    "code": null,
+    "text": "2 findings"
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": "2026-11-08T12:00:02Z",
+   "started_at": "2026-11-08T12:00:04Z",
+   "finished_at": "2026-11-08T12:01:10Z",
+   "time_to_start_seconds": 2,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/checkov?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": "failed",
+     "queued_at": "2026-11-08T12:00:02Z",
+     "started_at": "2026-11-08T12:00:04Z",
+     "finished_at": "2026-11-08T12:01:10Z"
+    }
+   ]
+  },
+  {
+   "check": "license-scan",
+   "name": "Licence check",
+   "looks_for": "Looks for a licence file.",
+   "plain": "Every repo carries a licence file so people know how they may use it.",
+   "band": "every repo",
+   "state": "Failed",
+   "ring": "org",
+   "lane": "plain",
+   "host": null,
+   "report_only": true,
+   "reason": {
+    "code": null,
+    "text": "no LICENSE found"
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": "2026-11-08T12:00:02Z",
+   "started_at": "2026-11-08T12:00:03Z",
+   "finished_at": "2026-11-08T12:00:20Z",
+   "time_to_start_seconds": 1,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/license-scan?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": "failed",
+     "queued_at": "2026-11-08T12:00:02Z",
+     "started_at": "2026-11-08T12:00:03Z",
+     "finished_at": "2026-11-08T12:00:20Z"
+    }
+   ]
+  },
+  {
+   "check": "openbao-server",
+   "name": "OpenBao server test",
+   "looks_for": "Runs the secrets server in a throwaway VM.",
+   "plain": "Starts a real secrets server for this change and checks it answers.",
+   "band": "this repo only",
+   "state": "Queued",
+   "ring": "repo",
+   "lane": "vm",
+   "host": null,
+   "report_only": false,
+   "reason": {
+    "code": "no_vm_slot",
+    "text": null
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": "2026-11-08T12:07:19Z",
+   "started_at": null,
+   "finished_at": null,
+   "time_to_start_seconds": null,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/openbao-server?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": null,
+     "queued_at": "2026-11-08T12:07:19Z",
+     "started_at": null,
+     "finished_at": null
+    }
+   ]
+  },
+  {
+   "check": "container-test",
+   "name": "Container test",
+   "looks_for": "Builds the image and runs it.",
+   "plain": "Builds the container image and starts it once.",
+   "band": "this repo only",
+   "state": "Running",
+   "ring": "repo",
+   "lane": "sandbox",
+   "host": "pull-host-1",
+   "report_only": false,
+   "reason": {
+    "code": null,
+    "text": null
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": "2026-11-08T12:05:00Z",
+   "started_at": "2026-11-08T12:06:30Z",
+   "finished_at": null,
+   "time_to_start_seconds": 90,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/container-test?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": null,
+     "queued_at": "2026-11-08T12:05:00Z",
+     "started_at": "2026-11-08T12:06:30Z",
+     "finished_at": null
+    }
+   ]
+  },
+  {
+   "check": "router-check",
+   "name": "Routing check",
+   "looks_for": "Looks at the routing files.",
+   "plain": "Reads the routing files.",
+   "band": "repos like this one",
+   "state": "Broke",
+   "ring": "type",
+   "lane": "plain",
+   "host": null,
+   "report_only": false,
+   "reason": {
+    "code": null,
+    "text": "the router died"
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": "2026-11-08T12:00:02Z",
+   "started_at": "2026-11-08T12:00:05Z",
+   "finished_at": "2026-11-08T12:00:06Z",
+   "time_to_start_seconds": 3,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/router-check?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": "broke",
+     "queued_at": "2026-11-08T12:00:02Z",
+     "started_at": "2026-11-08T12:00:05Z",
+     "finished_at": "2026-11-08T12:00:06Z"
+    }
+   ]
+  },
+  {
+   "check": "secret-scan",
+   "name": "Secret scan",
+   "looks_for": "Looks for passwords and keys committed by mistake.",
+   "plain": "Scans every changed file for things that look like secrets.",
+   "band": "every repo",
+   "state": "Passed",
+   "ring": "org",
+   "lane": "plain",
+   "host": null,
+   "report_only": false,
+   "reason": {
+    "code": null,
+    "text": null
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": "2026-11-08T12:00:02Z",
+   "started_at": "2026-11-08T12:00:04Z",
+   "finished_at": "2026-11-08T12:00:49Z",
+   "time_to_start_seconds": 2,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/secret-scan?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": "passed",
+     "queued_at": "2026-11-08T12:00:02Z",
+     "started_at": "2026-11-08T12:00:04Z",
+     "finished_at": "2026-11-08T12:00:49Z"
+    }
+   ]
+  },
+  {
+   "check": "yaml-lint",
+   "name": null,
+   "looks_for": null,
+   "plain": null,
+   "band": null,
+   "state": "Passed",
+   "ring": "type",
+   "lane": "plain",
+   "host": null,
+   "report_only": false,
+   "reason": {
+    "code": null,
+    "text": null
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": "2026-11-08T12:00:02Z",
+   "started_at": "2026-11-08T12:00:04Z",
+   "finished_at": "2026-11-08T12:00:09Z",
+   "time_to_start_seconds": 2,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/yaml-lint?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": "passed",
+     "queued_at": "2026-11-08T12:00:02Z",
+     "started_at": "2026-11-08T12:00:04Z",
+     "finished_at": "2026-11-08T12:00:09Z"
+    }
+   ]
+  },
+  {
+   "check": "go-test",
+   "name": "Go tests",
+   "looks_for": "Runs the Go tests.",
+   "plain": "Runs the Go tests when Go files change.",
+   "band": "repos like this one",
+   "state": "Skipped",
+   "ring": "type",
+   "lane": "plain",
+   "host": null,
+   "report_only": false,
+   "reason": {
+    "code": "no_changed_file",
+    "text": null
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": "2026-11-08T12:00:02Z",
+   "started_at": null,
+   "finished_at": null,
+   "time_to_start_seconds": null,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/go-test?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": null,
+     "queued_at": "2026-11-08T12:00:02Z",
+     "started_at": null,
+     "finished_at": null
+    }
+   ]
+  },
+  {
+   "check": "fork-check",
+   "name": "Fork check",
+   "looks_for": "Checks forks.",
+   "plain": "Checks pull requests from forks.",
+   "band": "every repo",
+   "state": "Not Offered",
+   "ring": "org",
+   "lane": "plain",
+   "host": null,
+   "report_only": false,
+   "reason": {
+    "code": "fork_pr",
+    "text": null
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": null,
+   "started_at": null,
+   "finished_at": null,
+   "time_to_start_seconds": null,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/fork-check?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": null,
+     "queued_at": null,
+     "started_at": null,
+     "finished_at": null
+    }
+   ]
+  },
+  {
+   "check": "old-run",
+   "name": "Old run",
+   "looks_for": "Stopped run.",
+   "plain": "A run a newer commit replaced.",
+   "band": "this repo only",
+   "state": "Stopped",
+   "ring": "repo",
+   "lane": "plain",
+   "host": null,
+   "report_only": false,
+   "reason": {
+    "code": "newer_commit",
+    "text": null
+   },
+   "seen": "2026-11-08T12:00:00Z",
+   "queued_at": null,
+   "started_at": null,
+   "finished_at": null,
+   "time_to_start_seconds": null,
+   "run": "run-1",
+   "log_link": "https://logs.example.invalid/run-1/old-run?attempt=1",
+   "attempts": [
+    {
+     "attempt": 1,
+     "run": "run-1",
+     "outcome": null,
+     "queued_at": null,
+     "started_at": null,
+     "finished_at": null
+    }
+   ]
+  }
+ ]
+}

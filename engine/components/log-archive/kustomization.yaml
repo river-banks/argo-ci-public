@@ -1,0 +1,132 @@
+# Full Check logs kept in an artifact store the Overlay names
+# (docs/logs.md), and each Check's Status linked to its log there. An
+# Overlay turns it on by listing this folder under `components:` and
+# setting two values in argo-ci-overlay:
+#   log-store: a key of Argo's ConfigMap artifact-repositories in the
+#     Install's namespace, which the Overlay provides. It must use Argo's
+#     default key format, {{workflow.name}}/{{pod.name}}.
+#   log-url: where a browser reads that store's keys, so a Check's log is
+#     at <log-url>/<run>/<pod>/main.log.
+# The build stops without either. Both run templates, repo-ci (the clone
+# and the Plain Lane) and repo-ci-vm (the VM Lane), then keep every step's
+# log (Argo's main-logs) in that store. Each Check's pod writes its own
+# name (downward API) as an output, and its report links its Status to
+# that pod's log instead of to the run, which is deleted after two days.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+vars:
+  - name: LOG_STORE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.log-store}
+  - name: LOG_URL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.log-url}
+configurations:
+  - kustomizeconfig.yaml
+patches:
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci|repo-ci-vm
+    patch: |-
+      - op: add
+        path: /spec/archiveLogs
+        value: true
+      - op: add
+        path: /spec/artifactRepositoryRef
+        value:
+          configMap: artifact-repositories
+          key: $(LOG_STORE)
+      - op: add
+        path: /spec/volumes/-
+        value:
+          name: argo-ci-pod
+          downwardAPI:
+            items:
+              - path: name
+                fieldRef: {fieldPath: metadata.name}
+  # The indices are the Engine's; each test stops the build if they move.
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: ci-report
+    patch: |-
+      - op: test
+        path: /spec/templates/0/name
+        value: github
+      - op: add
+        path: /spec/templates/0/inputs/parameters/-
+        value: {name: pod, default: ""}
+      - op: add
+        path: /spec/templates/0/script/env/-
+        value: {name: LOG_URL, value: $(LOG_URL)}
+      - op: add
+        path: /spec/templates/0/script/env/-
+        value: {name: POD, value: "{{inputs.parameters.pod}}"}
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci
+    patch: |-
+      - op: test
+        path: /spec/templates/4/name
+        value: plain-check
+      - op: test
+        path: /spec/templates/4/steps/1/0/name
+        value: report
+      - op: add
+        path: /spec/templates/4/steps/1/0/arguments/parameters/-
+        value: {name: pod, value: "{{steps.run.outputs.parameters.pod}}"}
+      - op: test
+        path: /spec/templates/5/name
+        value: run-plain
+      - op: add
+        path: /spec/templates/5/outputs/parameters/-
+        value: {name: pod, valueFrom: {path: /argo-ci-pod/name}}
+      - op: add
+        path: /spec/templates/5/container/volumeMounts/-
+        value: {name: argo-ci-pod, mountPath: /argo-ci-pod, readOnly: true}
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci-vm
+    patch: |-
+      - op: test
+        path: /spec/templates/2/name
+        value: vm-check
+      - op: test
+        path: /spec/templates/2/steps/3/0/name
+        value: report
+      - op: add
+        path: /spec/templates/2/steps/3/0/arguments/parameters/-
+        value: {name: pod, value: "{{steps.run.outputs.parameters.pod}}"}
+      - op: test
+        path: /spec/templates/4/name
+        value: run-vm
+      - op: add
+        path: /spec/templates/4/outputs/parameters/-
+        value: {name: pod, valueFrom: {path: /argo-ci-pod/name}}
+      - op: add
+        path: /spec/templates/4/container/volumeMounts/-
+        value: {name: argo-ci-pod, mountPath: /argo-ci-pod, readOnly: true}
+      # A publishing vm check's Status opens its run-vm pod's log too.
+      - op: test
+        path: /spec/templates/11/name
+        value: vm-publish-check
+      - op: test
+        path: /spec/templates/11/steps/7/0/name
+        value: report
+      - op: add
+        path: /spec/templates/11/steps/7/0/arguments/parameters/-
+        value: {name: pod, value: "{{steps.run.outputs.parameters.pod}}"}
+      # A releasing one's (report-release) too.
+      - op: test
+        path: /spec/templates/11/steps/7/1/name
+        value: report-release
+      - op: add
+        path: /spec/templates/11/steps/7/1/arguments/parameters/-
+        value: {name: pod, value: "{{steps.run.outputs.parameters.pod}}"}

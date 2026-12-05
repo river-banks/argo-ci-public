@@ -1,0 +1,171 @@
+{
+  "version": 2,
+  "about": "Each Strategy is a known kind of Tweak (GLOSSARY.md). It is chosen when one of its `when` clauses holds on a measurement in queries.json: regressed (grew by `percent` and `minimum` since last week), above (over `threshold`), sustained (over `threshold` this week and last), over-target (over its Target), vanished (had runs last week, none now) or cause (the biggest part of a Target missed). A Strategy with `requires` is chosen only while each of those clauses also holds on a series of its measurement in the same place: the same host and Lane as the series the `when` clause holds on, where both carry the label (a series with neither, such as a total, counts everywhere). `proof` is the measurement that shows it worked, and which way it should move; the next Performance Review judges each Tweak by it. A `listed` Strategy gets a line under Rules evaluated in every report, fired or not. The first Strategy that fits wins, so order matters. Add a Strategy here, not in the script. `provisional_target` is a Target set before the Install had its own data (GLOSSARY.md, Target): each limit is met while its measurement is under `under`; once every limit has two weeks of data and `reset_after` has passed, the Review proposes new limits from that data.",
+  "strategies": [
+    {
+      "name": "reduce-ci-breaks",
+      "when": [
+        {
+          "measurement": "broken-share",
+          "condition": "over-target"
+        }
+      ],
+      "tweak": "Open the Failures dashboard, take the commonest cause CI broke for, and address that one.",
+      "proof": {
+        "measurement": "broken-share",
+        "direction": "down"
+      }
+    },
+    {
+      "name": "more-cpu-request",
+      "when": [
+        {
+          "measurement": "check-cpu-throttled",
+          "condition": "above",
+          "threshold": 600
+        }
+      ],
+      "tweak": "Raise the Check's CPU request and limit so its pod is not throttled.",
+      "proof": {
+        "measurement": "check-cpu-throttled",
+        "direction": "down"
+      }
+    },
+    {
+      "name": "cache-image",
+      "when": [
+        {
+          "measurement": "image-pull-p95",
+          "condition": "above",
+          "threshold": 60
+        }
+      ],
+      "tweak": "Pull the Check's image through the registry cache, or bake the slow layers into a smaller image.",
+      "proof": {
+        "measurement": "image-pull-p95",
+        "direction": "down"
+      }
+    },
+    {
+      "name": "raise-host-slots",
+      "listed": true,
+      "about": "Spec #817 step 8: more slots on a pull host only on evidence, and only once the Direct Route is on (a host noticed commits itself this week).",
+      "when": [
+        {
+          "measurement": "host-claim-p95",
+          "condition": "above",
+          "threshold": 30
+        }
+      ],
+      "requires": [
+        {
+          "measurement": "direct-route-commits",
+          "condition": "above",
+          "threshold": 0
+        }
+      ],
+      "tweak": "Raise the host's Podman slots by one in its runner config (pull-host-1-runner for pull-host-1), then watch its claim p95.",
+      "proof": {
+        "measurement": "host-claim-p95",
+        "direction": "down"
+      }
+    },
+    {
+      "name": "consider-hardware",
+      "listed": true,
+      "about": "Spec #817 step 9: hardware only when the host's own work is over half of Time to Feedback and its Pressure has stayed over 0.25 while its Lane's Runs were active, for two weeks. 0.25 is written here: it matches the Engine default of the Overlay's host-pressure-limit, which this Review does not read, so change both together.",
+      "when": [
+        {
+          "measurement": "host-share-of-feedback",
+          "condition": "above",
+          "threshold": 0.5
+        }
+      ],
+      "requires": [
+        {
+          "measurement": "host-pressure-active",
+          "condition": "sustained",
+          "threshold": 0.25
+        }
+      ],
+      "tweak": "Consider hardware: the host's claim wait plus run time is over half of Time to Feedback, and it has been starved while running for two weeks. Rule out slots and the other Strategies on the host dashboard first.",
+      "proof": {
+        "measurement": "host-share-of-feedback",
+        "direction": "down"
+      }
+    },
+    {
+      "name": "raise-parallelism",
+      "when": [
+        {
+          "measurement": "tts-p95",
+          "condition": "cause"
+        },
+        {
+          "measurement": "tts-p95",
+          "condition": "regressed",
+          "percent": 25,
+          "minimum": 30
+        }
+      ],
+      "tweak": "Raise the Lane's slots by one (ci-limits), then watch Time to Start.",
+      "proof": {
+        "measurement": "tts-p95",
+        "direction": "down"
+      }
+    },
+    {
+      "name": "split-check",
+      "when": [
+        {
+          "measurement": "check-duration-p95",
+          "condition": "cause"
+        },
+        {
+          "measurement": "check-duration-p95",
+          "condition": "regressed",
+          "percent": 25,
+          "minimum": 60
+        }
+      ],
+      "tweak": "Split the Check into smaller Checks that start apart, or drop the slowest step from it.",
+      "proof": {
+        "measurement": "check-duration-p95",
+        "direction": "down"
+      }
+    },
+    {
+      "name": "drop-dead-check",
+      "when": [
+        {
+          "measurement": "check-runs",
+          "condition": "vanished"
+        }
+      ],
+      "tweak": "The Check ran last week and not this week: confirm it is dead and remove it from the Config Repo.",
+      "proof": {
+        "measurement": "ttf-p95",
+        "direction": "down"
+      }
+    }
+  ],
+  "provisional_target": {
+    "about": "Spec #817: a small pull request (Checks under a minute each) reaches its Summary Status in under 3 minutes at the median and under 6 at p95, and under 2% of attempts end broke for a CI reason. Prometheus can't tell small pull requests apart yet, so the limits are read against every pull request. Each limit is the Install's Target for its measurement (overlay-values.yaml: target-push-p50-seconds, target-push-p95-seconds, target-broken-share); `under` here is used only by a hand run that sets no Target.",
+    "set": "2026-11-23",
+    "reset_after": "2026-12-07",
+    "limits": [
+      {
+        "measurement": "ttf-push-p50",
+        "under": 180
+      },
+      {
+        "measurement": "ttf-push-p95",
+        "under": 360
+      },
+      {
+        "measurement": "broken-share",
+        "under": 0.02
+      }
+    ]
+  }
+}

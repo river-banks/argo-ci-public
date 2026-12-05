@@ -1,0 +1,69 @@
+# promtool tests for heal.yaml, against the Engine's own render (namespace
+# argo-ci). The render test's alerts rule runs them.
+rule_files: [heal.yaml]
+evaluation_interval: 1m
+tests:
+  - name: the healer gives up on the poller
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_heal_escalated{namespace="argo-ci",kind="poller",fault="poller"}'
+        values: '_ _ 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ArgoCIHealGaveUp
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ArgoCIHealGaveUp
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, kind: poller, fault: poller}
+  - name: the healer passes every minute
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_heal_last_pass_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+      - series: 'argo_ci_heal_last_pass_ok{namespace="argo-ci"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIHealerStale
+        exp_alerts: []
+  - name: the healer stops
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_heal_last_pass_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x5 300x30'
+      - series: 'argo_ci_heal_last_pass_ok{namespace="argo-ci"}'
+        values: '1x35'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ArgoCIHealerStale
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: ArgoCIHealerStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+  - name: the healer never publishes a pass
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x40'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArgoCIHealerStale
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: ArgoCIHealerStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+  - name: every pass fails to read what it needs
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_heal_last_pass_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x40'
+      - series: 'argo_ci_heal_last_pass_ok{namespace="argo-ci"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCIHealerStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}

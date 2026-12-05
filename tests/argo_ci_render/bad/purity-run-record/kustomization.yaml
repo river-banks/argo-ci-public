@@ -1,0 +1,3 @@
+# Breaks purity: the Product's Run Record folder (run-record/) names the lab's registry.
+resources:
+  - engine

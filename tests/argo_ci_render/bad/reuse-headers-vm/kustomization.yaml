@@ -1,0 +1,9 @@
+# Breaks reuse-headers: a VM Check says it may reuse a passing result.
+resources:
+  - ../../../../engine
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.cluster.sh=checks/cluster.sh

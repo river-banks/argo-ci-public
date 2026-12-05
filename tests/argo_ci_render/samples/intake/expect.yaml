@@ -1,0 +1,9 @@
+namespace: argo-ci
+workflows-namespace: argo
+intake-namespace: ci-intake
+intake-host: intake.example.org
+intake-gateway: edge
+intake-gateway-namespace: gateways
+intake-metrics-url: http://metrics.monitoring.svc:9090/api/v1/write
+intake-logs-url: http://logs.monitoring.svc:3100/loki/api/v1/push
+intake-token-secret: intake-push-token

@@ -1,0 +1,44 @@
+# pull-agent: the one token a Pull Agent holds. It lists Workflows to find
+# Jobs and completes their suspend steps (Argo's `set` reads the Workflow and
+# updates it), in this namespace and nothing else: it can't create or delete
+# a Workflow, read a Secret or a log, or reach another namespace. It runs no
+# pod; the Secret below is the bearer token the Agent presents to Argo's
+# API (Argo's `client` auth mode passes it to Kubernetes).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pull-agent
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pull-agent.service-account-token
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    kubernetes.io/service-account.name: pull-agent
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pull-agent
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["get", "list", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pull-agent
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pull-agent
+subjects:
+  - kind: ServiceAccount
+    name: pull-agent
+    namespace: $(CI_NAMESPACE)

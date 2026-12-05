@@ -1,0 +1,19 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-untested
+  namespace: argo-ci
+  labels:
+    argo-ci/rules: untested
+spec:
+  groups:
+    - name: argo-ci-untested
+      rules:
+        - alert: ArgoCIUntested
+          expr: argo_ci_runs{namespace="argo-ci",phase="Pending"} > 100
+          labels:
+            severity: warning
+          annotations:
+            dashboard_url: http://localhost:3000/d/argo-ci-now
+            cause: "a test"
+            runbook_url: https://runbook.invalid/argo-ci#argociuntested

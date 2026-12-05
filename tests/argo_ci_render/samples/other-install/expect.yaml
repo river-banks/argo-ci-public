@@ -1,0 +1,11 @@
+namespace: ci
+workflows-namespace: workflows
+workflows-controller: workflows-controller
+argo-ui: https://argo.example.org
+image-prefix: registry.example.org/mirror/library/
+limits: {repo-ci: "4", vm: "3", vm-lane: "on"}
+fast-paths: octo-org/octo-repo:ci/
+publish-registry: images.example.org
+publish-secret: example-push
+control-priority-class: example-control
+targets: {plain-p95-seconds: "180", vm-p95-seconds: "2400", broken-share: "0.02"}

@@ -1,0 +1,4 @@
+# Breaks outcome-labels: a custom metric labelled with the PR number.
+resources:
+  - ../../../../engine
+  - pr-label.yaml

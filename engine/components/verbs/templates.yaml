@@ -1,0 +1,599 @@
+# One WorkflowTemplate a verb, started by ci-verbs (verbs.yaml) once per
+# comment. Each pod checks its arguments again against ci-verbs-config, and its
+# service account (rbac.yaml and the Overlay's Roles) and the guards
+# (admission.yaml) are the last word. A step's result is its output
+# parameter `result`, which ci-verbs posts back to the comment.
+---
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: verb-stop-run
+  namespace: $(CI_NAMESPACE)
+spec:
+  entrypoint: run
+  serviceAccountName: verb-stop-run
+  activeDeadlineSeconds: 300
+  ttlStrategy:
+    secondsAfterCompletion: 86400
+  podGC:
+    strategy: OnWorkflowSuccess
+  podMetadata:
+    labels:
+      app.kubernetes.io/part-of: argo-ci
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  arguments:
+    parameters:
+      - name: run
+  volumes:
+    - name: verbs-config
+      configMap:
+        name: ci-verbs-config
+  templates:
+    - name: run
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      outputs:
+        parameters:
+          - name: result
+            valueFrom:
+              path: /tmp/result
+      script:
+        image: docker.io/library/alpine:3.22.4@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601
+        command: [sh]
+        env:
+          - name: RUN
+            value: "{{workflow.parameters.run}}"
+        volumeMounts:
+          - name: verbs-config
+            mountPath: /verbs-config
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        source: |
+            set -eu
+            apk add --no-cache -q curl jq >/dev/null
+            sa=/var/run/secrets/kubernetes.io/serviceaccount
+            ns=$(cat "$sa/namespace")
+            api=https://kubernetes.default.svc
+            # kube METHOD PATH [curl args]: prints the body; fails on HTTP >= 400.
+            kube() {
+              m=$1; p=$2; shift 2
+              curl -fsS -X "$m" --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" "$@" "$api$p"
+            }
+            # say TEXT: the verb's result, which the poller posts as the reply.
+            say() { printf '%s\n' "$1" | head -c 3000 >/tmp/result; }
+            # Never post what looks like a secret.
+            scrub() { sed -E 's/\b(bearer|basic|digest|negotiate) +[^ ",]+/\1 [hidden]/Ig' | sed -E 's/((token|secret|password|passwd|apikey|api_key|api-key|access-key|private-key|authorization|bearer)[A-Za-z_-]*[=:"'"'"' ]+)[^ ",]+/\1[hidden]/Ig'; }
+            # Only a CI run's name, and only while it is still going.
+            case "$RUN" in
+              ci-*-????????????|ci-*-????????????-vm) ;;
+              *) say "refused: $RUN is not a CI run"; exit 1 ;;
+            esac
+            printf '%s' "$RUN" | grep -Eq '^ci-[a-z0-9-]+-[0-9a-f]{12}(-vm)?$' \
+              || { say "refused: $RUN is not a CI run"; exit 1; }
+            path=/apis/argoproj.io/v1alpha1/namespaces/$ns/workflows/$RUN
+            r=$(kube GET "$path") || { say "no run $RUN"; exit 1; }
+            if printf '%s' "$r" | jq -e '.metadata.labels["workflows.argoproj.io/completed"] == "true"' >/dev/null; then
+              say "$RUN has already finished"; exit 0
+            fi
+            if printf '%s' "$r" | jq -e '(.spec.shutdown // "") != ""' >/dev/null; then
+              say "$RUN was already told to stop"; exit 0
+            fi
+            kube PATCH "$path" -H 'Content-Type: application/merge-patch+json' \
+              -d "$(jq -nc --arg uid "$(printf '%s' "$r" | jq -r .metadata.uid)" \
+                '{metadata: {uid: $uid}, spec: {shutdown: "Stop"}}')" >/dev/null \
+              || { say "couldn't stop $RUN"; exit 1; }
+            say "told $RUN to stop; its steps end and CI posts the result"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: verb-restart
+  namespace: $(CI_NAMESPACE)
+spec:
+  entrypoint: run
+  serviceAccountName: verb-restart
+  activeDeadlineSeconds: 300
+  ttlStrategy:
+    secondsAfterCompletion: 86400
+  podGC:
+    strategy: OnWorkflowSuccess
+  podMetadata:
+    labels:
+      app.kubernetes.io/part-of: argo-ci
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  arguments:
+    parameters:
+      - name: app
+  volumes:
+    - name: verbs-config
+      configMap:
+        name: ci-verbs-config
+  templates:
+    - name: run
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      outputs:
+        parameters:
+          - name: result
+            valueFrom:
+              path: /tmp/result
+      script:
+        image: docker.io/library/alpine:3.22.4@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601
+        command: [sh]
+        env:
+          - name: APP
+            value: "{{workflow.parameters.app}}"
+        volumeMounts:
+          - name: verbs-config
+            mountPath: /verbs-config
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        source: |
+            set -eu
+            apk add --no-cache -q curl jq >/dev/null
+            sa=/var/run/secrets/kubernetes.io/serviceaccount
+            ns=$(cat "$sa/namespace")
+            api=https://kubernetes.default.svc
+            # kube METHOD PATH [curl args]: prints the body; fails on HTTP >= 400.
+            kube() {
+              m=$1; p=$2; shift 2
+              curl -fsS -X "$m" --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" "$@" "$api$p"
+            }
+            # say TEXT: the verb's result, which the poller posts as the reply.
+            say() { printf '%s\n' "$1" | head -c 3000 >/tmp/result; }
+            # Never post what looks like a secret.
+            scrub() { sed -E 's/\b(bearer|basic|digest|negotiate) +[^ ",]+/\1 [hidden]/Ig' | sed -E 's/((token|secret|password|passwd|apikey|api_key|api-key|access-key|private-key|authorization|bearer)[A-Za-z_-]*[=:"'"'"' ]+)[^ ",]+/\1[hidden]/Ig'; }
+            # Only an app the Overlay lists, as <namespace>/<deployment>.
+            grep -Fxq "$APP" /verbs-config/restart-apps \
+              || { say "refused: $APP is not a restartable app"; exit 1; }
+            appns=${APP%%/*}
+            dep=${APP#*/}
+            path=/apis/apps/v1/namespaces/$appns/deployments/$dep
+            r=$(kube GET "$path") || { say "no Deployment $APP"; exit 1; }
+            # No restart within 5 minutes of the last one, so restarts can't be chained.
+            last=$(printf '%s' "$r" | jq -r '.spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"] // ""')
+            if [ -n "$last" ]; then
+              then=$(date -u -d "$(printf '%s' "$last" | sed 's/T/ /; s/Z$//')" +%s 2>/dev/null || echo 0)
+              [ $(( $(date +%s) - then )) -ge 300 ] \
+                || { say "refused: $APP was restarted at $last; wait 5 minutes"; exit 1; }
+            fi
+            kube PATCH "$path" -H 'Content-Type: application/merge-patch+json' \
+              -d "$(jq -nc --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                '{spec: {template: {metadata: {annotations: {"kubectl.kubernetes.io/restartedAt": $t}}}}}')" >/dev/null \
+              || { say "couldn't restart $APP"; exit 1; }
+            # Wait up to 2 minutes for the new pods.
+            i=0
+            while [ "$i" -lt 24 ]; do
+              sleep 5; i=$((i + 1))
+              s=$(kube GET "$path") || continue
+              if printf '%s' "$s" | jq -e '.status.observedGeneration >= .metadata.generation
+                  and (.status.updatedReplicas // 0) == (.spec.replicas // 1)
+                  and (.status.availableReplicas // 0) == (.spec.replicas // 1)
+                  and (.status.replicas // 0) == (.spec.replicas // 1)' >/dev/null; then
+                say "restarted $APP; $(printf '%s' "$s" | jq -r '.status.availableReplicas') pod(s) available"; exit 0
+              fi
+            done
+            say "restarted $APP; its new pods weren't all available after 2 minutes: read it with get pods $appns"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: verb-get
+  namespace: $(CI_NAMESPACE)
+spec:
+  entrypoint: run
+  serviceAccountName: verb-read
+  activeDeadlineSeconds: 300
+  ttlStrategy:
+    secondsAfterCompletion: 86400
+  podGC:
+    strategy: OnWorkflowSuccess
+  podMetadata:
+    labels:
+      app.kubernetes.io/part-of: argo-ci
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  arguments:
+    parameters:
+      - name: kind
+      - name: namespace
+      - name: name
+  volumes:
+    - name: verbs-config
+      configMap:
+        name: ci-verbs-config
+  templates:
+    - name: run
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      outputs:
+        parameters:
+          - name: result
+            valueFrom:
+              path: /tmp/result
+      script:
+        image: docker.io/library/alpine:3.22.4@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601
+        command: [sh]
+        env:
+          - name: KIND
+            value: "{{workflow.parameters.kind}}"
+          - name: NAMESPACE
+            value: "{{workflow.parameters.namespace}}"
+          - name: NAME
+            value: "{{workflow.parameters.name}}"
+        volumeMounts:
+          - name: verbs-config
+            mountPath: /verbs-config
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        source: |
+            set -eu
+            apk add --no-cache -q curl jq >/dev/null
+            sa=/var/run/secrets/kubernetes.io/serviceaccount
+            ns=$(cat "$sa/namespace")
+            api=https://kubernetes.default.svc
+            # kube METHOD PATH [curl args]: prints the body; fails on HTTP >= 400.
+            kube() {
+              m=$1; p=$2; shift 2
+              curl -fsS -X "$m" --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" "$@" "$api$p"
+            }
+            # say TEXT: the verb's result, which the poller posts as the reply.
+            say() { printf '%s\n' "$1" | head -c 3000 >/tmp/result; }
+            # Never post what looks like a secret.
+            scrub() { sed -E 's/\b(bearer|basic|digest|negotiate) +[^ ",]+/\1 [hidden]/Ig' | sed -E 's/((token|secret|password|passwd|apikey|api_key|api-key|access-key|private-key|authorization|bearer)[A-Za-z_-]*[=:"'"'"' ]+)[^ ",]+/\1[hidden]/Ig'; }
+            # A fixed list of kinds, in a namespace the Overlay lists.
+            grep -Fxq "$NAMESPACE" /verbs-config/read-namespaces \
+              || { say "refused: $NAMESPACE may not be read"; exit 1; }
+            printf '%s' "$NAME" | grep -Eq '^[a-z0-9.-]{0,253}$' || { say "refused: bad name"; exit 1; }
+            case "$KIND" in
+              pods) p=/api/v1/namespaces/$NAMESPACE/pods ;;
+              events) p=/api/v1/namespaces/$NAMESPACE/events ;;
+              deployments|statefulsets|daemonsets) p=/apis/apps/v1/namespaces/$NAMESPACE/$KIND ;;
+              workflows) p=/apis/argoproj.io/v1alpha1/namespaces/$NAMESPACE/workflows ;;
+              applications) p=/apis/argoproj.io/v1alpha1/namespaces/$NAMESPACE/applications ;;
+              *) say "refused: $KIND is not a kind get can read"; exit 1 ;;
+            esac
+            [ -z "$NAME" ] || p=$p/$NAME
+            out=$(kube GET "$p") || { say "couldn't read $KIND $NAME in $NAMESPACE"; exit 1; }
+            # A short summary, never the whole object (an object can hold env values).
+            case "$KIND" in
+              pods) f='(.items // [.])[] | [.metadata.name, .status.phase, ([.status.containerStatuses[]?.restartCount] | add // 0 | tostring), (.spec.nodeName // "")] | @tsv' ;;
+              events) f='(.items // [.])[] | [.lastTimestamp // .eventTime // "", .type, .reason, .involvedObject.name, (.message | .[0:160])] | @tsv' ;;
+              deployments|statefulsets|daemonsets) f='(.items // [.])[] | [.metadata.name, (.status.readyReplicas // 0 | tostring) + "/" + (.spec.replicas // 1 | tostring)] | @tsv' ;;
+              workflows) f='(.items // [.])[] | [.metadata.name, .status.phase // "", (.status.message // "" | .[0:120]), .status.startedAt // ""] | @tsv' ;;
+              applications) f='(.items // [.])[] | [.metadata.name, .status.sync.status // "", .status.health.status // "", (.status.conditions[0].message // "" | .[0:200])] | @tsv' ;;
+            esac
+            say "$(printf '%s' "$out" | jq -r "$f" | scrub | tail -n 60)"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: verb-logs
+  namespace: $(CI_NAMESPACE)
+spec:
+  entrypoint: run
+  serviceAccountName: verb-read
+  activeDeadlineSeconds: 300
+  ttlStrategy:
+    secondsAfterCompletion: 86400
+  podGC:
+    strategy: OnWorkflowSuccess
+  podMetadata:
+    labels:
+      app.kubernetes.io/part-of: argo-ci
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  arguments:
+    parameters:
+      - name: namespace
+      - name: pod
+      - name: container
+      - name: lines
+  volumes:
+    - name: verbs-config
+      configMap:
+        name: ci-verbs-config
+  templates:
+    - name: run
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      outputs:
+        parameters:
+          - name: result
+            valueFrom:
+              path: /tmp/result
+      script:
+        image: docker.io/library/alpine:3.22.4@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601
+        command: [sh]
+        env:
+          - name: NAMESPACE
+            value: "{{workflow.parameters.namespace}}"
+          - name: POD
+            value: "{{workflow.parameters.pod}}"
+          - name: CONTAINER
+            value: "{{workflow.parameters.container}}"
+          - name: LINES
+            value: "{{workflow.parameters.lines}}"
+        volumeMounts:
+          - name: verbs-config
+            mountPath: /verbs-config
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        source: |
+            set -eu
+            apk add --no-cache -q curl jq >/dev/null
+            sa=/var/run/secrets/kubernetes.io/serviceaccount
+            ns=$(cat "$sa/namespace")
+            api=https://kubernetes.default.svc
+            # kube METHOD PATH [curl args]: prints the body; fails on HTTP >= 400.
+            kube() {
+              m=$1; p=$2; shift 2
+              curl -fsS -X "$m" --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" "$@" "$api$p"
+            }
+            # say TEXT: the verb's result, which the poller posts as the reply.
+            say() { printf '%s\n' "$1" | head -c 3000 >/tmp/result; }
+            # Never post what looks like a secret.
+            scrub() { sed -E 's/\b(bearer|basic|digest|negotiate) +[^ ",]+/\1 [hidden]/Ig' | sed -E 's/((token|secret|password|passwd|apikey|api_key|api-key|access-key|private-key|authorization|bearer)[A-Za-z_-]*[=:"'"'"' ]+)[^ ",]+/\1[hidden]/Ig'; }
+            grep -Fxq "$NAMESPACE" /verbs-config/read-namespaces \
+              || { say "refused: $NAMESPACE may not be read"; exit 1; }
+            printf '%s' "$POD" | grep -Eq '^[a-z0-9.-]{1,253}$' || { say "refused: bad pod name"; exit 1; }
+            printf '%s' "$CONTAINER" | grep -Eq '^[a-z0-9.-]{0,63}$' || { say "refused: bad container name"; exit 1; }
+            printf '%s' "$LINES" | grep -Eq '^[0-9]{1,3}$' && [ "$LINES" -le 200 ] && [ "$LINES" -ge 1 ] \
+              || { say "refused: lines must be 1 to 200"; exit 1; }
+            q="tailLines=$LINES"
+            [ -z "$CONTAINER" ] || q="$q&container=$CONTAINER"
+            out=$(kube GET "/api/v1/namespaces/$NAMESPACE/pods/$POD/log?$q") \
+              || { say "couldn't read the log of $POD in $NAMESPACE"; exit 1; }
+            say "$(printf '%s' "$out" | scrub | tail -c 2900)"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: verb-diff
+  namespace: $(CI_NAMESPACE)
+spec:
+  entrypoint: run
+  serviceAccountName: verb-diff
+  activeDeadlineSeconds: 600
+  ttlStrategy:
+    secondsAfterCompletion: 86400
+  podGC:
+    strategy: OnWorkflowSuccess
+  podMetadata:
+    labels:
+      app.kubernetes.io/part-of: argo-ci
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  arguments:
+    parameters:
+      - name: release
+      - name: ref
+  volumes:
+    - name: verbs-config
+      configMap:
+        name: ci-verbs-config
+    - name: verbs-lib
+      configMap:
+        name: ci-verbs-lib
+    - name: ci-scripts
+      configMap:
+        name: ci-scripts
+    - name: github-app
+      secret:
+        secretName: ci-github-app
+        defaultMode: 0400
+  templates:
+    - name: run
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      outputs:
+        parameters:
+          - name: result
+            valueFrom:
+              path: /tmp/result
+      script:
+        image: docker.io/library/alpine:3.22.4@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601
+        command: [sh]
+        env:
+          - name: RELEASE
+            value: "{{workflow.parameters.release}}"
+          - name: REF
+            value: "{{workflow.parameters.ref}}"
+          - name: WORKFLOW
+            value: "{{workflow.name}}"
+        volumeMounts:
+          - name: verbs-config
+            mountPath: /verbs-config
+            readOnly: true
+          - name: verbs-lib
+            mountPath: /verbs-lib
+            readOnly: true
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+          - name: github-app
+            mountPath: /github-app
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        source: |
+            set -eu
+            apk add --no-cache -q curl jq openssl helm bash >/dev/null
+            say() { printf '%s\n' "$1" | head -c 3000 >/tmp/result; }
+            scrub() { sed -E 's/\b(bearer|basic|digest|negotiate) +[^ ",]+/\1 [hidden]/Ig' | sed -E 's/((token|secret|password|passwd|apikey|api_key|api-key|access-key|private-key|authorization|bearer)[A-Za-z_-]*[=:"'"'"' ]+)[^ ",]+/\1[hidden]/Ig'; }
+            case "$RELEASE" in *[!a-z0-9-]*|"") say "refused: bad release name"; exit 1 ;; esac
+            [ -z "$REF" ] || printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$' || { say "refused: ref must be a full commit sha"; exit 1; }
+            . /verbs-lib/helm.sh
+            ref_sha || exit 1
+            fetch_chart || exit 1
+            live || exit 1
+            render || exit 1
+            difference
+            if [ "$CHANGED" -eq 0 ]; then
+              say "$RELEASE ($VERSION) matches $REPO@$(printf '%s' "$SHA" | cut -c1-12): nothing would change"
+            else
+              say "$(printf '%s changed lines for %s (%s) at %s@%s; Secrets left out:\n%s' "$CHANGED" "$RELEASE" "$VERSION" "$REPO" "$(printf '%s' "$SHA" | cut -c1-12)" "$(scrub </tmp/diff.txt | tail -n +3)")"
+            fi
+---
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: verb-apply
+  namespace: $(CI_NAMESPACE)
+spec:
+  entrypoint: run
+  serviceAccountName: verb-apply
+  activeDeadlineSeconds: 1500
+  ttlStrategy:
+    secondsAfterCompletion: 86400
+  podGC:
+    strategy: OnWorkflowSuccess
+  podMetadata:
+    labels:
+      app.kubernetes.io/part-of: argo-ci
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  arguments:
+    parameters:
+      - name: release
+      - name: ref
+  volumes:
+    - name: verbs-config
+      configMap:
+        name: ci-verbs-config
+    - name: verbs-lib
+      configMap:
+        name: ci-verbs-lib
+    - name: ci-scripts
+      configMap:
+        name: ci-scripts
+    - name: github-app
+      secret:
+        secretName: ci-github-app
+        defaultMode: 0400
+    - name: tap
+      secret:
+        secretName: verbs-tap
+        optional: true
+        defaultMode: 0400
+  templates:
+    - name: run
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      outputs:
+        parameters:
+          - name: result
+            valueFrom:
+              path: /tmp/result
+      script:
+        image: docker.io/library/alpine:3.22.4@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601
+        command: [sh]
+        env:
+          - name: RELEASE
+            value: "{{workflow.parameters.release}}"
+          - name: REF
+            value: "{{workflow.parameters.ref}}"
+          - name: WORKFLOW
+            value: "{{workflow.name}}"
+        volumeMounts:
+          - name: verbs-config
+            mountPath: /verbs-config
+            readOnly: true
+          - name: verbs-lib
+            mountPath: /verbs-lib
+            readOnly: true
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+          - name: github-app
+            mountPath: /github-app
+            readOnly: true
+          - name: tap
+            mountPath: /tap
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        source: |
+            set -eu
+            apk add --no-cache -q curl jq openssl helm bash >/dev/null
+            say() { printf '%s\n' "$1" | head -c 3000 >/tmp/result; }
+            scrub() { sed -E 's/\b(bearer|basic|digest|negotiate) +[^ ",]+/\1 [hidden]/Ig' | sed -E 's/((token|secret|password|passwd|apikey|api_key|api-key|access-key|private-key|authorization|bearer)[A-Za-z_-]*[=:"'"'"' ]+)[^ ",]+/\1[hidden]/Ig'; }
+            case "$RELEASE" in *[!a-z0-9-]*|"") say "refused: bad release name"; exit 1 ;; esac
+            [ -z "$REF" ] || printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$' || { say "refused: ref must be a full commit sha"; exit 1; }
+            . /verbs-lib/helm.sh
+            ref_sha || exit 1
+            fetch_chart || exit 1
+            live || exit 1
+            render || exit 1
+            difference
+            if [ "$CHANGED" -eq 0 ]; then
+              say "$RELEASE ($VERSION) already matches $REPO@$(printf '%s' "$SHA" | cut -c1-12): nothing to apply"; exit 0
+            fi
+            # What the owner is asked about is bound to the commit and to this exact diff.
+            dh=$(sha256sum /tmp/diff.txt | cut -c1-16)
+            bind="$SHA.$CHART_SHA.$dh"
+            [ -r /tap/token ] && [ -s /verbs-config/tap-url ] \
+              || { say "refused: the phone tap is not set up (tap-url, tap token), so nothing is applied"; exit 1; }
+            export TAP_URL=$(cat /verbs-config/tap-url) TAP_TOKEN_FILE=/tap/token TAP_WAIT_SECONDS=600
+            if by=$(bash /verbs-lib/tap-ask "Apply $RELEASE $VERSION in $NS from $REPO@$(printf '%s' "$SHA" | cut -c1-12): $CHANGED changed lines (asked in $WORKFLOW)" "$bind"); then :
+            else say "not applied: no tap from the owner in 10 minutes, or a reject"; exit 1; fi
+            # The world may have moved while the owner decided: apply only the exact diff they were shown.
+            live || exit 1
+            render || exit 1
+            difference
+            [ "$(sha256sum /tmp/diff.txt | cut -c1-16)" = "$dh" ] \
+              || { say "not applied: $RELEASE changed after the tap; ask again"; exit 1; }
+            # shellcheck disable=SC2086
+            if helm upgrade "$RELEASE" "$CHART_FILE" -n "$NS" --no-hooks --atomic --timeout 5m $vf >/tmp/up.out 2>&1; then
+              say "applied $RELEASE ($VERSION) from $REPO@$(printf '%s' "$SHA" | cut -c1-12), approved by $by: $CHANGED changed lines"
+            else
+              say "helm upgrade of $RELEASE failed and was rolled back: $(tail -c 600 /tmp/up.out | scrub)"; exit 1
+            fi

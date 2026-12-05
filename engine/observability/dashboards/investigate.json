@@ -1,0 +1,131 @@
+{
+  "uid": "argo-ci-investigate",
+  "title": "Argo CI: Investigate",
+  "description": "Why did this Check fail? One Check's Outcomes over time, its duration against normal, what else happened at the same moments, its log error lines (with a Loki datasource picked) and links to the Argo UI and GitHub (#294).",
+  "tags": [
+    "argo-ci"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "loki",
+        "label": "Loki (optional)",
+        "type": "datasource",
+        "query": "loki",
+        "current": {},
+        "hide": 0,
+        "description": "Pick the cluster's Loki to see log lines; leave empty if the Install has none."
+      },
+      {
+        "name": "namespace",
+        "label": "Install namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+          "refId": "namespace"
+        },
+        "definition": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+        "refresh": 1,
+        "current": {
+          "text": "$(CI_NAMESPACE)",
+          "value": "$(CI_NAMESPACE)"
+        },
+        "hide": 0
+      },
+      {
+        "name": "repo",
+        "label": "Watched Repo",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+          "refId": "repo"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+        "refresh": 2,
+        "multi": false,
+        "includeAll": false,
+        "current": {},
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "check",
+        "label": "Check",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+          "refId": "check"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+        "refresh": 2,
+        "multi": false,
+        "includeAll": false,
+        "current": {},
+        "sort": 1,
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "Coming next",
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Why did this Check fail? One Check's Outcomes over time, its duration against normal, what else happened at the same moments, its log error lines (with a Loki datasource picked) and links to the Argo UI and GitHub (#294)."
+      }
+    }
+  ],
+  "links": [
+    {
+      "title": "Argo UI: this Install's Runs",
+      "type": "link",
+      "url": "$(ARGO_UI)/workflows/${namespace}",
+      "targetBlank": true
+    },
+    {
+      "title": "Argo CI",
+      "type": "dashboards",
+      "tags": [
+        "argo-ci"
+      ],
+      "asDropdown": false,
+      "keepTime": true,
+      "includeVars": true
+    }
+  ]
+}

@@ -1,0 +1,204 @@
+# Alerts on pull-agent hosts: machines whose Agent claims Runs from a Lane
+# and whose Shipper pushes their metrics to the Intake (ADR 0015). Nothing
+# here names a host: every host that pushes is covered, and the metrics are
+# listed in tests/argo_ci_render/metrics/hosts.txt. Tests: hosts.test.yaml.
+#
+# Limits are Overlay values and untuned placeholders until a host's Baseline
+# is measured. Each expression ends in `and on () (vector($(HOST_ALERTS_ENABLED)) == 1)`,
+# which the Overlay's host-alerts-enabled "0" turns into no result at all.
+# The exceptions are ArgoCIHostLaneNotStarting, ArgoCIHostScratchFilling,
+# ArgoCIHostScratchReaperFailing and ArgoCIHostScratchReaperMissing: a lane
+# that starts nothing, a full disk or a dead reaper is a problem whatever the
+# Baseline says, so they ignore host-alerts-enabled.
+# Pushed series carry no namespace, so each alert sets namespace to the
+# Install's for the Overlay's AlertmanagerConfig to route it. Labels are
+# host, lane, repo, check and phase only, never a pull request or commit.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-hosts
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: hosts
+spec:
+  groups:
+    - name: argo-ci-hosts
+      rules:
+        # How much of the time a host's tasks waited for CPU, memory or IO
+        # (kernel PSI "some" stall, 0 to 1), worst of the three. Spikes don't
+        # count: it has to last the Overlay's host-pressure-duration.
+        - alert: ArgoCIHostPressureHigh
+          expr: >-
+            max by (host) (
+              label_replace(rate(node_pressure_cpu_waiting_seconds_total[5m]), "resource", "cpu", "", "")
+              or label_replace(rate(node_pressure_memory_waiting_seconds_total[5m]), "resource", "memory", "", "")
+              or label_replace(rate(node_pressure_io_waiting_seconds_total[5m]), "resource", "io", "", "")
+            ) > $(HOST_PRESSURE_LIMIT)
+            and on () (vector($(HOST_ALERTS_ENABLED)) == 1)
+          for: $(HOST_PRESSURE_DURATION)
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-host?var-host={{ $labels.host }}
+            runbook_url: $(RUNBOOK)#argocihostpressurehigh
+            cause: "The host's work is outgrowing it: too many Runs at once, or other work (a backup) on the same host"
+            summary: "Argo CI: {{ $labels.host }} has been stalled {{ $value | humanizePercentage }} of the time"
+            description: Work on the host waits for CPU, memory or IO, so anything else it does, such as backups, slows down. The runbook says what to check.
+        # A host whose Shipper or Agent last pushed longer ago than
+        # host-silent-seconds. A silent host's series go stale and vanish, so
+        # this looks back a day for the last time each was seen: a host
+        # gone for good stops alerting after that. A host with no Agent yet
+        # has no Agent series and is judged by its Shipper alone.
+        - alert: ArgoCIHostSilent
+          expr: >-
+            (
+              (time() - max by (host) (max_over_time(timestamp(node_load1)[1d:1m])) > $(HOST_SILENT_SECONDS))
+              or
+              (time() - max by (host) (max_over_time(timestamp(ci_agent_polls_total)[1d:1m])) > $(HOST_SILENT_SECONDS))
+            )
+            and on () (vector($(HOST_ALERTS_ENABLED)) == 1)
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-host?var-host={{ $labels.host }}
+            runbook_url: $(RUNBOOK)#argocihostsilent
+            cause: "The host is down, its Agent is stopped, or the network path to the intake is cut"
+            summary: "Argo CI: {{ $labels.host }} stopped pushing {{ $value | humanizeDuration }} ago"
+            description: The host's Shipper or Agent is dead, or the host or its route to the Intake is down. Its panels are empty, not quiet.
+        # The Lane has Backlog, no Run was claimed in it, and the PBS Guard
+        # isn't the reason, all for host-backlog-duration. The `for` is what
+        # makes a new Agent (no claims yet) wait that long before alerting.
+        # An Agent that stopped polling is ArgoCIHostSilent's.
+        - alert: ArgoCIHostBacklogUnclaimed
+          expr: >-
+            (ci_agent_backlog_runs > 0)
+            unless on (host, lane) (sum by (host, lane) (increase(ci_agent_claimed_runs_total[$(HOST_BACKLOG_DURATION)])) > 0)
+            unless on (host, lane) (ci_agent_guard_paused == 1)
+            and on () (vector($(HOST_ALERTS_ENABLED)) == 1)
+          for: $(HOST_BACKLOG_DURATION)
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-host?var-host={{ $labels.host }}
+            runbook_url: $(RUNBOOK)#argocihostbacklogunclaimed
+            cause: "The host's Agent is not claiming Runs: its token, its lane switch or a stuck claim"
+            summary: "Argo CI: {{ $labels.host }} has {{ $value }} Runs in its {{ $labels.lane }} Backlog and claims none"
+            description: The Agent is up but takes no Run, and the PBS Guard isn't holding it. The Agent's log in Loki says why.
+        # The Lane has Backlog but starts almost nothing: for 15 minutes
+        # (10 in the window, held 5 more) fewer than a quarter of its slots ran, with the PBS Guard not pausing
+        # it and no backup task running. Claims can still trickle in, so
+        # ArgoCIHostBacklogUnclaimed stays quiet: 4 Dec 2026, pull-host-1's Podman
+        # lane ran 0-2 of 12 slots for hours with 330 Runs waiting. Like the
+        # scratch alerts it ignores host-alerts-enabled: a lane that has work
+        # and free slots and starts nothing is broken whatever the Baseline.
+        # The cluster takes such commits over on its own (route_gate, stale);
+        # this says the lane itself needs a look.
+        - alert: ArgoCIHostLaneNotStarting
+          expr: >-
+            (ci_agent_backlog_runs > 0)
+            and on (host, lane) ((max_over_time(ci_agent_active_runs[10m]) * 4) < ci_agent_slots)
+            unless on (host, lane) (max_over_time(ci_agent_guard_paused[10m]) == 1)
+            unless on (host) (max by (host) (max_over_time(ci_agent_pbs_tasks_running[10m])) > 0)
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-host?var-host={{ $labels.host }}
+            runbook_url: $(RUNBOOK)#argocihostlanenotstarting
+            cause: "The host's Agent claims Runs but its queue does not start them"
+            summary: "Argo CI: {{ $labels.host }} has {{ $value }} Runs in its {{ $labels.lane }} Backlog and starts almost none"
+            description: The Lane has free slots and work and has run fewer than a quarter of its slots for 15 minutes. The cluster takes its stuck commits over by itself; if it lasts, the lane's Agent needs a restart or a fix.
+        # A backup task failed in the last 30 minutes, or has run longer than
+        # host-pbs-overrun-seconds, while the host's Agent has Runs
+        # executing. Failures with no CI running are backup business, not
+        # CI's.
+        - alert: ArgoCIHostPBSTaskTrouble
+          expr: >-
+            (
+              (sum by (host) (increase(ci_agent_pbs_task_failures_total[30m])) > 0)
+              or
+              (max by (host) (ci_agent_pbs_longest_task_seconds) > $(HOST_PBS_OVERRUN_SECONDS))
+            )
+            and on (host) (sum by (host) (ci_agent_active_runs) > 0)
+            and on () (vector($(HOST_ALERTS_ENABLED)) == 1)
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-host?var-host={{ $labels.host }}
+            runbook_url: $(RUNBOOK)#argocihostpbstasktrouble
+            cause: "A backup task overlapped CI Runs on the host; check the task's log and the backup window"
+            summary: "Argo CI: a backup task on {{ $labels.host }} failed or overran while CI was running"
+            description: CI may be starving the backups. The runbook says how to tell, and who pauses the Lane.
+        # The scratch disk a host's CI work writes to is more than
+        # host-scratch-limit full (used / total, 0 to 1) for
+        # host-scratch-duration. A full scratch disk stops the host claiming
+        # Runs (pull-host-1, 8 Nov), so this fires before the Agent's own gate
+        # (min_scratch_free_mb) starts refusing work. A full disk is full
+        # whatever the Baseline says, so unlike the alerts above this one
+        # ignores host-alerts-enabled.
+        - alert: ArgoCIHostScratchFilling
+          expr: >-
+            max by (host) (ci_slice_scratch_used_bytes) / max by (host) (ci_slice_scratch_total_bytes) > $(HOST_SCRATCH_LIMIT)
+          for: $(HOST_SCRATCH_DURATION)
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-host?var-host={{ $labels.host }}
+            runbook_url: $(RUNBOOK)#argocihostscratchfilling
+            cause: "Finished jobs' files are not being cleaned up, or a job wrote far more than usual"
+            summary: "Argo CI: {{ $labels.host }}'s scratch disk is {{ $value | humanizePercentage }} full"
+            description: When the disk is nearly full the host stops claiming Runs, so CI backs up. The runbook says what to check.
+        # The scratch reaper (pull-host-1-runner's ci-scratch-reap timer) last
+        # finished a fully successful run over an hour ago. Its gauge is not
+        # updated when it refuses (scratch not mounted) or a removal fails.
+        # Disk filling is ArgoCIHostScratchFilling's; this is the safety net
+        # itself being dead. Not behind host-alerts-enabled: a dead reaper
+        # is dead whatever the Baseline says.
+        - alert: ArgoCIHostScratchReaperFailing
+          expr: >-
+            time() - max by (host) (ci_scratch_reap_last_success_timestamp_seconds) > 3600
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-host?var-host={{ $labels.host }}
+            runbook_url: $(RUNBOOK)#argocihostscratchreaperfailing
+            cause: "The host's ci-scratch-reap timer stopped, or the reaper refuses (scratch not mounted) or fails to remove entries"
+            summary: "Argo CI: {{ $labels.host }}'s scratch reaper last succeeded {{ $value | humanizeDuration }} ago"
+            description: Stale CI scratch is no longer cleaned up on the host, so its disk can fill again. The runbook says what to check.
+        # A host that still pushes its node metrics (series with a host label;
+        # the cluster's own node-exporter has none) but no reaper gauge at
+        # all for an hour: the reaper's textfile isn't written or doesn't
+        # reach the Intake. Not behind host-alerts-enabled, like the one above.
+        - alert: ArgoCIHostScratchReaperMissing
+          expr: >-
+            max by (host) (node_load1{host!=""})
+            unless on (host) max by (host) (ci_scratch_reap_last_success_timestamp_seconds)
+          for: 1h
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-host?var-host={{ $labels.host }}
+            runbook_url: $(RUNBOOK)#argocihostscratchreapermissing
+            cause: "The host's ci-scratch-reap textfile is not written, not read by node_exporter, or not shipped to the intake"
+            summary: "Argo CI: {{ $labels.host }} pushes node metrics but no scratch reaper metrics"
+            description: Nothing shows whether stale CI scratch is being cleaned on the host. The runbook says what to check.

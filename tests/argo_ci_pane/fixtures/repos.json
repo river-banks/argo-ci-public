@@ -1,0 +1,124 @@
+{
+ "taken_at": "2026-11-08T07:00:00Z",
+ "bands": [
+  "every repo",
+  "repos like this one",
+  "this repo only"
+ ],
+ "repos": [
+  {
+   "repo": "octo-org/octo-repo",
+   "types": [
+    "docker",
+    "go"
+   ],
+   "type_source": "detected",
+   "cells": {
+    "every repo": {
+     "applies": 2,
+     "ran": 2,
+     "report_only": 1,
+     "checks": [
+      "license-scan",
+      "secret-scan"
+     ],
+     "note": null
+    },
+    "repos like this one": {
+     "applies": 3,
+     "ran": 2,
+     "report_only": 0,
+     "checks": [
+      "checkov",
+      "go-test",
+      "router-check"
+     ],
+     "note": null
+    },
+    "this repo only": {
+     "applies": 0,
+     "ran": 0,
+     "report_only": 0,
+     "checks": [],
+     "note": null
+    }
+   }
+  },
+  {
+   "repo": "octo-org/bare",
+   "types": [],
+   "type_source": null,
+   "cells": {
+    "every repo": {
+     "applies": 2,
+     "ran": 0,
+     "report_only": 0,
+     "checks": [
+      "license-scan",
+      "secret-scan"
+     ],
+     "note": null
+    },
+    "repos like this one": {
+     "applies": 0,
+     "ran": 0,
+     "report_only": 0,
+     "checks": [],
+     "note": "no type, none apply"
+    },
+    "this repo only": {
+     "applies": 1,
+     "ran": 1,
+     "report_only": 0,
+     "checks": [
+      "own-test"
+     ],
+     "note": null
+    }
+   }
+  },
+  {
+   "repo": "octo-org/web",
+   "types": [
+    "node"
+   ],
+   "type_source": "ci-type",
+   "cells": {
+    "every repo": {
+     "applies": 2,
+     "ran": 2,
+     "report_only": 0,
+     "checks": [
+      "license-scan",
+      "secret-scan"
+     ],
+     "note": null
+    },
+    "repos like this one": {
+     "applies": 0,
+     "ran": 0,
+     "report_only": 0,
+     "checks": [],
+     "note": null
+    },
+    "this repo only": {
+     "applies": 0,
+     "ran": 0,
+     "report_only": 0,
+     "checks": [],
+     "note": null
+    }
+   }
+  }
+ ],
+ "unwatched": [
+  {
+   "repo": "octo-org/old",
+   "reason": "archived"
+  },
+  {
+   "repo": "octo-org/scratch",
+   "reason": "throwaway"
+  }
+ ]
+}

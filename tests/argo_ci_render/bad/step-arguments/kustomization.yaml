@@ -1,0 +1,14 @@
+# Breaks step-arguments: vm-check's source step leaves out the name its
+# metrics need, so Argo would refuse the step on every attempt.
+resources:
+  - ../../../../engine
+patches:
+  - target:
+      kind: WorkflowTemplate
+      name: repo-ci-vm
+    patch: |
+      - op: test
+        path: /spec/templates/2/steps/1/0/arguments/parameters/0/name
+        value: name
+      - op: remove
+        path: /spec/templates/2/steps/1/0/arguments/parameters/0

@@ -1,0 +1,22 @@
+# Breaks egress: the VM Check's token may also read Secrets.
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/vm-lane
+  - ../../../../engine/components/cilium
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-runtime-class: microvm
+  - target:
+      group: rbac.authorization.k8s.io
+      kind: Role
+      name: ci-step
+    patch: |-
+      - op: add
+        path: /rules/-
+        value: {apiGroups: [""], resources: [secrets], verbs: [get]}

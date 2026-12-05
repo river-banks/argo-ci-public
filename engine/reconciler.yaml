@@ -1,0 +1,265 @@
+# ci-reconciler: the janitor's rules (janitor/janitor.sh, described in
+# janitor.yaml) run every minute by an always-on Deployment, so a run that
+# died or hung is cleared within minutes, not at the next 10-minute
+# CronWorkflow, and keeps clearing when a CPU-starved node would not start a
+# CronWorkflow's pod. Its image has curl and jq baked in (the Overlay's Dockerfile;
+# the Overlay builds it and sets `images:`), so nothing is installed at
+# runtime. It exports when its last sweep succeeded (PodMonitor below; the
+# alert is ArgoCIReconcilerStale in observability/rules/backlog.yaml).
+# The CronWorkflow stays until the reconciler has been proven.
+#
+# It uses the ci-janitor ServiceAccount (rbac.yaml): the same permissions,
+# in this namespace and Argo Workflows', and the healer's (ci-healer). The
+# namespace is the Overlay's.
+#
+# After every sweep it runs the healer (heal/heal.sh, docs/self-heal.md):
+# re-dispatches PR heads with no CI status, restarts polls and control pods
+# that stopped, and gives up into ConfigMap ci-heal-state, never to a
+# person. Alertmanager's receiver for the Install's alerts is its webhook
+# (Service ci-reconciler, :9100/cgi-bin/alert), which wakes it early.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ci-reconciler
+  namespace: $(CI_NAMESPACE)
+  labels:
+    app.kubernetes.io/name: ci-reconciler
+    app.kubernetes.io/part-of: argo-ci
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ci-reconciler
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ci-reconciler
+        app.kubernetes.io/part-of: argo-ci
+        argo-ci/role: healer
+      annotations:
+        # Change it to roll the pod through GitOps (its script is a mounted
+        # ConfigMap, which updates without a restart; the loop is not).
+        argo-ci/roll: "2026-10-29-lock-view"
+    spec:
+      serviceAccountName: ci-janitor
+      # Empty: the cluster's default class. The Overlay's
+      # control-priority-class keeps it scheduled on a full node.
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      securityContext:
+        runAsNonRoot: true
+        # The image runs as 65534: the github-app Secret's files are made
+        # group 65534 and group-readable (0440 below) so the healer can sign
+        # in to GitHub as the CI App.
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: reconciler
+          # A placeholder (no such image): the Overlay's images: sets the
+          # name and digest of the image it built from the Overlay's Dockerfile.
+          image: docker.io/library/argo-ci-reconciler:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh, /reconciler/reconciler.sh]
+          env:
+            - name: JANITOR
+              value: /janitor/janitor.sh
+            - name: INTERVAL
+              value: "60"
+            - name: PORT
+              value: "9100"
+            # The same settings as janitor.yaml's sweep, from the same
+            # defaults (the CronWorkflow's parameters): change them in both.
+            - name: NAMESPACES
+              value: $(CI_NAMESPACE) $(WORKFLOWS_NAMESPACE)
+            - name: STOP_AFTER
+              value: "100"
+            - name: DELETE_AFTER
+              value: "180"
+            - name: POD_PENDING
+              value: "20"
+            - name: WEDGE_AFTER
+              value: "30"
+            - name: CLEAR_AFTER
+              value: "30"
+            - name: TIER_URGENT
+              value: "$(TIER_URGENT)"
+            - name: TIER_CI_MAIN
+              value: "$(TIER_CI_MAIN)"
+            - name: PREEMPT_PENDING
+              value: "3"
+            - name: STALL_CRONS
+              value: github-poller
+            - name: STALL_AFTER
+              value: "3"
+            - name: STALL_DELETE_AFTER
+              value: "2"
+            - name: ORPHAN_TERMINATE_AFTER
+              value: "5"
+            - name: ORPHAN_DELETE_AFTER
+              value: "15"
+            - name: DEAD_POD_AFTER
+              value: "10"
+            - name: PENDING_FIX_AFTER
+              value: "3"
+            - name: STUCK_TERMINATING
+              value: "5"
+            - name: QUARANTINE_FOR
+              value: "30"
+            - name: VM_STALL_AFTER
+              value: "20"
+            - name: VM_STALL_FORCE
+              value: "10"
+            - name: DRY_RUN
+              value: "false"
+            - name: SELF
+              value: ci-reconciler
+            # The healer (heal/heal.sh): its thresholds, in seconds unless
+            # named minutes. DRY_RUN above covers it too.
+            - name: HEAL
+              value: /reconciler/heal.sh
+            - name: PROMETHEUS_URL
+              value: "$(PROMETHEUS_URL)"
+            - name: DISPATCH_URL
+              value: http://ci-pr-status.$(CI_NAMESPACE).svc:9101/dispatch.json
+            - name: DISPATCH_AFTER
+              value: "300"
+            - name: DISPATCH_MAX
+              value: "10"
+            - name: BACKOFF
+              value: "5 10 20 40"
+            - name: HEAL_MAX
+              value: "4"
+            - name: HEAL_GIVE_UP
+              value: "3"
+            - name: POLLER_QUIET
+              value: "600"
+            - name: POLLER_FAILS
+              value: "3"
+            - name: POD_UNREADY
+              value: "300"
+            - name: POD_CAP
+              value: "3"
+            - name: NODE_GIVE_UP
+              value: "4200"
+          ports:
+            - name: metrics
+              containerPort: 9100
+          readinessProbe:
+            httpGet:
+              path: /metrics.txt
+              port: metrics
+            periodSeconds: 30
+          # Restart it if its web server stopped, or its loop did: the file
+          # is replaced after every sweep, good or bad (a sweep is killed at
+          # SWEEP_LIMIT, so the loop never sits in one for 10 minutes).
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  wget -q -O /dev/null http://127.0.0.1:9100/metrics.txt &&
+                  test $(($(date +%s) - $(stat -c %Y /tmp/www/metrics.txt))) -lt 600
+            initialDelaySeconds: 120
+            periodSeconds: 60
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # jq holds a whole list in memory: 128Mi ran out in the CronWorkflow
+          # (janitor.yaml). A guaranteed CPU request, so a full node still
+          # gives it time.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+          volumeMounts:
+            - name: reconciler
+              mountPath: /reconciler
+              readOnly: true
+            - name: janitor
+              mountPath: /janitor
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            # The healer's GitHub access: the CI App, for the PR heads it
+            # re-dispatches and the comment that says so.
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+            - name: github-app
+              mountPath: /github-app
+              readOnly: true
+      volumes:
+        - name: reconciler
+          configMap:
+            name: ci-reconciler
+        - name: janitor
+          configMap:
+            name: ci-janitor-script
+        - name: tmp
+          emptyDir: {}
+        - name: ci-scripts
+          configMap:
+            name: ci-scripts
+        - name: github-app
+          secret:
+            secretName: ci-github-app
+            defaultMode: 0440
+---
+# Alertmanager's way in to the webhook (the Overlay's alert route); the
+# Engine's network component lets only Alertmanager and Prometheus connect.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ci-reconciler
+  namespace: $(CI_NAMESPACE)
+  labels:
+    app.kubernetes.io/name: ci-reconciler
+    app.kubernetes.io/part-of: argo-ci
+spec:
+  selector:
+    app.kubernetes.io/name: ci-reconciler
+  ports:
+    - name: http
+      port: 9100
+      targetPort: metrics
+---
+# The healer's memory and its per-PR dispatch signal (heal/heal.sh). Shipped
+# with no data: Argo CD applies them server-side and so leaves the keys the
+# healer writes alone.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-heal-state
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-dispatch
+  namespace: $(CI_NAMESPACE)
+  labels:
+    app.kubernetes.io/part-of: argo-ci
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: ci-reconciler
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ci-reconciler
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics.txt
+      interval: 60s
+  fallbackScrapeProtocol: PrometheusText0.0.4

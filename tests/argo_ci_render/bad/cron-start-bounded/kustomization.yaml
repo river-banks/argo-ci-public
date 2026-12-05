@@ -1,0 +1,17 @@
+# Breaks cron-pods-bounded: the poller's start step loses its deadline and
+# its control priority class, so one start Pending for CPU at priority 0
+# would hold up every later poll.
+resources:
+  - ../../../../engine
+patches:
+  - target:
+      kind: CronWorkflow
+      name: github-poller
+    patch: |
+      - op: test
+        path: /spec/workflowSpec/templates/2/name
+        value: start
+      - op: remove
+        path: /spec/workflowSpec/templates/2/activeDeadlineSeconds
+      - op: remove
+        path: /spec/workflowSpec/templates/2/priorityClassName

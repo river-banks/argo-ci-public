@@ -1,0 +1,841 @@
+# ci-report: how a run tells GitHub where it stands. One template, github,
+# for both Lanes' runs: repo-ci.yaml (the plain Lane) and repo-ci-vm.yaml (the
+# Sandbox and VM Lane) call it by templateRef, for their pending, report,
+# vm-pending and finish steps, so what a Status says, and how argo-ci/all is
+# summed, is written here and in scripts.yaml (github.sh) and nowhere else.
+#
+# It is a template only: it reads the run it is called from, not one of its
+# own. The volumes it mounts (github-app, ci-scripts, ci-checks, ci-flaky) and
+# the parameters it reads (repo, sha, ref, attempt, parent-created) are the
+# calling run's, so a Lane's run declares them, as repo-ci and repo-ci-vm do.
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: ci-report
+  namespace: $(CI_NAMESPACE)
+spec:
+  templates:
+    # Talks to GitHub with the App: pending, report or finish, and
+    # vm-pending in a vm run. Reads no PR files. The vm run
+    # (repo-ci-vm.yaml) uses it too, by templateRef.
+    # Every action only sets statuses, so a retry after a GitHub hiccup is
+    # safe, and a half-done pending loop doesn't leave checks with no status.
+    - name: github
+      # CI's own small step (status post, clone, hand-off): it takes the control
+      # class so a short-handed cluster does not leave a Run Pending with no
+      # check started (8 Nov 2026). Empty where an Overlay sets none.
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      retryStrategy:
+        limit: 3
+        retryPolicy: Always
+        backoff:
+          duration: 10s
+          factor: 2
+      # The run's deadline doesn't reach on-exit, so without this a stalled
+      # connection to GitHub held a repo-ci slot for almost six hours
+      # (14 Oct). Posting a run's statuses takes seconds; three GitHub calls
+      # at their limit (github.sh) still fit. After the run's deadline Argo
+      # doesn't retry, so on-exit then holds the slot at most 5 minutes.
+      activeDeadlineSeconds: 300
+      # Report to GitHub, measured: one count per attempt of this step, which
+      # posts the run's statuses. ok when the step ended, failed when GitHub
+      # (or the token) refused and the attempt died; a retry counts again, so
+      # failed over ok is the share of attempts that did not post. action
+      # says which part of the report (pending, report, finish, ...). The
+      # controller serves it as argo_workflows_ci_github_posts_total.
+      metrics:
+        prometheus:
+          - name: ci_github_posts_total
+            help: "Attempts to post a run's statuses to GitHub, by action and result."
+            labels:
+              - {key: action, value: "{{inputs.parameters.action}}"}
+              - {key: result, value: ok}
+            when: "'{{status}}' == 'Succeeded'"
+            counter:
+              value: "1"
+          - name: ci_github_posts_total
+            help: "Attempts to post a run's statuses to GitHub, by action and result."
+            labels:
+              - {key: action, value: "{{inputs.parameters.action}}"}
+              - {key: result, value: failed}
+            when: "'{{status}}' != 'Succeeded'"
+            counter:
+              value: "1"
+          # Events the Run Record service did not take (ADR 0018). A lost
+          # event never fails this step; this is how the gap shows. Every
+          # step that sends declares the same counter from its own
+          # record-failures output.
+          - name: ci_record_send_failures_total
+            help: "Run Record events that could not be sent, after retries."
+            labels:
+              - {key: step, value: "github-{{inputs.parameters.action}}"}
+            when: "'{{outputs.parameters.record-failures}}' != '0'"
+            counter:
+              value: "{{outputs.parameters.record-failures}}"
+          # Time to Feedback from the push (GLOSSARY.md, #823): the push to
+          # finish setting argo-ci/all, whatever its result. Only a run the
+          # poller started on its first record of the commit carries the
+          # push time (argo-ci/pushed-at), so each commit counts once.
+          # Its labels are the ones pull-host-1's Agent uses for the commits it
+          # answers (docs/logs.md, "One ruler for both routes"): vm, whether
+          # the commit needed a VM Run (its vm run set argo-ci/all); route,
+          # who answered; superseded, whether the run was Stopped for a newer
+          # push, which the Performance Review counts but leaves out of the
+          # timings.
+          - name: ci_time_to_feedback_from_push_seconds
+            help: "Seconds from a push to its Summary Status (argo-ci/all) being set."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+              - {key: vm, value: "{{outputs.parameters.feedback-vm}}"}
+              - {key: route, value: cluster}
+              - {key: superseded, value: "{{outputs.parameters.feedback-superseded}}"}
+            when: "'{{outputs.parameters.feedback-from-push}}' != ''"
+            # 180 and 360 are the push targets (overlay-values.yaml), so the
+            # board reads each one off a bucket edge, not between two.
+            histogram:
+              buckets: [15, 30, 60, 120, 180, 300, 360, 600, 900, 1200, 1800, 2700, 3600, 7200]
+              value: "{{outputs.parameters.feedback-from-push}}"
+          # Summary Status lag (CI speed 3, #836): the newest Check Status
+          # this run posted to finish setting argo-ci/all, once per commit
+          # (the same push-time label as above).
+          - name: ci_summary_status_lag_seconds
+            help: "Seconds from a commit's last Check Status to its Summary Status (argo-ci/all) being set."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.summary-lag}}' != ''"
+            histogram:
+              buckets: [1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600]
+              value: "{{outputs.parameters.summary-lag}}"
+          # Flaky seconds (CI speed 18, #834): how long a Check on the flaky
+          # list ran, per Check and Lane, whatever its result; the time CI
+          # spends on runs that say nothing about the change. Only from a
+          # report whose caller passes the Check's seconds and Lane.
+          - name: ci_flaky_seconds
+            help: "Seconds an Argo CI Check attempt ran while the Check was on the flaky list."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.check}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.flaky-seconds}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.flaky-seconds}}"
+          # Check attempts (spec #1243, the Double Run count): one per
+          # Check that ran and reported, by attempt: first (no other run's
+          # result for this Check on this commit, from either route), asked
+          # (a run ci-rerun or a person started: a /argo-ci rerun, or the one
+          # retry after CI broke) or unasked (a Double Run). pull-host-1's Agent
+          # counts its own the same way (docs/logs.md). Only the attempt of
+          # this step that reported counts: a retry after GitHub refused the
+          # Status write would otherwise count the one Check again.
+          - name: ci_check_attempts_total
+            help: "Argo CI Check attempts, by whether each is the commit's first for the Check, asked for, or not asked for."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.check}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+              - {key: route, value: cluster}
+              - {key: attempt, value: "{{outputs.parameters.attempt}}"}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.attempt}}' != ''"
+            counter:
+              value: "1"
+          # The Flaky list (spec #1243, the trust Target): one per attempt of
+          # a Check while it is on the list, by the day it joined, so the
+          # Review can count the list's Checks and their age. As above, only
+          # the step's attempt that reported counts.
+          - name: ci_flaky_runs_total
+            help: "Argo CI Check attempts while the Check was on the flaky list, by the day it joined the list."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.check}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+              - {key: since, value: "{{outputs.parameters.flaky-since}}"}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.flaky-since}}' != ''"
+            counter:
+              value: "1"
+      outputs:
+        parameters:
+          # record.sh's count of events it could not send (0 if none).
+          - name: record-failures
+            valueFrom:
+              path: /tmp/record-failures
+              default: "0"
+          # What GitHub and the token mint answered this step, as JSON
+          # ({"github-api": "forbidden_403", ...}), from dep-reason.sh. In the
+          # exit handler's finish step this is status reporting's health:
+          # ci-watch reads it from the finished Run (health signals #486). A
+          # step that failed still writes it; one that died first does not.
+          - name: deps
+            valueFrom:
+              path: /tmp/deps
+              default: "{}"
+          # finish: seconds from the push to argo-ci/all being set, when the
+          # run's labels carry the push time; empty otherwise.
+          - name: feedback-from-push
+            valueFrom:
+              path: /tmp/feedback-from-push
+              default: ""
+          # finish: seconds from the newest Check Status to argo-ci/all being
+          # set, in the same runs as feedback-from-push; empty otherwise.
+          - name: summary-lag
+            valueFrom:
+              path: /tmp/summary-lag
+              default: ""
+          # finish, with feedback-from-push: whether the commit needed a VM
+          # Run, and whether its run was Stopped for a newer push.
+          - name: feedback-vm
+            valueFrom:
+              path: /tmp/feedback-vm
+              default: "false"
+          - name: feedback-superseded
+            valueFrom:
+              path: /tmp/feedback-superseded
+              default: "false"
+          # report: first, asked or unasked, for a Check that ran; empty when
+          # it did not, or its commit's Statuses could not be read.
+          - name: attempt
+            valueFrom:
+              path: /tmp/attempt
+              default: ""
+          # report: the day (YYYY-MM-DD) the Check joined the flaky list,
+          # when it is on it; empty otherwise (ci_flaky_runs_total).
+          - name: flaky-since
+            valueFrom:
+              path: /tmp/flaky-since
+              default: ""
+          # report: the Check's seconds when it is on the flaky list; empty
+          # otherwise (ci_flaky_seconds).
+          - name: flaky-seconds
+            valueFrom:
+              path: /tmp/flaky-seconds
+              default: ""
+      inputs:
+        parameters:
+          - name: action
+          # pending, vm-pending: the JSON list from clone. finish: in a vm
+          # run, its own vm checks; in this run, all the checks handed on.
+          - name: checks
+            default: "[]"
+          # vm-pending and finish in a vm run: its sandbox checks.
+          - name: sandbox
+            default: "[]"
+          # vm-pending and finish in a vm run: its vm checks that make
+          # images (their publish header), which it runs apart.
+          - name: publish
+            default: "[]"
+          - name: check # report: the check's name
+            default: ""
+          - name: group # report: for one shard of a sharded check, the check's name
+            default: ""
+          - name: rc # report: the check's exit code
+            default: ""
+          - name: run # finish: the run's status (Succeeded, Failed, Error)
+            default: ""
+          - name: why # report: the failed check's last error line, if any
+            default: ""
+          - name: phases # report: the Check's phase times, "scheduled 2m10s, check 9m40s" (#402)
+            default: ""
+          - name: failures # finish: Argo's JSON list of the steps that failed (workflow.failures)
+            default: "[]"
+          - name: labels # finish: the run's labels as JSON (workflow.labels), for argo-ci/stopped
+            default: "{}"
+          - name: annotations # finish: the run's annotations as JSON (workflow.annotations), for argo-ci/preempted
+            default: "{}"
+          - name: handoff # finish: the vm run this run handed its vm checks to, if any
+            default: ""
+          - name: parent # finish in a vm run: the link of the run that handed it its checks
+            default: ""
+          - name: only # finish in a run of only some Checks (repo-ci's only): their names
+            default: ""
+          # report: when the Check's pod started, epoch seconds, if the
+          # Check's template knows it (Run Record Running); empty otherwise.
+          - name: started
+            default: ""
+          # report: added to the Attempt number. A Check the Pull Lane router
+          # offered to a host records its offer under the Attempt it was
+          # given, and the service keeps the first result of each Attempt, so
+          # each later try (another offer, the Sandbox Lane after a
+          # fallback) needs a number of its own.
+          - name: attempt-bump
+            default: "0"
+          # report: the Check's Lane and how long it ran in seconds (its
+          # template's phase_check), for ci_flaky_seconds; empty measures none.
+          - name: lane
+            default: ""
+          - name: check-seconds
+            default: ""
+      script:
+        image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        command: [sh]
+        env:
+          # the direct route (the Overlay's direct-route-login), for finish's
+          # put-back after a takeover. Empty: off.
+          - name: DIRECT_ROUTE_LOGIN
+            value: "$(DIRECT_ROUTE_LOGIN)"
+          - name: REPO
+            value: "{{workflow.parameters.repo}}"
+          - name: SHA
+            value: "{{workflow.parameters.sha}}"
+          - name: REF
+            value: "{{workflow.parameters.ref}}"
+          - name: ACTION
+            value: "{{inputs.parameters.action}}"
+          - name: CHECKS
+            value: "{{inputs.parameters.checks}}"
+          - name: SANDBOX_CHECKS
+            value: "{{inputs.parameters.sandbox}}"
+          - name: PUBLISH_CHECKS
+            value: "{{inputs.parameters.publish}}"
+          - name: CHECK
+            value: "{{inputs.parameters.check}}"
+          - name: GROUP
+            value: "{{inputs.parameters.group}}"
+          - name: RC
+            value: "{{inputs.parameters.rc}}"
+          - name: RUN
+            value: "{{inputs.parameters.run}}"
+          - name: WHY
+            value: "{{inputs.parameters.why}}"
+          - name: PHASES
+            value: "{{inputs.parameters.phases}}"
+          - name: FAILURES
+            value: "{{inputs.parameters.failures}}"
+          - name: LABELS
+            value: "{{inputs.parameters.labels}}"
+          - name: ANNOTATIONS
+            value: "{{inputs.parameters.annotations}}"
+          - name: HANDOFF
+            value: "{{inputs.parameters.handoff}}"
+          - name: RING_MODE
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: ring-mode
+                optional: true
+          - name: PARENT_URL
+            value: "{{inputs.parameters.parent}}"
+          - name: ONLY
+            value: "{{inputs.parameters.only}}"
+          # The uid makes each run's link its own: ci-rerun starts a
+          # commit again under the same name, and finish counts only the
+          # statuses carrying this run's link.
+          - name: TARGET_URL
+            value: "$(ARGO_UI)/workflows/$(CI_NAMESPACE)/{{workflow.name}}?uid={{workflow.uid}}"
+          # The Run Record (ADR 0018): the Overlay's switch and base link,
+          # and what names this run's Attempt.
+          - name: RECORD_SEND
+            value: "$(RECORD_SEND)"
+          - name: RECORD_URL
+            value: "$(RECORD_URL)"
+          - name: RECORD_PAGE_LINK
+            value: "$(RECORD_PAGE_LINK)"
+          - name: RUN_NAME
+            value: "{{workflow.name}}"
+          - name: RUN_CREATED
+            value: "{{workflow.creationTimestamp.s}}"
+          - name: ATTEMPT
+            value: "{{workflow.parameters.attempt}}"
+          # The poller's Attempt as it gave it: empty on a run ci-rerun or a
+          # person started (asked for, in ci_check_attempts_total).
+          - name: POLLER_ATTEMPT
+            value: "{{workflow.parameters.attempt}}"
+          - name: PARENT_CREATED
+            value: "{{workflow.parameters.parent-created}}"
+          - name: STARTED
+            value: "{{inputs.parameters.started}}"
+          - name: ATTEMPT_BUMP
+            value: "{{inputs.parameters.attempt-bump}}"
+          - name: LANE
+            value: "{{inputs.parameters.lane}}"
+          - name: CHECK_SECONDS
+            value: "{{inputs.parameters.check-seconds}}"
+        volumeMounts:
+          - name: github-app
+            mountPath: /github-app
+            readOnly: true
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+          - name: ci-checks
+            mountPath: /ci-checks
+            readOnly: true
+          # The flaky list (flaky.yaml), read only; may be missing.
+          - name: ci-flaky
+            mountPath: /ci-flaky
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        source: |
+          set -eu
+          # Health signals (#486): github.sh notes every call to GitHub and to
+          # the token mint once dep-reason.sh is sourced; the notes are written
+          # on the way out, whether the step posted or died. They change
+          # nothing about how it ends.
+          . /ci-scripts/dep-reason.sh
+          trap 'dep_dump >/tmp/deps' EXIT
+          . /ci-scripts/github.sh
+          # The Run Record (ADR 0018): each Status below is also sent as an
+          # event from the code that posts it, so the two cannot disagree.
+          # record_event never fails the step, and with record-send off it
+          # makes no call. Only a pull request has an Entry, so a branch
+          # commit sends nothing. The Attempt is the poller's (attempt), or
+          # the creation time of the repo-ci run (a vm run uses its parent's)
+          # in seconds since 2026-01-01; Seen is that run's creation too, and
+          # the service keeps the earliest Seen sent for a commit.
+          . /ci-scripts/record.sh
+          case "$REF" in pull/[0-9]*) PR=${REF#pull/}; PR=${PR%%/*} ;; *) PR= ;; esac
+          case "$PR" in *[!0-9]*) PR= ;; esac
+          SEEN=
+          if [ "${RECORD_SEND:-}" = 1 ] && [ -n "$PR" ]; then
+            case "$PARENT_CREATED" in "" | *[!0-9]*) PARENT_CREATED=$RUN_CREATED ;; esac
+            case "$ATTEMPT" in "" | *[!0-9]*) ATTEMPT=$((PARENT_CREATED - 1767225600)) ;; esac
+            case "$ATTEMPT_BUMP" in "" | *[!0-9]*) ;; *) ATTEMPT=$((ATTEMPT + ATTEMPT_BUMP)) ;; esac
+            SEEN=$(jq -rn --argjson s "$PARENT_CREATED" '$s | todate' 2>/dev/null) || SEEN=
+          fi
+          # rec_queued FILTER TEXT: a Queued event for each of CHECKS that FILTER
+          # (a jq program over one Check) lets through, with where it waits
+          # and why: for a host's Agent to claim it (runon), for a VM Slot
+          # (a vm Check), else for a run slot.
+          rec_queued() {
+            [ -n "$SEEN" ] || return 0
+            _txt=$2
+            printf '%s' "$CHECKS" | jq -r ".[] | select($1) | [.name, .ring // \"\", .lane // \"\", .runon // \"\"] | join(\"|\")" \
+              | while IFS='|' read -r _n _r _l _h; do
+                  [ -n "$_n" ] || continue
+                  _code=no_run_slot
+                  [ "$_l" != vm ] || _code=no_vm_slot
+                  [ -z "$_h" ] || _code=agent_unclaimed
+                  set -- "check=$_n" "reason_code=$_code" "reason_text=$_txt"
+                  [ -z "$_r" ] || set -- "$@" "ring=$_r"
+                  [ -z "$_l" ] || set -- "$@" "lane=$_l"
+                  [ -z "$_h" ] || set -- "$@" "host=$_h"
+                  # The Check's words, put in its item by the clone step.
+                  for _w in label:name looks:looks_for plain:plain band:band; do
+                    _v=$(printf '%s' "$CHECKS" | jq -r --arg n "$_n" --arg k "${_w%%:*}" '[.[] | select(.name == $n)][0][$k] // ""')
+                    set -- "$@" "${_w#*:}=$_v"
+                  done
+                  rec queued "$@"
+                done
+          }
+          # rec TYPE field=value ...
+          rec() {
+            [ -n "$SEEN" ] || return 0
+            _t=$1
+            shift
+            record_event "$_t" repo="$REPO" pr="$PR" head="$SHA" run="$RUN_NAME" attempt="$ATTEMPT" seen="$SEEN" "$@"
+          }
+          TOKEN=$(installation_token "$REPO")
+          # Whatever the step does, it ends by making `Argo CI` show what the
+          # Run Record knows (record.sh post_check_run); that never fails it.
+          if [ -n "$PR" ] && [ -n "$SEEN" ]; then
+            trap 'post_check_run "$REPO" "$PR" "$SHA" || true; dep_dump >/tmp/deps' EXIT
+          fi
+          # A vm run that has VM Lane Checks, not only Sandbox ones: the
+          # commit it answers needed a VM Run.
+          vm_run=false
+          if [ -n "$PARENT_URL" ] && printf '%s\n%s' "$CHECKS" "${PUBLISH_CHECKS:-}" \
+              | jq -se 'map(arrays) | add // [] | any(.[]; .lane != "sandbox")' >/dev/null 2>&1; then
+            vm_run=true
+          fi
+          # A vm run's checks: its vm checks (those that publish images
+          # too) and its sandbox checks.
+          if [ -n "${SANDBOX_CHECKS:-}${PUBLISH_CHECKS:-}" ]; then
+            CHECKS=$(printf '%s\n%s\n%s' "$CHECKS" "${SANDBOX_CHECKS:-}" "${PUBLISH_CHECKS:-}" | jq -sc 'map(arrays) | add // []' 2>/dev/null || printf '%s' "$CHECKS")
+          fi
+          case "$ACTION" in
+            pending)
+              # repo-ci's clone marks its Checks itself now (#969); this
+              # action stays for a caller that still asks for it. The
+              # Statuses are mark_pending's (github.sh), so both agree.
+              mark_pending "$CHECKS" "$(INSTALL_NAME)"
+              rec_queued '.' "Waiting to run in $(INSTALL_NAME)" ;;
+            vm-pending)
+              # The vm run has started. Each check takes a VM only when its
+              # turn comes, so its checks still wait for one. They now carry
+              # the vm run's link, so its finish closes any it doesn't get to.
+              for c in $(printf '%s' "$CHECKS" | jq -r '.[] | select(.lane != "sandbox") | .name'); do
+                set_status "$REPO" "$SHA" pending "argo-ci/$c" "Waiting for a VM (vm run started)"
+              done
+              rec_queued '.' "Waiting for a VM or the Sandbox Lane (vm run started)"
+              # A sharded check's own status, joined from its shards (report).
+              for c in $(printf '%s' "$CHECKS" | jq -r '[.[] | select((.group // "") != "") | .group] | unique[]'); do
+                set_status "$REPO" "$SHA" pending "argo-ci/$c" "Waiting for its shards"
+              done
+              for c in $(printf '%s' "$CHECKS" | jq -r '.[] | select(.lane == "sandbox") | .name'); do
+                set_status "$REPO" "$SHA" pending "argo-ci/$c" "Waiting for the Sandbox Lane (vm run started)"
+              done ;;
+            report)
+              # A Check that ran (spec #1243): which attempt this is, from the
+              # commit's results for it from either route other than this
+              # run's (by its uid, as finish counts them), and the day it
+              # joined the flaky list if it is on it. A Status that only
+              # closed a Check that never answered (finish's or the poller's
+              # "Did not finish. ...", CI broke / Stopped, report's own
+              # "Did not run" and the stale gate's "superseded by", each
+              # maybe behind a soft ring's "Report only, not enforced: ")
+              # is no earlier result. A failed read (of the Statuses, or of CI's own
+              # login) counts nothing; it never fails the report. Every run
+              # ci-rerun starts is asked, its own too (after a pre-emption,
+              # or a cleared hung run). Unasked is any other repeat: the two
+              # routes answering one commit, or a Queued Again commit re-run
+              # on the cluster (docs/logs.md).
+              case "$RC" in "" | *[!0-9]*) ;; *)
+                if _me=$(ci_login 2>/dev/null) && [ -n "$_me" ] \
+                  && prior=$(ci_statuses "$REPO" "$SHA" "$_me ${DIRECT_ROUTE_LOGIN:-}" "argo-ci/$CHECK" 2>/dev/null \
+                    | jq -e --arg c "argo-ci/$CHECK" --arg uid "${TARGET_URL##*\?uid=}" '
+                        [.[] | select(.context == $c and .state != "pending"
+                          and ((.target_url // "") | contains($uid) | not)
+                          and ((.description // "") | test("^(Report only, not enforced: )?(Did not finish\\. |CI broke|Stopped|Did not run|superseded by )") | not))]
+                        | length' 2>/dev/null); then
+                  if [ "$prior" -eq 0 ]; then echo first
+                  elif [ -z "$POLLER_ATTEMPT" ]; then echo asked
+                  else echo unasked
+                  fi >/tmp/attempt
+                fi
+                if flaky_in "$REPO" "$CHECK"; then
+                  flaky_entry "$REPO" "$CHECK" | jq -er '.since | todate | .[0:10]' >/tmp/flaky-since 2>/dev/null \
+                    || rm -f /tmp/flaky-since
+                fi ;;
+              esac
+              # A Check on the flaky list: how long it ran (#834), whatever it
+              # says. Needs the caller's Lane and seconds.
+              case "$CHECK_SECONDS" in
+                "" | *[!0-9]*) ;;
+                *) [ -z "$LANE" ] || ! flaky_in "$REPO" "$CHECK" || echo "$CHECK_SECONDS" >/tmp/flaky-seconds ;;
+              esac
+              # With an artifact store (components/log-archive), the
+              # Check's Status opens its full log there, which outlives the
+              # run: Argo keeps it at <run>/<pod>/main.log. The browser
+              # never sends the #fragment; finish counts the Status by it.
+              # A Check with no exit code didn't run, so it keeps the run's
+              # link, as its "see the run" says.
+              case "$RC" in "" | *[!0-9]*) POD= ;; esac
+              case "${POD:-}" in
+                "" | *[!a-z0-9.-]*) ;;
+                *) if [ -n "${LOG_URL:-}" ]; then
+                     run=${TARGET_URL%%\?uid=*}
+                     TARGET_URL="${LOG_URL%/}/${run##*/}/$POD/main.log#argo-ci-run=${TARGET_URL##*\?uid=}"
+                   fi ;;
+              esac
+              # An _org or _type- Check in report-only mode (ring_soft)
+              # never fails the commit: its failure is posted as a success
+              # that says what it would have been.
+              # A Check on the flaky list (flaky_update in scripts.yaml)
+              # still runs and says what happened, but its failure is
+              # posted as a success that says so, and every status it posts
+              # ends with where it stands on the list.
+              # The Entry says the real result (failed or broke), whatever
+              # the Status says; report_only marks a Failed one from a Ring
+              # that is not enforced.
+              # rec_result RESULT TEXT [field=value ...]: Running (when the
+              # Check's template said when its pod started), then the result.
+              rec_result() {
+                _res=$1 _txt=$(printf '%s' "$2" | cut -c1-256)
+                shift 2
+                case "$STARTED" in
+                  "" | *[!0-9]*) ;;
+                  *) case "$RC" in "" | *[!0-9]*) ;; *) rec running check="$CHECK" at="$(jq -rn --argjson s "$STARTED" '$s | todate')" ;; esac ;;
+                esac
+                rec "$_res" check="$CHECK" reason_text="$_txt" "$@"
+              }
+              post() {
+                # The service keeps the latest report_only it was sent, so an
+                # enforced result says false, or an earlier true would stay.
+                _ro=report_only=false
+                if [ "$1" != success ] && ring_soft "$REPO" "${GROUP:-$CHECK}"; then
+                  set_status "$REPO" "$SHA" success "argo-ci/$CHECK" "$(printf 'Report only, not enforced: %s' "$2" | cut -c1-140)"
+                  [ "$1" != failure ] || _ro=report_only=true
+                elif [ "$1" = failure ] && flaky_in "$REPO" "$CHECK"; then
+                  set_status "$REPO" "$SHA" success "argo-ci/$CHECK" "$(flaky_msg "$REPO" "$CHECK" "Flaky (quarantined), failed${2#Failed}")"
+                  # The Flaky list lives here, not in the record, so the
+                  # Merge Gate learns it from this flag.
+                  _ro=report_only=true
+                else
+                  set_status "$REPO" "$SHA" "$1" "argo-ci/$CHECK" "$(flaky_msg "$REPO" "$CHECK" "$2")"
+                fi
+                if [ "$1" = failure ]; then rec_result failed "$2" "$_ro"; else rec_result broke "$2" report_only=false; fi
+              }
+              case "$RC" in
+                0) set_status "$REPO" "$SHA" success "argo-ci/$CHECK" "$(flaky_msg "$REPO" "$CHECK" "Passed${PHASES:+ ($PHASES)}")"
+                   rec_result passed "Passed${PHASES:+ ($PHASES)}" ;;
+                # The stale-commit gate (repo-ci-vm.yaml) gives a newer commit
+                # as the reason instead of an exit code.
+                "" | *[!0-9]*)
+                  case "$WHY" in
+                    "superseded by "*)
+                      set_status "$REPO" "$SHA" error "argo-ci/$CHECK" "$(printf '%s' "$WHY" | cut -c1-140)"
+                      rec stopped check="$CHECK" reason_code=newer_commit reason_text="$(printf '%s' "$WHY" | cut -c1-256)" ;;
+                    # A re-offered Check says which case it was (#1271).
+                    "Did not run: "*) post error "$(printf '%s' "$WHY" | cut -c1-140)" ;;
+                    *) post error "Did not run: see the run" ;;
+                  esac ;;
+                # The last error line lets an agent, which has no Argo
+                # login, read why a check failed from GitHub alone.
+                *) if [ -n "$WHY" ]; then
+                     # The phase times go on only if they fit whole.
+                     msg=$(printf 'Failed (exit %s): %s' "$RC" "$WHY" | cut -c1-140)
+                     if [ -n "$PHASES" ] && [ $((${#msg} + ${#PHASES} + 3)) -le 140 ]; then msg="$msg ($PHASES)"; fi
+                     post failure "$msg"
+                   else
+                     post failure "Failed (exit $RC): see the run"
+                   fi ;;
+              esac
+              # A shard of a sharded check: once every shard has reported,
+              # argo-ci/<check> says the whole check's result. Never fails the
+              # report; finish closes a group whose shards never all reported.
+              if [ -n "$GROUP" ]; then
+                shard_join "$REPO" "$SHA" "$(ci_login)" "$GROUP" || true
+                # The poller queued the group under its own name, but the shards
+                # report under theirs, so the group's Entry ends here.
+                case "${shard_state:-}" in
+                  success) rec passed check="$GROUP" reason_text="$shard_msg" ;;
+                  failure) rec failed check="$GROUP" reason_text="$shard_msg" report_only=false ;;
+                esac
+              fi
+              # The fast answer, once the last baseline or fast Check is in.
+              # It never fails the report.
+              fast_status "$REPO" "$SHA" "$(ci_login)" || true ;;
+            finish)
+              me=$(ci_login)
+              if [ -z "$me" ]; then
+                echo "can't tell which account CI posts as" >&2
+                exit 1
+              fi
+              # A vm run (repo-ci-vm.yaml) is given the link of the run that
+              # handed it its checks (PARENT_URL), and sums up the commit for
+              # both. HANDOFF, in that run, names the vm run if it was made.
+              # When it wasn't, Argo leaves the unset value's reference as
+              # written, which is no run name.
+              case "$HANDOFF" in *[!a-z0-9.-]*) HANDOFF= ;; esac
+              # The newest of CI's statuses per check from this run (their
+              # link is this run, or a log ending #argo-ci-run=<its uid>),
+              # and in a vm run its parent's too, so an earlier run's
+              # leftovers don't count.
+              # A read that fails, or hands back anything but one JSON list
+              # of Statuses (an error answer, a cut-off page), fails here: it
+              # is never an empty list, which would sum to a pass (#275).
+              statuses() {
+                _read=$(ci_statuses "$REPO" "$SHA" "$me") || return 1
+                printf '%s' "$_read" \
+                  | jq -sec --arg u "$TARGET_URL" --arg p "$PARENT_URL" '
+                      def ours($l): $l != "" and (.target_url == $l
+                        or ((.target_url // "") | endswith("#argo-ci-run=" + ($l | sub("^.*[?]uid="; "")))));
+                      if length == 1 and (.[0] | type == "array" and all(.[]; type == "object")) then .[0]
+                      else error("not a list of Statuses") end
+                    | [.[] | select((ours($u) or ours($p)) and (.context | IN("argo-ci/all", "argo-ci/fast") | not))]
+                    | sort_by(-.id) | unique_by(.context)'
+              }
+              # No Statuses to go on: CI broke, which ci-rerun retries once,
+              # and the step fails so Argo tries it again. A run that handed
+              # its vm checks on leaves argo-ci/all to its vm run, which sums
+              # a check this run left pending as CI broke.
+              unreadable() {
+                echo "can't read the Check Statuses on $SHA" >&2
+                if [ -z "$HANDOFF" ] && [ -z "${ONLY:-}" ]; then
+                  set_status "$REPO" "$SHA" error argo-ci/all "CI broke: couldn't read the Check Statuses" || true
+                fi
+                exit 1
+              }
+              # Why CI itself broke, from the first step that failed (not a
+              # group whose child failed), so an agent without an Argo login
+              # can read it from GitHub. A run stopped on purpose (newer
+              # commit, or ci-janitor clearing a hung run) says so instead:
+              # Argo marks its steps "Stopped with strategy", or its pods end
+              # on SIGTERM (exit code 143). "CI broke" is what ci-rerun
+              # retries once.
+              f=$(printf '%s' "$FAILURES" | jq -Rsc 'try fromjson catch [] | . // [] | if type == "array" then . else [] end' 2>/dev/null || echo '[]')
+              # A run told to Stop has no failed steps in workflow.failures,
+              # so the poller's label and the janitor's annotations say it too.
+              stopped_on_purpose() {
+                printf '%s' "${LABELS:-}" | jq -e 'type == "object" and has("argo-ci/stopped")' >/dev/null 2>&1 \
+                  || printf '%s' "${ANNOTATIONS:-}" | jq -e 'type == "object" and (has("argo-ci/janitor-stopped") or has("argo-ci/preempted"))' >/dev/null 2>&1
+              }
+              # ci-janitor sets argo-ci/cause when it stops a run for a known
+              # cause (a pod that cannot start, a quarantined Check): that is
+              # the reason, not the generic one below.
+              cause=$(printf '%s' "$ANNOTATIONS" | jq -r '.["argo-ci/cause"] // empty' 2>/dev/null || true)
+              # Why a Check closed below is Stopped, as the Run Record has it.
+              stop_code=
+              if [ -n "$cause" ]; then
+                broke_msg="Stopped: $cause"
+                case "$cause" in quarantined:*) stop_code=quarantined ;; *) stop_code=pod_fault ;; esac
+                if printf '%s' "$ANNOTATIONS" | jq -e 'has("argo-ci/preempted")' >/dev/null 2>&1; then stop_code=preempted; fi
+              elif stopped_on_purpose || printf '%s' "$f" | jq -e 'any(.[]; (.message // "") | test("Stopped with strategy|exit code 143"))' >/dev/null 2>&1; then
+                broke_msg="Stopped before it finished (newer commit, or cleared as hung)"
+                if printf '%s' "${LABELS:-}" | jq -e 'type == "object" and has("argo-ci/stopped")' >/dev/null 2>&1; then
+                  stop_code=newer_commit
+                elif printf '%s' "$ANNOTATIONS" | jq -e 'type == "object" and has("argo-ci/preempted")' >/dev/null 2>&1; then
+                  stop_code=preempted
+                else
+                  stop_code=hung
+                fi
+              else
+                # A retry's failed try ("clone(0)") counts only if the step
+                # itself ("clone") failed too, not when a later try passed.
+                broke=$(printf '%s' "$f" | jq -r '
+                    (map(.displayName // "")) as $names
+                    | map(select((.displayName // "") as $n
+                        | ($n | test("[(][0-9]+[)]$") | not)
+                          or ($names | index($n | sub("[(][0-9]+[)]$"; ""))) != null))
+                    | (map(select((.message // "") | test("^child |child.*failed") | not))
+                      | if length > 0 then . else null end) as $steps
+                    | ($steps // .) | sort_by(if (.finishedAt // "") == "" then "~" else .finishedAt end)
+                    | .[0] // empty
+                    | "\(.displayName // .templateName // "a step"): \(.message // .phase // "failed")"' \
+                  2>/dev/null | tr '\n' ' ' | sed 's/ *$//' || true)
+                if [ -n "$broke" ]; then broke_msg="CI broke at $broke"; else broke_msg="CI broke: see the run"; fi
+              fi
+              # The checks whose pending status this run closes: in a vm
+              # run, its own, whichever run's link they carry (it may break
+              # before it marks them); otherwise all of this run's but those
+              # handed to a vm run.
+              names() { printf '%s' "$1" | jq -Rsc 'try fromjson catch [] | [.[]? | (.name?, .group?) | strings | select(. != "") | "argo-ci/" + .] | unique' 2>/dev/null || echo '[]'; }
+              if [ -n "$PARENT_URL" ]; then
+                only=$(names "$CHECKS") skip='[]'
+              elif [ -n "$HANDOFF" ]; then
+                only=null skip=$(names "$CHECKS")
+              else
+                only=null skip='[]'
+              fi
+              s=$(statuses) || unreadable
+              if [ "$(printf '%s' "$s" | jq length)" -eq 0 ] && [ "$RUN" != Succeeded ]; then
+                set_status "$REPO" "$SHA" error argo-ci/setup "$(printf '%s' "$broke_msg" | cut -c1-140)"
+              fi
+              for c in $(printf '%s' "$s" | jq -r --argjson only "$only" --argjson skip "$skip" '.[]
+                  | select(.state == "pending" and (.context | IN($skip[]) | not)
+                      and ($only == null or (.context | IN($only[]))))
+                  | .context'); do
+                set_status "$REPO" "$SHA" error "$c" "$(printf 'Did not finish. %s' "$broke_msg" | cut -c1-140)"
+                case "${c#argo-ci/}" in setup | all | fast) continue ;; esac
+                if [ -n "$stop_code" ]; then
+                  rec stopped check="${c#argo-ci/}" reason_code="$stop_code" reason_text="$(printf '%s' "$broke_msg" | cut -c1-256)"
+                else
+                  rec broke check="${c#argo-ci/}" reason_text="$(printf 'Did not finish. %s' "$broke_msg" | cut -c1-256)" report_only=false
+                fi
+              done
+              # A run of only some Checks (repo-ci's only) that broke before
+              # it marked them pending (a clone that fails on a conflict, say)
+              # left them on the pull host's "needs the cluster", which the
+              # loop above does not close: it is not this run's. So each of
+              # them with no Status from this run is closed here, or the
+              # poller would start the run again at every poll and the pull
+              # host would wait for a result that never comes. argo-ci/all
+              # stays the pull host's. A run that succeeded answered each of
+              # them (a result, or repo-ci's "Skipped: ..." for one it
+              # skips), so this is only for a run that did not.
+              if [ -n "${ONLY:-}" ] && [ "$RUN" != Succeeded ] && mine=$(statuses); then
+                for n in $ONLY; do
+                  case "$n" in *[!A-Za-z0-9._-]*) continue ;; esac
+                  printf '%s' "$mine" | jq -e --arg c "argo-ci/$n" 'any(.[]; .context == $c)' >/dev/null && continue
+                  set_status "$REPO" "$SHA" error "argo-ci/$n" "$(printf 'Did not finish. %s' "$broke_msg" | cut -c1-140)" \
+                    || { echo "couldn't close argo-ci/$n" >&2; continue; }
+                  if [ -n "$stop_code" ]; then
+                    rec stopped check="$n" reason_code="$stop_code" reason_text="$(printf '%s' "$broke_msg" | cut -c1-256)"
+                  else
+                    rec broke check="$n" reason_text="$(printf 'Did not finish. %s' "$broke_msg" | cut -c1-256)" report_only=false
+                  fi
+                done
+              fi
+              # Checks closed above as errors count: fast is settled too.
+              fast_status "$REPO" "$SHA" "$me" || true
+              # The vm run sums up the commit once its checks are done.
+              if [ -n "$HANDOFF" ]; then
+                echo "argo-ci/all is left to $HANDOFF, which has the vm checks"
+                exit 0
+              fi
+              # A run of only some Checks (repo-ci's only): the pull host owns
+              # the commit and sums it up (docs/direct-route.md).
+              if [ -n "${ONLY:-}" ]; then
+                echo "argo-ci/all is left to the pull host, which handed over $ONLY"
+                exit 0
+              fi
+              # One status for branch protection to require: checks a commit
+              # skips (paths) post nothing, so requiring each one would block
+              # those PRs. Like the "required" job some Actions setups have.
+              # It passes only if the run itself succeeded too.
+              # The sum is sum_summary (github.sh), which has its own tests.
+              # the direct route: after the cluster took a commit over
+              # from the pull host ("cluster: took over from ..."), the pull
+              # host stops posting on it, but a post it was already making can
+              # land after ours. So any Check whose newest Status is the pull
+              # host's and newer than the takeover gets this run's own result
+              # again, before argo-ci/all. Best effort: a failed read or post
+              # only leaves the pull host's there.
+              if [ -n "${DIRECT_ROUTE_LOGIN:-}" ] && both=$(ci_statuses "$REPO" "$SHA" "$me $DIRECT_ROUTE_LOGIN" 2>/dev/null); then
+                mine=$(statuses) || mine='[]'
+                printf '%s' "$both" | route_putback "$DIRECT_ROUTE_LOGIN" "$mine" \
+                  | while IFS= read -r r; do
+                      TARGET_URL=$(printf '%s' "$r" | jq -r '.target_url // ""') set_status "$REPO" "$SHA" \
+                        "$(printf '%s' "$r" | jq -r .state)" "$(printf '%s' "$r" | jq -r .context)" \
+                        "$(printf '%s' "$r" | jq -r '.description // ""')" \
+                        || echo "couldn't put back $(printf '%s' "$r" | jq -r .context) over the pull host's" >&2
+                    done
+              fi
+              s=$(statuses) || unreadable
+              sum=$(printf '%s' "$s" | sum_summary "$RUN" "$PARENT_URL" "$broke_msg")
+              all_state=$(printf '%s\n' "$sum" | sed -n 1p)
+              all_msg=$(printf '%s\n' "$sum" | sed -n 2p)
+              set_status "$REPO" "$SHA" "$all_state" argo-ci/all "$all_msg"
+              # Time to Feedback from the push, from the push time the poller
+              # labelled the run with (argo-ci/pushed-at, epoch seconds).
+              pushed=$(printf '%s' "${LABELS:-}" | jq -r 'try .["argo-ci/pushed-at"] // empty' 2>/dev/null) || pushed=
+              case "$pushed" in "" | *[!0-9]*) ;; *)
+                fed=$(date +%s)
+                echo $(( fed > pushed ? fed - pushed : 0 )) >/tmp/feedback-from-push
+                echo "$vm_run" >/tmp/feedback-vm
+                # Superseded only when the poller Stopped it for a newer push
+                # (argo-ci/stop-reason newer-commit), not for a closed PR, and
+                # not when every step finished before the Stop landed.
+                if [ "$stop_code" = newer_commit ] && [ "$RUN" != Succeeded ] && printf '%s' "$ANNOTATIONS" | jq -e 'type == "object" and .["argo-ci/stop-reason"] == "newer-commit"' >/dev/null 2>&1; then
+                  echo true >/tmp/feedback-superseded
+                fi
+                # Summary Status lag: from the newest finished Check Status
+                # (argo-ci/all and argo-ci/fast left out, as in statuses) to
+                # now. No time on any of them measures nothing.
+                last=$(printf '%s' "$s" | jq -r '[.[] | select(.state != "pending")
+                    | (.updated_at // .created_at // empty) | try fromdateiso8601 catch empty] | max // empty' 2>/dev/null) || last=
+                case "$last" in "" | *[!0-9]*) ;; *)
+                  echo $(( fed > last ? fed - last : 0 )) >/tmp/summary-lag ;;
+                esac ;;
+              esac
+              # The sum is final here (a run that handed its vm checks on has
+              # left above). A commit status
+              # wakes no one, so a thread that is waiting for CI finds out
+              # only by polling (28-29 Oct 2026: a green PR sat unreported
+              # for two hours). A PR comment does wake it, through the PR
+              # subscription. Best effort: it never fails the finish, and
+              # needs the App's Pull requests: write permission (an Install
+              # without it logs why and goes on).
+              case "$REF" in pull/[0-9]*) pr=${REF#pull/}; pr=${pr%%/*} ;; *) pr= ;; esac
+              case "$pr" in "" | *[!0-9]*) ;; *)
+                # Only the PR's current head: a superseded commit's run
+                # would only be noise. And once per commit and result: a
+                # retried finish must not comment twice, a re-run that ends
+                # differently must.
+                marker="<!-- argo-ci-finished:$SHA:$all_state -->"
+                pr_head=$(gh_api GET "/repos/$REPO/pulls/$pr" 2>/dev/null | jq -r '.head.sha // empty') || pr_head=
+                said=$(gh_pages "/repos/$REPO/issues/$pr/comments" . 2>/dev/null \
+                  | jq -rs --arg m "$marker" 'any(.[]; (.body // "") | startswith($m))') || said=
+                if [ "$pr_head" = "$SHA" ] && [ "$said" = false ]; then
+                  case "$all_state" in success) verdict="passed" ;; failure) verdict="failed" ;; *) verdict="CI broke" ;; esac
+                  gh_api POST "/repos/$REPO/issues/$pr/comments" "$(jq -nc \
+                    --arg b "$(printf '%s\nArgo CI %s on %s: %s\n\n%s' "$marker" "$verdict" "$(printf '%s' "$SHA" | cut -c1-7)" "$all_msg" "${TARGET_URL%%\?uid=*}")" \
+                    '{body: $b}')" >/dev/null \
+                    && echo "commented on $REPO#$pr: $all_state" \
+                    || echo "couldn't comment on $REPO#$pr (the App needs Pull requests: write); statuses are set" >&2
+                fi ;;
+              esac ;;
+            *)
+              echo "unknown action" >&2
+              exit 1 ;;
+          esac

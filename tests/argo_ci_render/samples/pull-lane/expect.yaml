@@ -1,0 +1,5 @@
+namespace: ci-pull
+workflows-namespace: argo
+argo-ui: https://argo.example.org
+image-prefix: docker.io/library/
+limits: {repo-ci: "2", vm: "1", vm-lane: "off", sandbox: "2", sandbox-lane: "off"}

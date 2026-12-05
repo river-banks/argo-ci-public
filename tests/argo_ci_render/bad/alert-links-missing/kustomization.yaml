@@ -1,0 +1,11 @@
+# Breaks alert-links: the runbook is words, neither a link nor a file here.
+resources:
+  - ../../../../engine
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        runbook: the Install's runbook

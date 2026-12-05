@@ -1,0 +1,229 @@
+# The CI performance loop (spec #356): the Install's Targets, and later the
+# weekly Performance Review. Words as in GLOSSARY.md.
+#
+# The Targets, from the Overlay's values (overlay-values.yaml). The Review
+# mounts this ConfigMap; the Performance dashboard draws the same numbers.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-performance-targets
+  namespace: $(CI_NAMESPACE)
+  labels:
+    app.kubernetes.io/part-of: argo-ci
+data:
+  plain-p95-seconds: "$(TARGET_PLAIN_P95)"
+  vm-p95-seconds: "$(TARGET_VM_P95)"
+  broken-share: "$(TARGET_BROKEN_SHARE)"
+  push-p50-seconds: "$(TARGET_PUSH_P50)"
+  push-p95-seconds: "$(TARGET_PUSH_P95)"
+---
+# The weekly Performance Review (GLOSSARY.md; ADR in the spec #356): every
+# Monday it reads the Install's Prometheus and the Config Repo's merged
+# `perf-tweak` pull requests, compares the week with the last and with the
+# Targets above, judges each Tweak, and opens one issue in the Config Repo
+# with a rollup file beside it. It only proposes: it opens no PRs, sets no
+# statuses and writes nothing but that issue and rollup (and, if given a
+# token, a Grafana annotation for each merged Tweak). job.sh is written to
+# be run again, so a retry in the same week opens no second issue.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-performance-review
+  namespace: $(CI_NAMESPACE)
+---
+# It may only report its own step result to Argo (the ci-step Role in
+# rbac.yaml), as the janitor's and rerun's ServiceAccounts do; no Kubernetes
+# object is read or written.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-step-performance-review
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-step
+subjects:
+  - kind: ServiceAccount
+    name: ci-performance-review
+    namespace: $(CI_NAMESPACE)
+---
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ci-performance-review
+  namespace: $(CI_NAMESPACE)
+spec:
+  # Mondays 07:00 UTC, after the weekend's runs are in.
+  schedules:
+    - "0 7 * * 1"
+  concurrencyPolicy: Forbid
+  # A controller that was down at 07:00 still starts it that day.
+  startingDeadlineSeconds: 86400
+  successfulJobsHistoryLimit: 4
+  failedJobsHistoryLimit: 4
+  workflowSpec:
+    entrypoint: review
+    serviceAccountName: ci-performance-review
+    activeDeadlineSeconds: 1800
+    ttlStrategy:
+      secondsAfterSuccess: 86400
+      # Failed and Error runs (Argo's secondsAfterFailure misses Error).
+      secondsAfterCompletion: 604800
+    podGC:
+      strategy: OnWorkflowSuccess
+    podMetadata:
+      labels:
+        app.kubernetes.io/part-of: argo-ci
+        # Lets the network policy open Prometheus to this pod alone
+        # (components/cilium/performance-egress.yaml).
+        argo-ci/performance-review: "true"
+        # The janitor deletes failed pods after 10 minutes unless they carry
+        # this; a failed weekly run keeps its log with the run (TTL 7 days)
+        # so the reason is still there on Monday afternoon. 23 Nov 2026: all
+        # three tries failed with exit 1 and no log survived.
+        argo-ci/keep-logs: "true"
+    securityContext:
+      seccompProfile:
+        type: RuntimeDefault
+    volumes:
+      - name: github-app
+        secret:
+          secretName: ci-github-app
+          defaultMode: 0400
+      - name: ci-scripts
+        configMap:
+          name: ci-scripts
+      - name: performance
+        configMap:
+          name: ci-performance
+      - name: performance-sections
+        configMap:
+          name: ci-performance-sections
+    arguments:
+      parameters:
+        - name: prometheus-url
+          value: "$(PROMETHEUS_URL)"
+        - name: config-repo
+          value: "$(CONFIG_REPO)"
+        - name: rollup-path
+          value: "$(ROLLUP_PATH)"
+        - name: ci-namespace
+          value: "$(CI_NAMESPACE)"
+        - name: install-name
+          value: "$(INSTALL_NAME)"
+        - name: grafana
+          value: "$(GRAFANA)"
+        - name: target-plain-p95-seconds
+          value: "$(TARGET_PLAIN_P95)"
+        - name: target-vm-p95-seconds
+          value: "$(TARGET_VM_P95)"
+        - name: target-broken-share
+          value: "$(TARGET_BROKEN_SHARE)"
+        - name: target-push-p50-seconds
+          value: "$(TARGET_PUSH_P50)"
+        - name: target-push-p95-seconds
+          value: "$(TARGET_PUSH_P95)"
+        - name: target-trust-due
+          value: "$(TARGET_TRUST_DUE)"
+        - name: target-speed-due
+          value: "$(TARGET_SPEED_DUE)"
+        - name: target-portable-due
+          value: "$(TARGET_PORTABLE_DUE)"
+        - name: target-second-install-due
+          value: "$(TARGET_SECOND_INSTALL_DUE)"
+        - name: judged-repo-pushes
+          value: "$(JUDGED_REPO_PUSHES)"
+        - name: flaky-list-cap
+          value: "$(FLAKY_LIST_CAP)"
+        - name: flaky-age-limit-days
+          value: "$(FLAKY_AGE_LIMIT_DAYS)"
+    templates:
+      # Every step is safe to repeat (job.sh), so a pod that dies, or a
+      # GitHub hiccup, is tried again instead of waiting a week.
+      - name: review
+        activeDeadlineSeconds: 900
+        retryStrategy:
+          limit: 2
+          retryPolicy: Always
+          backoff:
+            duration: 1m
+            factor: 2
+        priorityClassName: $(CONTROL_PRIORITY_CLASS)
+        script:
+          image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh]
+          env:
+            - name: PROMETHEUS_URL
+              value: "{{workflow.parameters.prometheus-url}}"
+            - name: CONFIG_REPO
+              value: "{{workflow.parameters.config-repo}}"
+            - name: ROLLUP_PATH
+              value: "{{workflow.parameters.rollup-path}}"
+            - name: CI_NAMESPACE
+              value: "{{workflow.parameters.ci-namespace}}"
+            - name: INSTALL_NAME
+              value: "{{workflow.parameters.install-name}}"
+            - name: GRAFANA
+              value: "{{workflow.parameters.grafana}}"
+            # Optional: a Grafana token that may write annotations. Without
+            # it the job still prints each merged Tweak's annotation.
+            - name: GRAFANA_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ci-grafana-annotations
+                  key: token
+                  optional: true
+            - name: TARGET_PLAIN_P95_SECONDS
+              value: "{{workflow.parameters.target-plain-p95-seconds}}"
+            - name: TARGET_VM_P95_SECONDS
+              value: "{{workflow.parameters.target-vm-p95-seconds}}"
+            - name: TARGET_BROKEN_SHARE
+              value: "{{workflow.parameters.target-broken-share}}"
+            - name: TARGET_PUSH_P50_SECONDS
+              value: "{{workflow.parameters.target-push-p50-seconds}}"
+            - name: TARGET_PUSH_P95_SECONDS
+              value: "{{workflow.parameters.target-push-p95-seconds}}"
+            # The goal's due dates and Review settings (spec #1243), for the
+            # Review's sections; empty reaches them as none.
+            - name: TARGET_TRUST_DUE
+              value: "{{workflow.parameters.target-trust-due}}"
+            - name: TARGET_SPEED_DUE
+              value: "{{workflow.parameters.target-speed-due}}"
+            - name: TARGET_PORTABLE_DUE
+              value: "{{workflow.parameters.target-portable-due}}"
+            - name: TARGET_SECOND_INSTALL_DUE
+              value: "{{workflow.parameters.target-second-install-due}}"
+            - name: JUDGED_REPO_PUSHES
+              value: "{{workflow.parameters.judged-repo-pushes}}"
+            - name: FLAKY_LIST_CAP
+              value: "{{workflow.parameters.flaky-list-cap}}"
+            - name: FLAKY_AGE_LIMIT_DAYS
+              value: "{{workflow.parameters.flaky-age-limit-days}}"
+            - name: SECTIONS_DIR
+              value: /performance-sections
+          volumeMounts:
+            - name: github-app
+              mountPath: /github-app
+              readOnly: true
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+            - name: performance
+              mountPath: /performance
+              readOnly: true
+            - name: performance-sections
+              mountPath: /performance-sections
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          source: |
+            set -eu
+            exec sh /performance/job.sh

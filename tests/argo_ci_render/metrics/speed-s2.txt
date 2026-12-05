@@ -1,0 +1,53 @@
+# Metric names the CI speed work adds (spec #817, stream zero #843), served by
+# the cluster poller and ci-report: stream S2 (CI speed 2, #823) and, after S1
+# and S2 merge, CI speed 3 (#836). Their names are fixed here so the poller,
+# ci-report, the board and the Performance Review can be built in parallel.
+# Each is an Argo custom metric: a template declares it without the
+# argo_workflows_ prefix (ci_time_to_notice_seconds) and the Workflows
+# controller serves it with it. Labels are bounded: repo, path, `install`
+# ($(INSTALL_NAME)), and the poller's own fixed sets (phase, code, state, each
+# listed below), never a PR, commit or Run name. When a stream serves one,
+# it moves its line to the file that lists that exporter's metrics
+# (outcomes.txt for a template's Argo metric), or deletes it if ci-watch.sh
+# declares it.
+#
+# Push time, for both histograms that start from it: GitHub's push event time
+# when the repo's events feed has it, else the head commit's committer time.
+# Each commit is counted once per path. Buckets for all three, in seconds:
+#   [15, 30, 60, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 7200]
+# Time to Feedback from the push also has 360 (CI speed 22, #939), so both
+# push targets (180 and 360 s) sit on a bucket edge.
+
+# Served since #823, and kept here: outcomes.txt lists only what repo-ci and
+# repo-ci-vm each declare (rules/outcome-labels.py), and these two are
+# declared on github-poller's start step and on ci-report's github template.
+#
+# Time to Notice (GLOSSARY.md): push time to the Install first recording the
+# commit. Labels repo, install, and path = poller (the cluster's github-poller).
+# pull-host-1's direct route reports its own as ci_agent_time_to_notice_seconds
+# (hosts.txt) with path = pull-host-1; the board reads both.
+argo_workflows_ci_time_to_notice_seconds
+# Time to Feedback from the push (GLOSSARY.md): push time to the Summary
+# Status (argo-ci/all) being set, whatever its result. Labels repo, install.
+# Beside, not instead of, argo_workflows_ci_time_to_feedback_seconds (one
+# Run's own, from its start; outcomes.txt).
+argo_workflows_ci_time_to_feedback_from_push_seconds
+# Summary Status lag (CI speed 3, #836, served by ci-report finish since
+# then): the last Check's Status being posted
+# to the Summary Status being set for that commit. Labels repo, install.
+argo_workflows_ci_summary_status_lag_seconds
+# Flaky seconds (CI speed 18, #834, served by ci-report report): how long
+# a Check attempt ran while the Check was on the flaky list, whatever its
+# result. Labels repo, check, lane, install.
+argo_workflows_ci_flaky_seconds
+# The poller's own split (#893), declared on github-poller's find step, one
+# sample per poll; labels install and the one named. Phase seconds by phase:
+# setup, prefetch, statuses, loop, not_offered, cleanup, write_back.
+argo_workflows_ci_poller_phase_seconds
+# The prefetch's cached GitHub reads by code: 200, 304 (an ETag hit, #838),
+# other.
+argo_workflows_ci_poller_github_requests_total
+# Repos in the last poll by state: watched, polled, zero_prs.
+argo_workflows_ci_poller_repos
+# Open PRs the last poll skipped as quiet (stale-pr-days, #838).
+argo_workflows_ci_poller_stale_prs

@@ -1,0 +1,55 @@
+# Another Install: every Overlay value set to something other than the
+# Engine's default and platform's, so a value that doesn't land shows.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+images:
+  - name: docker.io/library/alpine
+    newName: registry.example.org/mirror/library/alpine
+  - name: docker.io/library/docker
+    newName: registry.example.org/mirror/library/docker
+  - name: docker.io/library/registry
+    newName: registry.example.org/mirror/library/registry
+  - name: docker.io/library/buildpack-deps
+    newName: registry.example.org/mirror/library/buildpack-deps
+  - name: docker.io/library/argo-ci-reconciler
+    newName: registry.example.org/mirror/library/argo-ci-reconciler
+  - name: docker.io/library/argo-ci-base
+    newName: registry.example.org/mirror/library/argo-ci-base
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        namespace: ci
+        argo-ui: https://argo.example.org
+        workflows-namespace: workflows
+        workflows-controller: workflows-controller
+        install-name: example
+        fast-paths: octo-org/octo-repo:ci/
+        alert-integration: email
+        publish-registry: images.example.org
+        publish-secret: example-push
+        control-priority-class: example-control
+        target-plain-p95-seconds: "180"
+        target-vm-p95-seconds: "2400"
+        target-broken-share: "0.02"
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: ci-limits
+        namespace: $(CI_NAMESPACE)
+      data:
+        repo-ci: "4"
+        vm: "3"
+        vm-lane: "on"
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.lint.sh=checks/octo-org.octo-repo/lint.sh

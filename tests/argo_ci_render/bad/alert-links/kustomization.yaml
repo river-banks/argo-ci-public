@@ -1,0 +1,8 @@
+# Breaks alert-links: an Engine alert loses its runbook link.
+resources:
+  - ../../../../engine
+patches:
+  - target: {kind: PrometheusRule, name: argo-ci}
+    patch: |
+      - op: remove
+        path: /spec/groups/0/rules/0/annotations/runbook_url

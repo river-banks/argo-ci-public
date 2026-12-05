@@ -1,0 +1,9 @@
+# Breaks sandbox-checks: a Sandbox Check's Service image has a tag but no digest.
+resources:
+  - ../../../../engine
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.api.sh=checks/api.sh

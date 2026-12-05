@@ -1,0 +1,9 @@
+# Kyverno's exception for the VM Lane's privileged pods. For a cluster that
+# runs Kyverno's disallow-privileged-containers policy; turn it on together
+# with components/vm-lane, whose RuntimeClass it names.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - kyverno-exception.yaml
+configurations:
+  - kustomizeconfig.yaml

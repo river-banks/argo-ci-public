@@ -1,0 +1,47 @@
+# The shape of a Pull Lane Job (docs/pull-lane.md). Whatever submits one
+# creates a Workflow that refers to this template and carries:
+#   label       ci-pull-agent/lane: <lane>     the Agent's lane, which picks
+#                                              which hosts may claim it
+#   annotation  ci-pull-agent/job: <json>      {"image", "command", "env"}
+# The Agent finds Running Workflows with its lane label that wait at `claim`,
+# completes that step (output `agent`: who took it) and runs the Job; it then
+# completes `report` (output `result`: base64url JSON {exit_code, error,
+# log}). Argo serialises the two `set` calls on the Workflow object, so when
+# two Agents race only one claim succeeds. Nothing here holds a run slot or
+# a VM: both steps are suspends, so the Workflow has no pod.
+# Once claimed, the router labels the Job ci-pull-agent/claimed=true, and the
+# Agents' list leaves such Jobs out.
+# An unclaimed Job is not left to wait forever: the deadline ends it.
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: pull-job
+  namespace: $(CI_NAMESPACE)
+  labels:
+    app.kubernetes.io/part-of: argo-ci
+spec:
+  entrypoint: job
+  activeDeadlineSeconds: 7200
+  ttlStrategy:
+    secondsAfterCompletion: 3600
+  templates:
+    - name: job
+      steps:
+        - - name: claim
+            template: claim
+        - - name: report
+            template: report
+    - name: claim
+      suspend: {}
+      outputs:
+        parameters:
+          - name: agent
+            valueFrom:
+              supplied: {}
+    - name: report
+      suspend: {}
+      outputs:
+        parameters:
+          - name: result
+            valueFrom:
+              supplied: {}

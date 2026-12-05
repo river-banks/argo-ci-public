@@ -1,0 +1,45 @@
+# ci-router: the pod that sends one Check to a Pull Lane host and waits for
+# its result (router.yaml). It makes and removes pull-job Workflows in this
+# namespace, marks one claimed (a label), and lists Workflows (it asks only
+# for the metadata of its lane's claimed Jobs, but RBAC can't hold list to
+# that: the token can list every Workflow here, as get could already read
+# any it could name) to tell a busy Agent from a gone one (#1271), and
+# nothing else: no Secret, no pod, no other object. The
+# guard in router-admission.yaml keeps each Workflow it makes to a plain
+# pull-job, and each change it makes to adding the ci-pull-agent/claimed
+# label. It reports its own step to Argo
+# (workflowtaskresults). The pod also holds the CI App key (to mint the
+# Check's one-time download link), so it runs no code from a PR: only the
+# Check's file as it is on main.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-router
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-router
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["create", "get", "list", "patch", "delete"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtaskresults"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-router
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-router
+subjects:
+  - kind: ServiceAccount
+    name: ci-router
+    namespace: $(CI_NAMESPACE)

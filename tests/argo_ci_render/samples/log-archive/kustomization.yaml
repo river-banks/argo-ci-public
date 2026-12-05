@@ -1,0 +1,28 @@
+# An Install that names an artifact store for full Check logs, with both
+# Lanes: a plain and a VM Check. The store is a key of Argo's own ConfigMap
+# artifact-repositories, here an S3 bucket the Overlay adds itself.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+  - artifact-repositories.yaml
+components:
+  - ../../../../engine/components/vm-lane
+  - ../../../../engine/components/log-archive
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-runtime-class: microvm
+        log-store: ci-logs
+        log-url: https://ci-logs.s3.example.org
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.lint.sh=checks/octo-org.octo-repo/lint.sh
+      - octo-org.octo-repo.e2e.sh=checks/octo-org.octo-repo/e2e.sh

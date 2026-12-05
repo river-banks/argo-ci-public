@@ -1,0 +1,6 @@
+namespace: ci-vm
+workflows-namespace: argo
+argo-ui: https://argo.example.org
+vm-runtime-class: microvm
+# The VM Lane component turns the switch on.
+limits: {repo-ci: "2", vm: "1", vm-lane: "on"}

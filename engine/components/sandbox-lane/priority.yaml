@@ -1,0 +1,23 @@
+# Sandbox pods give way to everything else on a node they share. On a node
+# that is also a VM node (17-18 Oct 2026) the Sandbox Lane's
+# many small pods kept using the CPU a VM Check's pod (650m) needed, so
+# that pod sat Unschedulable for hours, holding the VM Lane's one slot.
+# The scheduler tries higher priorities first and, when a pod can't fit,
+# evicts lower-priority pods that are in the way: with this class a VM
+# pod (default priority) takes its place from Sandbox pods, and ordinary
+# pods (the same default priority) are never evicted for it. Any pending
+# pod above this class that may preempt can evict Sandbox pods, not only
+# a VM Check's. An evicted Sandbox Check runs again (sandbox-check's
+# retry, limit 3). This class never preempts others.
+#
+# A PriorityClass's value can't be changed in place: to change it, delete
+# and recreate the class (or sync it with Replace=true). Pods already
+# queued or running keep the priority they were created with.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: argo-ci-sandbox
+value: -100
+globalDefault: false
+preemptionPolicy: Never
+description: Argo CI Sandbox Lane pods; pods above it that may preempt can take their node's room.

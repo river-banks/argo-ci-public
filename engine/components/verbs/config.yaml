@@ -1,0 +1,23 @@
+# What the verbs may touch. An Overlay patches the data. The poller checks a
+# comment's arguments against it, and each verb's pod checks them again.
+# One entry a line; empty means the verb refuses everything.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-verbs-config
+  namespace: $(CI_NAMESPACE)
+data:
+  # <namespace>/<deployment> that `restart` may roll. The Overlay's Roles
+  # (resourceNames) must name the same Deployments.
+  restart-apps: ""
+  # Namespaces that `get` and `logs` may read.
+  read-namespaces: ""
+  # Helm releases `diff` and `apply` may touch, a line each:
+  #   <release> <namespace> <chart-repo-url> <chart> <version> <values file(s) in helm-source-repo, comma separated>
+  # Must match helmfile/helmfile.yaml; no values file may be SOPS or .gotmpl.
+  # The repo (owner/name) the chart values are read from, at main or a commit on it.
+  helm-source-repo: ""
+  helm-releases: ""
+  # The tap service's callers' address (ADR 0026 in the pilot repo), e.g.
+  # http://tap.tap:3003. Empty means `apply` refuses everything.
+  tap-url: ""

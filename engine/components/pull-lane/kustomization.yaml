@@ -1,0 +1,27 @@
+# The Pull Lane: Jobs that a Pull Agent on a host outside the cluster claims
+# and runs, instead of a pod (docs/pull-lane.md). An Overlay turns it on by
+# listing this folder under `components:`. It brings, together:
+#   - WorkflowTemplate pull-job, the shape of a Job: two suspend steps,
+#     `claim` and `report`, that the Agent completes through Argo's API;
+#   - ServiceAccount pull-agent with a Role that can only list, read and
+#     update Workflows in this namespace, and the token Secret the Agent
+#     reads (no other object, no create, no delete);
+#   - the guard (admission.yaml): that token may only complete the claim
+#     and report steps of a pull-job Workflow, not touch a repo-ci run.
+#   - the router (router.yaml): a template repo-ci-vm calls for a sandbox
+#     Check marked `# argo-ci run-on: <lane>`, with its own ServiceAccount
+#     ci-router (router-rbac.yaml) and guard (router-admission.yaml): it may
+#     make and delete a pull-job Workflow and nothing else.
+# A Job runs nothing in the cluster: a pull-job Workflow has no pod. Only the
+# router's pod does, when a Check is routed.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - pull-job.yaml
+  - pull-agent-rbac.yaml
+  - admission.yaml
+  - router.yaml
+  - router-rbac.yaml
+  - router-admission.yaml
+configurations:
+  - kustomizeconfig.yaml

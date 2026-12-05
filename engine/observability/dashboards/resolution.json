@@ -1,0 +1,82 @@
+{
+  "uid": "argo-ci-resolution",
+  "title": "Argo CI: Resolution",
+  "description": "How do failures get fixed? Red Streaks now, Time to Recover per week, what automatic retries and rerun comments achieved, and Runs the janitor stopped (#295).",
+  "tags": [
+    "argo-ci"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-30d",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "namespace",
+        "label": "Install namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+          "refId": "namespace"
+        },
+        "definition": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+        "refresh": 1,
+        "current": {
+          "text": "$(CI_NAMESPACE)",
+          "value": "$(CI_NAMESPACE)"
+        },
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "Coming next",
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "How do failures get fixed? Red Streaks now, Time to Recover per week, what automatic retries and rerun comments achieved, and Runs the janitor stopped (#295)."
+      }
+    }
+  ],
+  "links": [
+    {
+      "title": "Argo UI: this Install's Runs",
+      "type": "link",
+      "url": "$(ARGO_UI)/workflows/${namespace}",
+      "targetBlank": true
+    },
+    {
+      "title": "Argo CI",
+      "type": "dashboards",
+      "tags": [
+        "argo-ci"
+      ],
+      "asDropdown": false,
+      "keepTime": true,
+      "includeVars": true
+    }
+  ]
+}

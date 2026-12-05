@@ -1,0 +1,1931 @@
+{
+  "uid": "argo-ci-now",
+  "title": "Argo CI: Now",
+  "description": "What the Install is doing now: the Backlog, the Wait, slots and locks, and anything stuck (#199, #201).",
+  "tags": [
+    "argo-ci"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "namespace",
+        "label": "Install namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+          "refId": "namespace"
+        },
+        "definition": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+        "refresh": 1,
+        "current": {
+          "text": "$(CI_NAMESPACE)",
+          "value": "$(CI_NAMESPACE)"
+        },
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "row",
+      "title": "Now",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "type": "table",
+      "title": "Argo CI alerts firing",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "None firing"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "ALERTS{alertstate=\"firing\",component=\"argo-ci\",namespace=~\"$namespace|\"}",
+          "legendFormat": "",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "description": "Argo CI's alerts firing now. The runbook says what each one means.",
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true,
+              "alertstate": true,
+              "component": true
+            },
+            "indexByName": {
+              "alertname": 0,
+              "severity": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "ci-watch last read",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 4,
+        "x": 12,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 180
+              },
+              {
+                "color": "red",
+                "value": 600
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "ci-watch not scraped"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "time() - max(argo_ci_watch_updated_timestamp_seconds{namespace=\"$namespace\"})",
+          "legendFormat": ""
+        }
+      ],
+      "description": "How long since ci-watch last read the cluster. The Backlog, Wait, slot, lock and CronWorkflow panels come from ci-watch, so they go stale with it.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Backlog",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 4,
+        "x": 16,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 15
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_runs{namespace=\"$namespace\",phase=\"Pending\"} - argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Pending\"}",
+          "legendFormat": "Runs"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Pending\"}",
+          "legendFormat": "VM Runs"
+        }
+      ],
+      "description": "Runs waiting for a run slot, and VM Runs waiting for a VM.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Wait per Lane",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 4,
+        "x": 20,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 14400
+              },
+              {
+                "color": "red",
+                "value": 28800
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_oldest_pending_seconds{namespace=\"$namespace\"}",
+          "legendFormat": "Plain Lane"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "argo_ci_oldest_vm_pending_seconds{namespace=\"$namespace\"}",
+          "legendFormat": "VM Lane"
+        }
+      ],
+      "description": "How long the oldest Run waiting for a slot (Plain Lane) and the oldest VM Run waiting for a VM (VM Lane) have waited. Alerts fire at 4 hours for a slot and 1 hour for a VM.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "type": "row",
+      "title": "Backlog and Wait",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Backlog",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_runs{namespace=\"$namespace\",phase=\"Pending\"} - argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Pending\"}",
+          "legendFormat": "Runs waiting for a slot"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Pending\"}",
+          "legendFormat": "VM Runs waiting for a VM"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Wait per Lane",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_oldest_pending_seconds{namespace=\"$namespace\"}",
+          "legendFormat": "Plain Lane"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "argo_ci_oldest_vm_pending_seconds{namespace=\"$namespace\"}",
+          "legendFormat": "VM Lane"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Slot timeline",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 17
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Plain Lane: slot time used by Check (completed attempts)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 18
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No Plain Lane Checks finished in this range",
+          "custom": {
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "fillOpacity": 40
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (check) ((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",lane=\"plain\"}[1h]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",lane=\"plain\"} offset 1h) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",lane=\"plain\"}[1h]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",lane=\"plain\"} offset 1h))",
+          "legendFormat": "{{check}}"
+        }
+      ],
+      "description": "Seconds of run-slot time used by each Check's attempts that ended in each hour, stacked. This is time used, in seconds per hour, counted when each attempt ends. It is not a count of slots held and does not match the limits: a long Check shows as a spike when it finishes. Only attempts that finished are counted."
+    },
+    {
+      "type": "timeseries",
+      "title": "VM Lane: slot time used by Check (completed attempts)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 18
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No VM Lane Checks finished in this range",
+          "custom": {
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "fillOpacity": 40
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (check) ((increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",lane=\"vm\"}[1h]) and argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",lane=\"vm\"} offset 1h) or (max_over_time(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",lane=\"vm\"}[1h]) unless argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",lane=\"vm\"} offset 1h))",
+          "legendFormat": "{{check}}"
+        }
+      ],
+      "description": "Seconds of VM time used by each VM Lane Check's attempts that ended in each hour, stacked. Sandbox Checks are not included: they emit no duration metric. This is time used, in seconds per hour, counted when each attempt ends. It is not a count of slots held and does not match the limits: a long Check shows as a spike when it finishes. Only attempts that finished are counted."
+    },
+    {
+      "type": "row",
+      "title": "Slots and locks",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 26
+      },
+      "panels": []
+    },
+    {
+      "type": "bargauge",
+      "title": "Locks in use",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 27
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "(argo_ci_runs{namespace=\"$namespace\",phase=\"Running\"} - argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Running\"}) / ignoring (phase, key) argo_ci_limit{namespace=\"$namespace\",key=\"repo-ci\"}",
+          "legendFormat": "Run slots"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Running\"} / ignoring (phase, key) argo_ci_limit{namespace=\"$namespace\",key=\"vm\"}",
+          "legendFormat": "VMs"
+        }
+      ],
+      "description": "Runs holding a run slot, and VM Runs holding a VM, against their limits in ci-limits. Full is normal while there is a Backlog.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "gradient"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Locks held and their limits",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 6,
+        "y": 27
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_runs{namespace=\"$namespace\",phase=\"Running\"} - argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Running\"}",
+          "legendFormat": "Run slots held"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "argo_ci_limit{namespace=\"$namespace\",key=\"repo-ci\"}",
+          "legendFormat": "Run slot limit"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "C",
+          "expr": "argo_ci_vm_runs{namespace=\"$namespace\",phase=\"Running\"}",
+          "legendFormat": "VMs held"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "D",
+          "expr": "argo_ci_limit{namespace=\"$namespace\",key=\"vm\"}",
+          "legendFormat": "VM limit"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Idle slots",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 5,
+        "x": 14,
+        "y": 27
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Longest without a pod"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 600
+                    },
+                    {
+                      "color": "red",
+                      "value": 3600
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_idle_runs{namespace=\"$namespace\"}",
+          "legendFormat": "Holding a slot, no pod"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "argo_ci_longest_idle_seconds{namespace=\"$namespace\"}",
+          "legendFormat": "Longest without a pod"
+        }
+      ],
+      "description": "Runs holding a slot with no pod running or starting. An hour without one fires ArgoCISlotIdle.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "value_and_name",
+        "orientation": "horizontal"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Longest-held slot",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 5,
+        "x": 19,
+        "y": 27
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 3600
+              },
+              {
+                "color": "red",
+                "value": 10800
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_longest_held_seconds{namespace=\"$namespace\"}",
+          "legendFormat": ""
+        }
+      ],
+      "description": "The longest any running Run or VM Run has held its lock. Three hours fires ArgoCIRunLong.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "value"
+      }
+    },
+    {
+      "type": "row",
+      "title": "Poller, janitor and other CronWorkflows",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 35
+      },
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "title": "Since each CronWorkflow last started",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 0,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1800
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "time() - argo_ci_cron_last_scheduled_timestamp_seconds{namespace=\"$namespace\"}",
+          "legendFormat": "{{cron}}"
+        }
+      ],
+      "description": "Three of its usual gaps without a start (at least half an hour) fires ArgoCICronNotRunning (unless suspended).",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "CronWorkflow failures, last hour",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 8,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "increase(argo_ci_cron_failed_total{namespace=\"$namespace\"}[1h])",
+          "legendFormat": "{{cron}}"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Suspended",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 14,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "no"
+                },
+                "1": {
+                  "text": "suspended"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_cron_suspended{namespace=\"$namespace\"}",
+          "legendFormat": "{{cron}}"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Pods killed for memory, last hour",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 18,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "label_replace(argo_ci_oomkilled_pods{namespace=\"$namespace\"}, \"cron\", \"Checks\", \"cron\", \"\") or on() label_replace(vector(0), \"cron\", \"none\", \"\", \"\")",
+          "legendFormat": "{{cron}}"
+        }
+      ],
+      "description": "Pods OOM-killed in the last hour, by the CronWorkflow that made them; Checks counts CI runs, where it is usually the Check's own code.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "type": "row",
+      "title": "VM nodes and quota",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "VM nodes: CPU",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 43
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No VM pods seen in the last day"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "(1 - avg by (node) (rate(node_cpu_seconds_total{mode=\"idle\"}[$__rate_interval]) * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info{created_by_kind=\"DaemonSet\",node!=\"\"}))) * on (node) group_left () max by (node) (max_over_time(kube_pod_info{namespace=\"$namespace\",node!=\"\"}[1d]) * on (namespace, pod) group_left () max by (namespace, pod) (max_over_time(kube_pod_labels{namespace=\"$namespace\",label_argo_ci_vm=\"true\"}[1d])))",
+          "legendFormat": "{{node}}"
+        }
+      ],
+      "description": "Each node a VM Lane pod (label argo-ci/vm) ran on in the last day, found from kube-state-metrics, so a new VM node shows up by itself. Empty if no VM Check ran today, or if kube-state-metrics doesn't export the pod label argo-ci/vm (its --metric-labels-allowlist needs pods=[argo-ci/vm])."
+    },
+    {
+      "type": "timeseries",
+      "title": "VM nodes: memory used",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 43
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No VM pods seen in the last day"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "(1 - sum by (node) (node_memory_MemAvailable_bytes * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info{created_by_kind=\"DaemonSet\",node!=\"\"})) / sum by (node) (node_memory_MemTotal_bytes * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info{created_by_kind=\"DaemonSet\",node!=\"\"}))) * on (node) group_left () max by (node) (max_over_time(kube_pod_info{namespace=\"$namespace\",node!=\"\"}[1d]) * on (namespace, pod) group_left () max by (namespace, pod) (max_over_time(kube_pod_labels{namespace=\"$namespace\",label_argo_ci_vm=\"true\"}[1d])))",
+          "legendFormat": "{{node}}"
+        }
+      ],
+      "description": "Each node a VM Lane pod (label argo-ci/vm) ran on in the last day, found from kube-state-metrics, so a new VM node shows up by itself. Empty if no VM Check ran today, or if kube-state-metrics doesn't export the pod label argo-ci/vm (its --metric-labels-allowlist needs pods=[argo-ci/vm])."
+    },
+    {
+      "type": "timeseries",
+      "title": "VM nodes: load",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 43
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No VM pods seen in the last day"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "(max by (node) (node_load1 * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info{created_by_kind=\"DaemonSet\",node!=\"\"}))) * on (node) group_left () max by (node) (max_over_time(kube_pod_info{namespace=\"$namespace\",node!=\"\"}[1d]) * on (namespace, pod) group_left () max by (namespace, pod) (max_over_time(kube_pod_labels{namespace=\"$namespace\",label_argo_ci_vm=\"true\"}[1d])))",
+          "legendFormat": "{{node}} 1m"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "(max by (node) (node_load5 * on (namespace, pod) group_left (node) max by (namespace, pod, node) (kube_pod_info{created_by_kind=\"DaemonSet\",node!=\"\"}))) * on (node) group_left () max by (node) (max_over_time(kube_pod_info{namespace=\"$namespace\",node!=\"\"}[1d]) * on (namespace, pod) group_left () max by (namespace, pod) (max_over_time(kube_pod_labels{namespace=\"$namespace\",label_argo_ci_vm=\"true\"}[1d])))",
+          "legendFormat": "{{node}} 5m"
+        }
+      ],
+      "description": "Each node a VM Lane pod (label argo-ci/vm) ran on in the last day, found from kube-state-metrics, so a new VM node shows up by itself. Empty if no VM Check ran today, or if kube-state-metrics doesn't export the pod label argo-ci/vm (its --metric-labels-allowlist needs pods=[argo-ci/vm])."
+    },
+    {
+      "type": "timeseries",
+      "title": "VM nodes: VM pods running",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 43
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "min": 0,
+          "noValue": "No VM pods seen in the last day",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "(sum by (node) (max by (namespace, pod, node) (kube_pod_info{namespace=\"$namespace\",node!=\"\"}) * on (namespace, pod) group_left () max by (namespace, pod) (kube_pod_labels{namespace=\"$namespace\",label_argo_ci_vm=\"true\"}) * on (namespace, pod) group_left () max by (namespace, pod) (kube_pod_status_phase{namespace=\"$namespace\",phase=\"Running\"}))) or (max by (node) (max_over_time(kube_pod_info{namespace=\"$namespace\",node!=\"\"}[1d]) * on (namespace, pod) group_left () max by (namespace, pod) (max_over_time(kube_pod_labels{namespace=\"$namespace\",label_argo_ci_vm=\"true\"}[1d]))) * 0)",
+          "legendFormat": "{{node}}"
+        }
+      ],
+      "description": "Each node a VM Lane pod (label argo-ci/vm) ran on in the last day, found from kube-state-metrics, so a new VM node shows up by itself. Empty if no VM Check ran today, or if kube-state-metrics doesn't export the pod label argo-ci/vm (its --metric-labels-allowlist needs pods=[argo-ci/vm])."
+    },
+    {
+      "type": "bargauge",
+      "title": "Quota: pods and volumes, used of hard",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 0,
+        "y": 51
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.75
+              },
+              {
+                "color": "red",
+                "value": 0.9
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "max by (resource) (kube_resourcequota{namespace=\"$namespace\",resource=~\"pods|persistentvolumeclaims\",type=\"used\"}) / max by (resource) (kube_resourcequota{namespace=\"$namespace\",resource=~\"pods|persistentvolumeclaims\",type=\"hard\"})",
+          "legendFormat": "{{resource}}"
+        }
+      ],
+      "description": "The CI namespace's ResourceQuota for pods and PVCs. Over 90% for 15 minutes fires ArgoCIQuotaNearlyFull.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "gradient"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Quota: pods and volumes",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 16,
+        "x": 8,
+        "y": 51
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "max by (resource, type) (kube_resourcequota{namespace=\"$namespace\",resource=~\"pods|persistentvolumeclaims\"})",
+          "legendFormat": "{{resource}} {{type}}"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Workflows controller",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 57
+      },
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "title": "Controller leading",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 4,
+        "x": 0,
+        "y": 58
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "No metrics: the controller isn't scraped",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "standby only",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "leading",
+                  "color": "green"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "max(argo_workflows_is_leader{namespace=\"$namespace\"})",
+          "legendFormat": ""
+        }
+      ],
+      "description": "1 when a Workflows controller is the leader. Only the leader runs Workflows and serves metrics.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Controller work waiting",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 4,
+        "y": 58
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No metrics: the controller isn't scraped"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_workflows_queue_depth_gauge{namespace=\"$namespace\"}",
+          "legendFormat": "{{queue_name}}"
+        }
+      ],
+      "description": "Items in each of the controller's work queues (queue_depth_gauge). If workflow_queue grows, the controller isn't keeping up and no Run moves."
+    },
+    {
+      "type": "timeseries",
+      "title": "Controller: longest item in progress",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 12,
+        "y": 58
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No metrics: the controller isn't scraped"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_workflows_queue_longest_running{namespace=\"$namespace\"}",
+          "legendFormat": "{{queue_name}}"
+        }
+      ],
+      "description": "How long each work queue's longest-running item has been processed."
+    },
+    {
+      "type": "stat",
+      "title": "Controller errors, last hour",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 18,
+        "y": 58
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (cause) (increase(argo_workflows_error_count{namespace=\"$namespace\"}[1h]))",
+          "legendFormat": "{{cause}}"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Workflows by phase (controller)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 65
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No metrics: the controller isn't scraped"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (status) (argo_workflows_gauge{namespace=\"$namespace\",status=~\"Pending|Running\"})",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "description": "Unfinished Workflows (Pending and Running) the Workflows controller holds, every kind: Runs, VM Runs, CronWorkflow runs and their helpers (argo_workflows_gauge). The series has no label for the Workflow's namespace, so this counts every namespace the controller watches, not only this Install's. Not comparable with ci-watch's count, which is Runs only."
+    },
+    {
+      "type": "timeseries",
+      "title": "Runs by phase (ci-watch)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 65
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "argo_ci_runs{namespace=\"$namespace\"}",
+          "legendFormat": "{{phase}}"
+        }
+      ],
+      "description": "Unfinished Runs by phase as ci-watch counts them: repo-ci and repo-ci-vm Runs only, VM Runs included. CronWorkflow runs are not in it."
+    },
+    {
+      "type": "row",
+      "title": "Why pods are Pending",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 73
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Pending pods now, by reason",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 74
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No pods Pending"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "count(kube_pod_status_phase{namespace=\"$namespace\",phase=\"Pending\"} == 1 and on (namespace, pod) kube_pod_status_scheduled{namespace=\"$namespace\",condition=\"false\"} == 1) or vector(0)",
+          "legendFormat": "No node fits yet"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "count by (reason) (max by (namespace, pod, reason) (kube_pod_container_status_waiting_reason{namespace=\"$namespace\"} == 1) * on (namespace, pod) group_left () (kube_pod_status_phase{namespace=\"$namespace\",phase=\"Pending\"} == 1))",
+          "legendFormat": "{{reason}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "C",
+          "expr": "sum(kube_pod_status_phase{namespace=\"$namespace\",phase=\"Pending\"}) or vector(0)",
+          "legendFormat": "Pending in all"
+        }
+      ],
+      "description": "Pods in the CI namespace that are Pending. No node fits yet: the scheduler hasn't placed the pod (no node has the CPU or memory, or a VM pod's one-VM-per-node rule). The other series count Pending pods by what a container is waiting on, such as ContainerCreating or ImagePullBackOff, once per pod and reason."
+    },
+    {
+      "type": "bargauge",
+      "title": "Pods that started Pending, by reason, in this range",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 74
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "decimals": 0,
+          "min": 0,
+          "noValue": "None"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (reason) (increase(argo_workflows_pod_pending_count{namespace=\"$namespace\"}[$__range]))",
+          "legendFormat": "{{reason}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "gradient"
+      },
+      "description": "Pods the Workflows controller saw start Pending, by the reason Kubernetes gave (argo_workflows_pod_pending_count): for example Unschedulable when no node fits. A pod the namespace's ResourceQuota refuses is never created, so it shows in Quota: pods and volumes above, not here. The controller's series carry no label for the pod's own namespace, so this counts every namespace the controller watches, not only this Install's."
+    }
+  ],
+  "links": [
+    {
+      "title": "Argo UI",
+      "type": "link",
+      "url": "$(ARGO_UI)/workflows/${namespace}",
+      "targetBlank": true
+    },
+    {
+      "title": "Argo CI",
+      "type": "dashboards",
+      "tags": [
+        "argo-ci"
+      ],
+      "asDropdown": false,
+      "keepTime": true,
+      "includeVars": true
+    }
+  ]
+}

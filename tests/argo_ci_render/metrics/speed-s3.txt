@@ -1,0 +1,7 @@
+# Metric names the CI speed work adds (spec #817, stream zero #843) that a
+# pull-agent host pushes to the Intake (ADR 0015) and the board reads by name:
+# stream S3 (CI speed 11, #839), served by owner/ci-pull-agent. When the
+# Agent serves one, its line moves to hosts.txt.
+#
+# ci_agent_time_to_notice_seconds moved to hosts.txt when ci-pull-agent
+# b0f875f6a2b8 (#54) started serving it. None are left here.

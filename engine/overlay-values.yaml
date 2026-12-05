@@ -1,0 +1,283 @@
+# The values an Overlay sets, with the Engine's defaults (README.md,
+# "Overlay contract"). An Overlay patches this ConfigMap, and kustomize puts
+# each value wherever the Engine's files say $(NAME) (vars in
+# kustomization.yaml). The ConfigMap itself is never applied (local-config).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argo-ci-overlay
+  annotations:
+    config.kubernetes.io/local-config: "true"
+data:
+  # $(CI_NAMESPACE): the namespace Argo CI runs in. Set it here, not with
+  # kustomize's namespace: field, which would also move the janitor's Role
+  # out of the Argo Workflows namespace.
+  namespace: argo-ci
+  # $(ARGO_UI): the Argo UI's base link, with no trailing slash. Each Status
+  # links to its run at <argo-ui>/workflows/<namespace>/<run>. The default
+  # is `argo server` on a port-forward.
+  argo-ui: http://localhost:2746
+  # $(GRAFANA): Grafana's base link, with no trailing slash. Each alert in
+  # observability/rules/ links to its dashboard at <grafana>/d/<uid>
+  # (dashboard_url). The default is Grafana on a port-forward.
+  grafana: http://localhost:3000
+  # $(WORKFLOWS_NAMESPACE) and $(WORKFLOWS_CONTROLLER): where Argo Workflows
+  # itself runs. ci-janitor also clears dead runs there, and restarts that
+  # Deployment (the workflow controller) when its lock is wedged. The
+  # defaults are those of Argo Workflows' own install manifests.
+  workflows-namespace: argo
+  workflows-controller: workflow-controller
+  # $(INSTALL_NAME): the Install's name in Status texts ("Waiting to run in
+  # <install-name>").
+  install-name: argo-ci
+  # $(RUNBOOK) and $(CONFIG_PATH): where the alerts in observability/rules/
+  # send an operator: a link to the Install's runbook, and the folder in the
+  # Config Repo that holds its Overlay. Each alert's runbook_url is
+  # <runbook>#<alert name in lower case>, so the runbook has a heading
+  # "### <alert name>" for each. The default is a placeholder link
+  # (.invalid never resolves): an Install sets its own.
+  runbook: https://runbook.invalid/argo-ci
+  config-path: the Overlay
+  # $(ALERT_INTEGRATION): which of Alertmanager's integrations (receiver
+  # types, its integration label: webhook, email, slack, ...) carry the
+  # Install's alerts, as a regex. ArgoCIAlertDeliveryFailing fires when
+  # their sends fail. The default watches them all.
+  alert-integration: .+
+  # $(FAST_PATHS): CI's own paths, owner/name:path-prefix words split by
+  # spaces. A PR that changes one is Urgent, ahead of every other run
+  # (run_priority in scripts.yaml). The repos named are CI's own: their
+  # default branch is CI Main, and only on them does a PR labelled
+  # ci-priority start at the Urgent number (elsewhere 5). Empty: every
+  # watched repo counts as CI's own, and only a labelled PR is Urgent.
+  fast-paths: ""
+  # $(IMAGE_MIRROR): where a Sandbox Check's image and its Services' images
+  # are pulled from: "from=to" prefixes split by spaces; the first that
+  # matches is swapped. Docker Hub's short names (postgres:16.4@...) are made
+  # whole first (docker.io/library/postgres:16.4@...). The Engine's own
+  # images take the Overlay's kustomize images: instead. Empty: as written.
+  image-mirror: ""
+  # $(PUBLISH_REGISTRY) and $(PUBLISH_SECRET): where a vm check that makes
+  # images (its publish header) has them pushed, a registry host, and the
+  # Docker config Secret (key .dockerconfigjson) in the namespace that may
+  # push there (repo-ci-vm.yaml, publish). The Overlay makes that Secret.
+  # Empty registry: such a check fails "no publish-registry set".
+  publish-registry: ""
+  publish-secret: ci-publish-push
+  # $(VM_REGISTRY_MIRROR): the registry mirror dockerd in a VM Check's pod
+  # pulls Docker Hub images through (its --registry-mirror), as a URL. A
+  # pull-through cache on the VM node, fed by the Install's registry, makes
+  # a Check's first pull local (#403): measure it with the pod's phase times
+  # (docker, check) before claiming a saving. The default is the public
+  # mirror the Engine used before. Never empty: dockerd rejects
+  # `--registry-mirror=` (the render test fails an empty value).
+  vm-registry-mirror: https://mirror.gcr.io
+  # $(PROMETHEUS_URL): Prometheus' base link, no trailing slash (for example
+  # http://prometheus.monitoring.svc:9090). ci-janitor reads the vm checks'
+  # typical time from it to decide whether an Urgent run may stop a Normal
+  # run holding a VM (janitor.sh rule 4); with a link, a holder with no
+  # history or under 5 minutes left keeps its VM. Empty: any Normal holder
+  # can be stopped, as before.
+  prometheus-url: ""
+  # $(RECONCILER_INTERVAL), $(WATCH_INTERVAL), $(POLLER_INTERVAL),
+  # $(JANITOR_INTERVAL) and $(PULL_AGENT_INTERVAL): how often ci-reconciler
+  # finishes a sweep, ci-watch reads the cluster, github-poller runs,
+  # ci-janitor sweeps and a pull agent polls Argo, in seconds (the INTERVAL in
+  # reconciler.yaml and watch.yaml; the schedules of github-poller.yaml and
+  # janitor.yaml; the agent's poll interval). ArgoCIComponentStale fires when a
+  # component's last success is older than three of them. Change them with
+  # the Deployments' INTERVAL or the CronWorkflows' schedule. The poller's
+  # is twice its every-minute schedule (#975): a poll that runs over a minute
+  # skips the next slot, so successes are up to 2 minutes apart when busy.
+  reconciler-interval-seconds: "60"
+  watch-interval-seconds: "60"
+  poller-interval-seconds: "120"
+  janitor-interval-seconds: "600"
+  pull-agent-interval-seconds: "60"
+  # $(TIER_URGENT), $(TIER_CI_MAIN) and $(TIER_NORMAL): the numbers of the
+  # three Priority Tiers (ADR 0014), as Argo priorities. Urgent is the
+  # highest and Normal the lowest; Urgent > CI Main > Normal > 0. The
+  # defaults leave room for a hand bump between them.
+  tier-urgent: "10"
+  tier-ci-main: "9"
+  tier-normal: "1"
+  # $(HEADROOM_THRESHOLD) and $(HEADROOM_DURATION): the Headroom alert
+  # fires when a node that runs CI pods has less than this much CPU
+  # (allocatable minus requests) free for this long. The threshold is a
+  # whole number of millicores (PromQL has no "m"), the duration a
+  # Prometheus duration.
+  headroom-threshold: "300"
+  headroom-duration: 30m
+  # The pull-agent host alerts (observability/rules/hosts.yaml, ADR 0015).
+  # The limits are untuned placeholders: set them from the host's Baseline.
+  # $(HOST_ALERTS_ENABLED): "1" evaluates them, "0" keeps them quiet. A host
+  # that pushes nothing raises none either way. Overlays that haven't a
+  # Baseline yet set "0".
+  host-alerts-enabled: "1"
+  # $(HOST_PRESSURE_LIMIT) and $(HOST_PRESSURE_DURATION): ArgoCIHostPressureHigh
+  # fires when the share of time the host's tasks stalled on CPU, memory or IO
+  # (0 to 1) stays over the limit for the duration.
+  host-pressure-limit: "0.25"
+  host-pressure-duration: 15m
+  # $(HOST_SILENT_SECONDS): ArgoCIHostSilent fires when a host's Shipper or
+  # Agent last pushed longer ago than this.
+  host-silent-seconds: "900"
+  # $(HOST_BACKLOG_DURATION): ArgoCIHostBacklogUnclaimed fires when a Lane
+  # has Backlog and its Agent claimed no Run for this long (a Prometheus
+  # duration).
+  host-backlog-duration: 30m
+  # $(HOST_PBS_OVERRUN_SECONDS): ArgoCIHostPBSTaskTrouble counts a backup
+  # task running longer than this as overrunning.
+  host-pbs-overrun-seconds: "14400"
+  # $(HOST_SCRATCH_LIMIT) and $(HOST_SCRATCH_DURATION): ArgoCIHostScratchFilling
+  # fires when a host's scratch disk is fuller than the limit (used / total,
+  # 0 to 1) for the duration.
+  host-scratch-limit: "0.8"
+  host-scratch-duration: 10m
+  # $(PULL_HOST_LANES): which lanes in a host Agent's ci_job_memory_peak_bytes
+  # are that host's, as a regex (observability/rules/resources.yaml records
+  # those as argo_ci_check_memory_peak_bytes, beside the cluster's). The
+  # default takes any lane ending -sandbox or -vm, and never the cluster's
+  # bare plain, sandbox or vm lanes, so no Check is counted twice. An Install
+  # whose Agents name their lanes otherwise sets its own (e.g. "myhost.*").
+  pull-host-lanes: .+-(sandbox|vm)
+  # The node churn alerts (observability/rules/nodes.yaml, #1069).
+  # $(NODE_POD_STARTS_LIMIT): ArgoCINodePodChurn fires when a node's kubelet
+  # started more pods than this in the last hour, for $(NODE_CHURN_DURATION).
+  # $(NODE_STEAL_LIMIT): ArgoCINodeCPUStealHigh fires when a node's CPU steal
+  # (0 to 1) stays over it for the same duration. Set the limit from the
+  # nodes' idle churn and the burst that hurt them.
+  node-pod-starts-limit: "300"
+  node-steal-limit: "0.15"
+  node-churn-duration: 15m
+  # $(CONTROL_PRIORITY_CLASS): the PriorityClass of CI's own control pods
+  # (the janitor, and later the poller and rerun), so a full node starves
+  # check pods before them. Empty: the cluster's default class.
+  control-priority-class: ""
+  # The Install's Targets (GLOSSARY.md), the one place they are set: the
+  # Performance dashboard's tiles, colours and lines and the weekly
+  # Performance Review all read these values, never a number of their own.
+  # The defaults are spec #817's starting numbers; an Install sets its own
+  # once it has four weeks of measurements, and revisits them each quarter.
+  # $(TARGET_PUSH_P50) and $(TARGET_PUSH_P95): Time to Feedback from the push
+  # (a push to its Summary Status), typical (p50) and slowest 5% (p95), in
+  # seconds: 3 and 6 minutes.
+  target-push-p50-seconds: "180"
+  target-push-p95-seconds: "360"
+  # $(TARGET_BROKEN_SHARE): the share of finished Check attempts (passed,
+  # failed or broke) that ended with CI breaking (0.02 is 2%).
+  target-broken-share: "0.02"
+  # $(TARGET_PLAIN_P95) and $(TARGET_VM_P95): one Run's own Time to Feedback,
+  # from the Run starting rather than from the push, p95 per Lane, in
+  # seconds. The Review checks each Lane against these, so a slow Lane shows
+  # even when the push numbers above are met; the dashboard draws them only on
+  # its per-Lane charts.
+  target-plain-p95-seconds: "300"
+  target-vm-p95-seconds: "1800"
+  # $(TARGET_TRUST_DUE), $(TARGET_SPEED_DUE), $(TARGET_PORTABLE_DUE) and
+  # $(TARGET_SECOND_INSTALL_DUE): the date (YYYY-MM-DD) each of the goal's
+  # Targets is due (spec #1243): trust (Broke share and the Flaky list),
+  # speed (the push Targets per Judged Repo), portable (the Install builds
+  # from a pinned Engine release) and a second Install green. The weekly
+  # Performance Review shows each beside its Target. Empty, the default: no
+  # date is shown.
+  target-trust-due: ""
+  target-speed-due: ""
+  target-portable-due: ""
+  target-second-install-due: ""
+  # $(JUDGED_REPO_PUSHES): the counted pushes in 7 days that make a Watched
+  # Repo a Judged Repo, held to the speed Targets on its own; the rest are
+  # the Quiet Repos, held to them together (GLOSSARY.md).
+  judged-repo-pushes: "20"
+  # $(FLAKY_LIST_CAP) and $(FLAKY_AGE_LIMIT_DAYS): the trust Target's Flaky
+  # list holds no more than this many Checks, none of them for longer than
+  # this many days (spec #1243).
+  flaky-list-cap: "3"
+  flaky-age-limit-days: "7"
+  # $(BASELINE_FEEDBACK_P50), $(BASELINE_FEEDBACK_P90), $(BASELINE_START_P50)
+  # and $(BASELINE_START_P90): the Install's frozen Baseline (GLOSSARY.md), in
+  # seconds: the p50 and p90 Time to Feedback and Time to Start measured
+  # before a round of speed-up work. The Performance dashboard's "Baseline vs
+  # now" row draws them as flat lines against the live numbers. "0" draws no
+  # line.
+  baseline-feedback-p50-seconds: "0"
+  baseline-feedback-p90-seconds: "0"
+  baseline-start-p50-seconds: "0"
+  baseline-start-p90-seconds: "0"
+  # $(CONFIG_REPO) and $(ROLLUP_PATH): the weekly Performance Review
+  # (performance.yaml) reads Prometheus at prometheus-url (above; the Review
+  # fails with it empty, so an Install that runs it sets it), and keeps its rollups
+  # and opens its weekly issue in config-repo (owner/name; the CI App needs
+  # Issues and Contents write there), the rollups in rollup-path. Empty
+  # config-repo: the Review runs and logs its report but writes nothing.
+  config-repo: ""
+  rollup-path: performance/rollups
+  # $(RECORD_SEND) and $(RECORD_URL): whether the Engine's steps send the Run
+  # Record service an event for each thing that happens to a Check
+  # (scripts.yaml record.sh, ADR 0018), and its base link, with no trailing
+  # slash (for example http://run-record.argo-ci.svc:8080). "1" sends;
+  # anything else, the default, makes no call and the Engine behaves as it
+  # did before the Run Record. A send that fails is retried and counted
+  # (ci_record_send_failures_total) and never fails a Check.
+  record-send: "0"
+  record-url: ""
+  # $(RECORD_PAGE_LINK): the link of a pull request's CI page, with {repo} and
+  # {pr} swapped in, that the `Argo CI` check run on GitHub points at (its
+  # details_url). Empty, the default, gives the check run no link.
+  record-page-link: ""
+  # $(DIRECT_ROUTE_LOGIN): the account the direct route posts its Statuses as
+  # (docs/direct-route.md): a pull host that polls GitHub itself with its own
+  # GitHub App, for example some-app[bot]. Set, github-poller waits
+  # direct-route-grace-seconds for the pull host to claim a new head commit
+  # before it starts it, leaves a commit the pull host owns alone, and takes it over when its
+  # claim goes 30 minutes without a refresh; ci-report puts its own results
+  # back over any the pull host posted after a takeover. Empty, the default:
+  # the route is off, only CI's own Statuses count, and the Engine behaves as
+  # it did before.
+  direct-route-login: ""
+  # $(DIRECT_ROUTE_REPOS): the repos the direct route claims, owner/name
+  # words split by spaces. Only their new heads wait for it, so a
+  # route turned on for a few repos first costs the others nothing. Empty,
+  # the default: every watched repo.
+  direct-route-repos: ""
+  # $(DIRECT_ROUTE_GRACE): how long github-poller waits from its own first
+  # sighting of a new head on a direct-route repo for the pull host to claim
+  # it, in seconds. The cluster only acts on a poll, and a poll takes 3 to 5
+  # minutes, so the pull host usually gets at least one poll's time whatever
+  # this says; 300 (before #1265) often meant two polls, 8 minutes or more
+  # before any run started. One exception: a head pushed while a poll was
+  # skipping its PR's older head (the PR moved on) counts as having waited
+  # already, so the next poll may claim it at once, with no grace at all.
+  # A number; anything else means 120.
+  direct-route-grace-seconds: "120"
+  # $(DIRECT_ROUTE_PULL_ONLY): the repos whose required argo-ci/all is pinned
+  # to the pull host (a ruleset that takes argo-ci/all only from its GitHub
+  # App), owner/name words split by spaces. A result the cluster posts on
+  # them never counts, so github-poller never claims their new heads after
+  # the grace and never takes over a claim, stale, stalled or "needs the
+  # cluster" alike: it leaves each head for the pull host to claim whenever
+  # it has a slot, and logs why; ci-rerun never takes over a /argo-ci rerun
+  # comment the pull host left unanswered on them either (docs/direct-route.md,
+  # "Pull-only repos").
+  # Each should also be in direct-route-repos. Empty, the default: none.
+  direct-route-pull-only-repos: ""
+  # $(VM_REOFFER_CAP): how many times one attempt of a vm check is offered to
+  # a Pull Lane host (ci-limits vm-run-on) before it is reported, with a
+  # growing pause between offers (spec #817, CI speed 8). Each offer that
+  # fell back is a Fallback, not an Outcome (ADR 0022). The Performance
+  # dashboard's Settings panel shows it. No template reads it yet: CI speed 8
+  # (#837) wires it in, so setting it today changes nothing.
+  vm-reoffer-cap: "3"
+  # $(VM_BUSY_WAIT): how long, in seconds from its first offer, a check with
+  # no other place to run (a vm check, or one marked `# argo-ci fallback:
+  # none`) is offered again past vm-reoffer-cap while the host is busy
+  # rather than gone: its Agent holds claimed Jobs (#1271). Offers past the
+  # cap come every 3.5 minutes (3 to claim, 30s apart). When the wait runs
+  # out, or the host holds no claimed Job, the check is "Did not run" and
+  # the Status says which. 0 stops at the cap, as before. A whole number.
+  vm-busy-wait-seconds: "3600"
+  # $(STALE_PR_DAYS): github-poller skips (never closes) an open pull request
+  # whose head has had no push for this many days, until its head changes;
+  # a push to it is picked up on the next poll (spec #817, CI speed 9). The
+  # Performance dashboard's Settings panel shows it. No template reads it yet:
+  # CI speed 9 (#838) wires it in, so setting it today changes nothing.
+  stale-pr-days: "30"

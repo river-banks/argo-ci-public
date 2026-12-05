@@ -1,0 +1,7 @@
+# Breaks overlay-values: the mirror is set for alpine but not for docker, so
+# the VM Lane's images still come from Docker Hub.
+resources:
+  - ../../../../engine
+images:
+  - name: docker.io/library/alpine
+    newName: registry.example.org/mirror/library/alpine

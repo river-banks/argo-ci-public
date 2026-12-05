@@ -1,0 +1,13 @@
+# Breaks overlay-values: the Overlay sets the VM re-offer cap to 5, but the
+# render must show the 3 it expects, so a value that never reached the Engine
+# (or a wrong one) is caught.
+resources:
+  - ../../../../engine
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-reoffer-cap: "5"

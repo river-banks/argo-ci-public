@@ -1,0 +1,566 @@
+# ci-runner: every step of a repo-ci or repo-ci-vm Workflow but one (below).
+# It can only report its own step result to Argo (WorkflowTaskResults); it
+# can't read Secrets or touch other objects. The GitHub App key reaches only
+# the steps that mount it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-runner
+  namespace: $(CI_NAMESPACE)
+---
+# The vm checks turn off the automatic token mount, so Argo's executor reads
+# ci-runner's token from this Secret instead. Kubernetes fills it in; since
+# v1.24 it no longer makes one by itself.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-runner.service-account-token
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    kubernetes.io/service-account.name: ci-runner
+type: kubernetes.io/service-account-token
+---
+# ci-vm-start: only repo-ci's create-vm-run step, which reads the run's own
+# priority, clears a finished vm run an earlier run of the commit left under
+# the same name (#1060) and creates the commit's vm run (repo-ci-vm). It may
+# create Workflows, read them (its run's priority, the old and the new vm
+# run) and delete them, nothing else, and runs no check, so a check pod has
+# no token that can start a run. RBAC can't say which Workflows a delete may
+# take, so the admission rule below does: only a vm run that has finished.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-vm-start
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-vm-start
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["create", "get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-vm-start
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-vm-start
+subjects:
+  - kind: ServiceAccount
+    name: ci-vm-start
+    namespace: $(CI_NAMESPACE)
+---
+# ci-vm-start's delete: only a Workflow named <run>-vm that has finished
+# (Argo's completed label), never a run still going and never a repo-ci run.
+# Fails closed: a delete this can't judge is refused, and create-vm-run then
+# fails with AlreadyExists as it did before #1060.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: argo-ci-vm-start-only-clears-finished-vm-runs
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["argoproj.io"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["workflows"]
+  matchConditions:
+    - name: ci-vm-start
+      expression: request.userInfo.username == 'system:serviceaccount:$(CI_NAMESPACE):ci-vm-start'
+  validations:
+    - expression: oldObject.metadata.name.endsWith('-vm')
+      message: ci-vm-start may only delete a vm run.
+    - expression: >-
+        has(oldObject.metadata.labels) &&
+        'workflows.argoproj.io/completed' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['workflows.argoproj.io/completed'] == 'true'
+      message: ci-vm-start may only delete a vm run that has finished.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: argo-ci-vm-start-only-clears-finished-vm-runs
+spec:
+  policyName: argo-ci-vm-start-only-clears-finished-vm-runs
+  validationActions: [Deny]
+---
+# ci-source: only repo-ci-vm's source step, which puts a vm or sandbox
+# Check's download tokens in a Secret for its pod (repo-ci-vm.yaml). It may create
+# Secrets here and nothing else: it can't read one back, list them or
+# change one, and no check pod runs as it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-source
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-source
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-source
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-source
+subjects:
+  - kind: ServiceAccount
+    name: ci-source
+    namespace: $(CI_NAMESPACE)
+---
+# ci-release: only repo-ci-vm's release step (a check's "release" header),
+# which holds a release GitHub App's key. Like ci-runner it can only report
+# its step result to Argo; what sets it apart is the admission rule below:
+# a pod that names a Secret called ci-release-* must run as ci-release, and
+# a ci-release pod may name no other Secret but its download line's
+# (<pod>-src, made by source). So an Overlay's release key (in a Secret
+# named ci-release-<name>) reaches the release step only.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-release
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: argo-ci-release-secrets-only-in-release-pods
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: ci-namespace
+      expression: request.namespace == '$(CI_NAMESPACE)'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers +
+        (has(object.spec.initContainers) ? object.spec.initContainers : []) +
+        (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+    # Every Secret name the pod's spec mentions, as a list of lists: volumes,
+    # projected volumes, env and envFrom. Lists of lists because the cluster's
+    # CEL (Kubernetes 1.32) has no flatten(): the validations look one level
+    # down with l.exists() and l.all() instead. tests/argo_ci_render's rule
+    # cel-functions refuses CEL functions this cluster doesn't have.
+    - name: secretLists
+      expression: >-
+        (has(object.spec.volumes) ? [object.spec.volumes.filter(v, has(v.secret)).map(v, v.secret.secretName)] : []) +
+        (has(object.spec.volumes) ? object.spec.volumes.filter(v, has(v.projected) && has(v.projected.sources)).map(v,
+          v.projected.sources.filter(s, has(s.secret)).map(s, s.secret.name)) : []) +
+        variables.containers.filter(c, has(c.env)).map(c, c.env.filter(e, has(e.valueFrom) &&
+          has(e.valueFrom.secretKeyRef)).map(e, e.valueFrom.secretKeyRef.name)) +
+        variables.containers.filter(c, has(c.envFrom)).map(c, c.envFrom.filter(e, has(e.secretRef)).map(e,
+          e.secretRef.name))
+    - name: release
+      expression: has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'ci-release'
+  validations:
+    - expression: variables.release || !variables.secretLists.exists(l, l.exists(n, n.startsWith('ci-release-')))
+      message: only a pod running as ci-release may name a ci-release-* Secret.
+    - expression: >-
+        !variables.release || variables.secretLists.all(l, l.all(n, n.startsWith('ci-release-') || n.endsWith('-src')))
+      message: a ci-release pod may name only ci-release-* Secrets and its download line's.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: argo-ci-release-secrets-only-in-release-pods
+spec:
+  policyName: argo-ci-release-secrets-only-in-release-pods
+  validationActions: [Deny]
+---
+# ci-poller: the github-poller CronWorkflow. It may also create Workflows in
+# this namespace, which is how it starts repo-ci.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-poller
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-step
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtaskresults"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-start-workflows
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    # list, patch and delete: github-poller finds runs, and stops a PR's or
+    # branch's older ones, or deletes them while they still wait for a slot.
+    verbs: ["create", "get", "list", "patch", "delete"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtemplates"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-step
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-step
+subjects:
+  - kind: ServiceAccount
+    name: ci-runner
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: ci-vm-start
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: ci-source
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: ci-release
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: ci-poller
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: ci-janitor
+    namespace: $(CI_NAMESPACE)
+  - kind: ServiceAccount
+    name: ci-rerun
+    namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-start-workflows
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-start-workflows
+subjects:
+  - kind: ServiceAccount
+    name: ci-poller
+    namespace: $(CI_NAMESPACE)
+---
+# The flaky list (flaky.yaml): github-poller keeps it from the statuses it
+# reads. It can edit that one ConfigMap, not make others.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-flaky
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ci-flaky"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-flaky
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-flaky
+subjects:
+  - kind: ServiceAccount
+    name: ci-poller
+    namespace: $(CI_NAMESPACE)
+---
+# The first sightings (first-seen.yaml): github-poller keeps them while
+# the direct route is on. It can edit that one ConfigMap, not make others.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-first-seen
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ci-first-seen"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-first-seen
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-first-seen
+subjects:
+  - kind: ServiceAccount
+    name: ci-poller
+    namespace: $(CI_NAMESPACE)
+---
+# The poller cache (poller-cache.yaml): github-poller keeps GitHub's last
+# answers there. It can edit that one ConfigMap, not make others.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-poller-cache
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ci-poller-cache"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-poller-cache
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-poller-cache
+subjects:
+  - kind: ServiceAccount
+    name: ci-poller
+    namespace: $(CI_NAMESPACE)
+---
+# ci-janitor: the ci-janitor CronWorkflow (janitor.yaml). It stops and deletes
+# runs that died or hung, and the pods and volumes Argo made for them, in
+# this namespace and Argo Workflows' own, and raises long-queued runs to a
+# common aged priority. It can't create anything, read Secrets or exec.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-janitor
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-janitor
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["get", "list", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims"]
+    verbs: ["list", "delete"]
+  # Rule 1c: whether the pod of a check holding the VM still writes log
+  # lines. It reads only the newest line's time (tailLines=1), in this
+  # namespace only, and keeps nothing.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  # The size of the vm lock, to tell a wedged one from a busy one.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ci-limits"]
+    verbs: ["get"]
+  # The quarantine list (quarantine.yaml): Checks and images that failed
+  # to start. It can edit that one ConfigMap, not make others.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ci-quarantine"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-janitor
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-janitor
+subjects:
+  - kind: ServiceAccount
+    name: ci-janitor
+    namespace: $(CI_NAMESPACE)
+---
+# The same in Argo Workflows' namespace, plus restarting the workflow
+# controller (workflows-namespace and -controller in overlay-values.yaml, and
+# nothing else there) when its lock state is wedged.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-janitor
+  namespace: $(WORKFLOWS_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["get", "list", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims"]
+    verbs: ["list", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["$(WORKFLOWS_CONTROLLER)"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-janitor
+  namespace: $(WORKFLOWS_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-janitor
+subjects:
+  - kind: ServiceAccount
+    name: ci-janitor
+    namespace: $(CI_NAMESPACE)
+---
+# ci-rerun: the ci-rerun CronWorkflow (rerun.yaml). It deletes a commit's
+# finished repo-ci run and its vm run, and starts it again under the same
+# name. It can't patch or stop runs, read Secrets or touch anything else.
+# list: the start bound counts the runs made in the last hour (#1069).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-rerun
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-rerun
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtemplates"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-rerun
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-rerun
+subjects:
+  - kind: ServiceAccount
+    name: ci-rerun
+    namespace: $(CI_NAMESPACE)
+---
+# The healer (heal/heal.sh), run by ci-reconciler as ci-janitor: on top of
+# ci-janitor's Role it starts a poll (a Workflow from github-poller's spec),
+# drops one repo from github-poller's cache so the next poll reads it in
+# full, and keeps its own two ConfigMaps. Pod deletes come from ci-janitor's
+# Role; nodes are read from Prometheus, so nothing cluster-wide is granted.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-healer
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["create"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["cronworkflows"]
+    resourceNames: ["github-poller"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ci-heal-state", "ci-dispatch", "ci-poller-cache"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-healer
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-healer
+subjects:
+  - kind: ServiceAccount
+    name: ci-janitor
+    namespace: $(CI_NAMESPACE)
+---
+# The healer's Workflow create, narrowed (Claude review of #1109): RBAC can't
+# say what a created Workflow holds, and a Workflow names its own service
+# account, images and volumes. So ci-janitor may create only a poll: a
+# Workflow named github-poller-heal-*, with the healer's labels, whose spec is
+# exactly github-poller's stored workflowSpec (read as the binding's param).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ci-healer-creates-only-polls
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: argoproj.io/v1alpha1
+    kind: CronWorkflow
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["argoproj.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["workflows"]
+  matchConditions:
+    - name: ci-janitor
+      expression: request.userInfo.username == 'system:serviceaccount:$(CI_NAMESPACE):ci-janitor'
+  validations:
+    - expression: >-
+        object.metadata.?generateName.orValue('') == 'github-poller-heal-' &&
+        object.metadata.?name.orValue('github-poller-heal-').startsWith('github-poller-heal-')
+      message: ci-janitor may only create github-poller-heal-* Workflows.
+    - expression: has(object.spec) && object.spec == params.spec.workflowSpec
+      message: The Workflow's spec must be github-poller's workflowSpec, unchanged.
+    - expression: >-
+        object.metadata.?labels.orValue({}) == {'app.kubernetes.io/part-of': 'argo-ci',
+          'workflows.argoproj.io/cron-workflow': 'github-poller', 'argo-ci/heal': '1'} &&
+        object.metadata.?annotations.orValue({}).size() == 0 &&
+        object.metadata.?finalizers.orValue([]).size() == 0 &&
+        object.metadata.?ownerReferences.orValue([]).size() == 0 &&
+        !has(object.status)
+      message: Only the healer's three labels; no annotations, finalizers, owners or status.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ci-healer-creates-only-polls
+spec:
+  policyName: ci-healer-creates-only-polls
+  validationActions: [Deny]
+  paramRef:
+    name: github-poller
+    namespace: $(CI_NAMESPACE)
+    parameterNotFoundAction: Deny

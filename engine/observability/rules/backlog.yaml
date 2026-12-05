@@ -1,0 +1,370 @@
+# The Install's own alerts about its Backlog, slots and jobs, fed by
+# ci-watch (../../watch.yaml). Moved here from watch.yaml (#207). Each
+# links to the Now dashboard and to its runbook section (#205).
+# Their promtool tests: backlog.test.yaml, run by the render test's alerts
+# rule. Routed by the Overlay's AlertmanagerConfig.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: backlog
+spec:
+  groups:
+    - name: argo-ci-queue
+      rules:
+        # The lock is wedged: runs wait (for a slot, or idle in one) and no
+        # run is doing anything. Seen 2026-10-13 and -14 after controller restarts, when
+        # runs that lost their slot kept the Running phase while waiting
+        # again, so "running" here means running with a pod (not idle).
+        # ci-janitor restarts the controller after 30 minutes; this says if
+        # that didn't help.
+        - alert: ArgoCINothingRunning
+          expr: >-
+            ((argo_ci_runs{namespace="$(CI_NAMESPACE)",phase="Pending"} + ignoring(phase) argo_ci_idle_runs{namespace="$(CI_NAMESPACE)"}) > 0)
+            and ignoring(phase)
+            ((argo_ci_runs{namespace="$(CI_NAMESPACE)",phase="Running"} - ignoring(phase) argo_ci_idle_runs{namespace="$(CI_NAMESPACE)"}) == 0)
+          for: 45m
+          labels:
+            severity: critical
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocinothingrunning
+            cause: "Argo's lock is held by a run that is gone (a ghost lock), the controller is stuck, or no pod can be placed"
+            summary: "Argo CI: runs waiting and none running for 45 minutes"
+            description: Argo's lock is probably wedged. See the runbook's "Stuck queue" ($(RUNBOOK)).
+        # Runs waiting for a run slot only. vm runs waiting for a VM are
+        # the normal queue for the two VMs, hours long on a busy day, and
+        # have their own alert below.
+        - alert: ArgoCIQueueBacklog
+          expr: argo_ci_runs{namespace="$(CI_NAMESPACE)",phase="Pending"} - argo_ci_vm_runs{namespace="$(CI_NAMESPACE)",phase="Pending"} > 15
+          for: 30m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argociqueuebacklog
+            cause: "More runs arrive than the slots finish: slow checks or a slot held by a stuck run"
+            summary: "Argo CI: {{ $value }} runs waiting for a slot"
+            description: More runs arrive than finish. Check what holds the slots; the runbook's "Capacity" says what to raise.
+        - alert: ArgoCIQueueStale
+          expr: argo_ci_oldest_pending_seconds{namespace="$(CI_NAMESPACE)"} > 4 * 3600
+          for: 10m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argociqueuestale
+            cause: "The oldest waiting run is behind a stuck or long run holding a slot, or the slots are too few"
+            summary: "Argo CI: a run has waited {{ $value | humanizeDuration }} for a slot"
+            description: CI's own default branch starts at priority 9, ci-janitor raises a PR run after an hour, and a run holds its slot for minutes, so a wait this long means the queue isn't draining.
+        # A vm run takes the VM per check (35 minutes, at most 90 with a
+        # timeout header) and gives it up between checks, and ci-limits/vm is
+        # one slot. 8 hours let one hung holder stall every vm check of every
+        # repo for a night with nobody told (29 Nov 2026); an hour is past a
+        # normal turn, and ArgoCIVMHolderStuck below says it sooner when the
+        # holder is the cause.
+        - alert: ArgoCIVMQueueStale
+          expr: argo_ci_oldest_vm_pending_seconds{namespace="$(CI_NAMESPACE)"} > 3600
+          for: 10m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocivmqueuestale
+            cause: "The single VM is held by a long or stuck check, or no node can take the pod"
+            summary: "Argo CI: a vm run has waited {{ $value | humanizeDuration }} for a VM"
+            description: The VMs aren't keeping up, or a vm run holds one without using it. Check the vm runs holding ci-limits/vm; the runbook's "Capacity" says what to raise.
+        # A vm run has waited 30 minutes for the VM while the run holding it
+        # made no progress for 20 (argo_ci_vm_holder_quiet_seconds: no step
+        # under the holder started or ended, no log line from its pods).
+        # ci-janitor's rule 1c stops that holder and deletes its VM pods at 20
+        # minutes, so this firing means the slot was not freed: the janitor
+        # and reconciler are not sweeping, or the stop or the delete did not
+        # take.
+        - alert: ArgoCIVMHolderStuck
+          expr: >-
+            argo_ci_oldest_vm_pending_seconds{namespace="$(CI_NAMESPACE)"} > 1800
+            and on (namespace)
+            argo_ci_vm_holder_quiet_seconds{namespace="$(CI_NAMESPACE)"} > 1200
+          for: 2m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocivmholderstuck
+            cause: "The run holding the VM (ci-limits/vm) has made no progress for 20 minutes and was not freed"
+            summary: "Argo CI: a vm run has waited {{ $value | humanizeDuration }} for a VM held by a run with no progress"
+            description: Every vm check waits behind it. Find the run holding ci-limits/vm, stop it and delete its run-vm pod; then check ci-janitor and ci-reconciler, whose rule 1c should have done that.
+        # A CI run has waited more than 30 minutes for the route lock, the
+        # repo-ci lock or the pod quota (argo_ci_lock_wait_seconds, from
+        # ci-watch). On 29 Nov 2026 one repo's vm run took the route lock
+        # (14/14) and the pod quota (26/26), and other repos' runs sat Queued
+        # for 25 minutes with nobody told. ci-limits route-shares caps a
+        # repo's use of the route lock (limits.yaml), so this firing means a
+        # lock or the quota is too small for the load, or the holder is stuck.
+        # The alert is one per lock: ci-watch works out run and holder again
+        # each scrape, and two runs near the same share swap the holder, so as
+        # labels they would restart `for` and fire again. The summary reads
+        # them from the newest series instead (query): the run that waits and
+        # the one holding the most of the lock (the most live pods, for the
+        # quota).
+        - alert: ArgoCILockWaitLong
+          expr: >-
+            max by (namespace, lock) (
+              argo_ci_lock_wait_seconds{namespace="$(CI_NAMESPACE)", lock=~"route|repo-ci|quota"}
+            ) > 1800
+          for: 1m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocilockwaitlong
+            cause: "One run holds most of a CI lock or the pod quota, or the lock is too small for the load"
+            summary: "Argo CI: {{ with printf `topk(1, argo_ci_lock_wait_seconds{namespace=%q,lock=%q})` $labels.namespace $labels.lock | query }}{{ with first . }}{{ .Labels.run }} has waited {{ $value | humanizeDuration }} for {{ .Labels.lock }}, held most by {{ .Labels.holder }}{{ end }}{{ end }}"
+            description: Look at the holder in the Argo UI. If it is stuck, stop it. If it is busy, the lock is too small; the runbook's "Capacity" says what to raise (ci-limits route, a route.<share>, repo-ci, or the ResourceQuota's pods).
+        # A run that holds its slot or VM always has a pod, bar a moment
+        # between steps: runs wait for a VM in Pending (repo-ci-vm.yaml), not
+        # in a slot. So an hour without one means it is stuck.
+        - alert: ArgoCISlotIdle
+          expr: argo_ci_longest_idle_seconds{namespace="$(CI_NAMESPACE)"} > 60 * 60
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocislotidle
+            cause: "A run holds a slot but has no pod: its pod was deleted or never created (a lost run); ci-reconciler should stop it"
+            summary: "Argo CI: a run has held a slot with no pod for {{ $value | humanizeDuration }}"
+            description: It is probably stuck (a lock it lost in a controller restart, or a step Argo never started). Its log in the Argo UI.
+        # A run takes its lock before its pod has a node, and a pod's deadline
+        # (activeDeadlineSeconds) counts only from when it starts, so a pod
+        # that can't be placed (no spare CPU on the node) holds the lock with
+        # nothing running and nothing to time it out. ci-janitor deletes a
+        # pod Pending for 20 minutes; this fires well after that, when it
+        # didn't (17-18 Oct 2026: a main vm check held the VM 2.5 hours).
+        - alert: ArgoCIPodUnplaced
+          expr: argo_ci_longest_unplaced_seconds{namespace="$(CI_NAMESPACE)"} > 40 * 60
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocipodunplaced
+            cause: "No node has the CPU, memory or VM capacity the pod asks for (see the Headroom panel), or a volume holds it on another node"
+            summary: "Argo CI: a run holds its slot or VM while its pod has waited {{ $value | humanizeDuration }} for a node"
+            description: Usually no node has the CPU it asks for, or the node's network agent is down. Everything behind that lock waits meanwhile.
+        # A single check's pod lasts under 2 hours once it starts (its
+        # activeDeadlineSeconds, plus a retry). A lock held over 3 hours was
+        # either waiting for a node (ArgoCIPodUnplaced fires first) or its
+        # exit handler or a retry isn't ending.
+        - alert: ArgoCIRunLong
+          expr: argo_ci_longest_held_seconds{namespace="$(CI_NAMESPACE)"} > 3 * 3600
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocirunlong
+            cause: "A check is hung or far slower than its history; its timeout has not fired or is too long"
+            summary: "Argo CI: a run has held its slot or VM for {{ $value | humanizeDuration }}"
+            description: A check's pod ends within 2 hours of starting, so a lock held this long was waiting for a node or a step isn't ending. The runbook says which.
+        # Headroom: the CPU a node that runs CI pods has left for new ones
+        # (allocatable minus the requests of its Pending and Running pods).
+        # Sandbox and VM Checks stop scheduling when it runs out, and their
+        # runs hold a slot or the VM while they wait (17-18 Oct 2026: a VM
+        # pod needing 650m sat Unplaced for hours on a node with less).
+        # This fires first. Only nodes that ran a pod of the Install in the
+        # last hour count, so the rest of the cluster's nodes don't page it.
+        # Millicores: the Overlay's headroom-threshold, for headroom-duration.
+        - alert: ArgoCIHeadroomLow
+          expr: >-
+            (
+              1000 * (
+                sum by (node) (kube_node_status_allocatable{resource="cpu"})
+                - sum by (node) (
+                  kube_pod_container_resource_requests{resource="cpu",node!=""}
+                  * on (namespace, pod) group_left () (kube_pod_status_phase{phase=~"Pending|Running"} == 1)
+                )
+              ) < $(HEADROOM_THRESHOLD)
+            )
+            and on (node)
+            count by (node) (max_over_time(kube_pod_info{namespace="$(CI_NAMESPACE)"}[1h]))
+          for: $(HEADROOM_DURATION)
+          labels:
+            severity: warning
+            component: argo-ci
+            # sum by (node) keeps no namespace, and the Overlay's alert
+            # route matches on it.
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argociheadroomlow
+            cause: "Requests from other workloads on the node leave too little CPU for CI pods"
+            summary: "Argo CI: {{ $labels.node }} has {{ $value | humanize }}m CPU left to request"
+            description: Sandbox and VM Checks may soon be unable to schedule there. The runbook says what to check and who frees the CPU.
+    - name: argo-ci-jobs
+      rules:
+        - alert: ArgoCICronFailing
+          # Two failures in 30 minutes; the poller runs every minute, so its
+          # window is 15 minutes (about 15 polls, the same failure rate per run
+          # as 30 minutes at its old 2-minute cycle), as on the board's poller row.
+          expr: >-
+            increase(argo_ci_cron_failed_total{namespace="$(CI_NAMESPACE)",cron!="github-poller"}[30m]) >= 2
+            or increase(argo_ci_cron_failed_total{namespace="$(CI_NAMESPACE)",cron="github-poller"}[15m]) >= 2
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocicronfailing
+            cause: "The CronWorkflow's run is erroring: its image, RBAC or the Kubernetes API (read its latest log)"
+            summary: "Argo CI: {{ $labels.cron }} failed {{ $value | humanize }} times in {{ if eq $labels.cron \"github-poller\" }}15{{ else }}30{{ end }} minutes"
+            description: "Its runs' logs are in the Argo UI (workflows named {{ $labels.cron }}-<number>)."
+        # Judged against each CronWorkflow's own usual gap, so it works for
+        # any schedule without a list of names: the gap is the span of its
+        # start times over the last 9 days divided by how many starts there
+        # were (ci-watch's last-scheduled time jumps once per start). It
+        # fires after 3 usual gaps, at least 30 minutes and at most 8 days.
+        # Every cron that runs every 10 minutes or more often keeps the old
+        # 30 minutes. The window is 9 days, longer than the 8-day ceiling, so
+        # a weekly cron that misses a run still has its last gap in view
+        # when it is due; past 9 days the second branch keeps any cron that
+        # has started at least once firing while it stays over 8 days late.
+        # Zero (never started) is left out of the span and the count, so a
+        # new cron's first start doesn't stretch its gap. A cron that never
+        # started stays quiet. Prometheus keeps 30 days
+        # (helmfile/prometheus/values.yaml), well over 9. 24 Nov 2026: with
+        # a flat 30 minutes the weekly ci-estate and research-feed fired all
+        # week and kept the board Degraded. Grouped by cron, so a new
+        # ci-watch pod (new series) keeps the history; starts are counted on
+        # the per-cron max, so a start that falls between two pods counts.
+        - alert: ArgoCICronNotRunning
+          expr: >-
+            (
+              (
+                time() - max by (namespace, cron) (argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron!~"ci-performance-review|ci-canary"} > 0)
+                > on (namespace, cron)
+                clamp(
+                  3 * (
+                    max by (namespace, cron) (max_over_time(argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)"}[9d]))
+                    - min by (namespace, cron) (min_over_time((argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)"} > 0)[9d:5m]))
+                  )
+                  / changes((max by (namespace, cron) (argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)"} > 0))[9d:5m]),
+                  30 * 60, 8 * 86400
+                )
+              )
+              or on (namespace, cron)
+              (
+                time() - max by (namespace, cron) (argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron!~"ci-performance-review|ci-canary"} > 0)
+                > 8 * 86400
+              )
+            )
+            and on (namespace, cron) (max by (namespace, cron) (argo_ci_cron_suspended{namespace="$(CI_NAMESPACE)"}) == 0)
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocicronnotrunning
+            cause: "The Argo controller is not scheduling it: the controller is down or the CronWorkflow is misconfigured"
+            summary: "Argo CI: {{ $labels.cron }} hasn't started a run for {{ $value | humanizeDuration }}, over 3 times its usual gap"
+            description: The workflow controller isn't scheduling it. Check the controller in $(WORKFLOWS_NAMESPACE).
+        - alert: ArgoCICronSuspended
+          expr: argo_ci_cron_suspended{namespace="$(CI_NAMESPACE)"} == 1
+          for: 2h
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocicronsuspended
+            cause: "Someone suspended the CronWorkflow and did not resume it"
+            summary: "Argo CI: {{ $labels.cron }} has been suspended for 2 hours"
+            description: Someone paused it, perhaps during a fix. Resume it with argo cron resume if that's done.
+        - alert: ArgoCIJobOOMKilled
+          expr: argo_ci_oomkilled_pods{namespace="$(CI_NAMESPACE)",cron!=""} > 0
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocijoboomkilled
+            cause: "The job's memory limit is below what its work needs; raise it or shrink the work"
+            summary: "Argo CI: {{ $labels.cron }} ran out of memory in the last hour"
+            description: Raise its memory limit in $(CONFIG_PATH).
+        - alert: ArgoCIQuotaNearlyFull
+          expr: >-
+            max by (resource) (kube_resourcequota{namespace="$(CI_NAMESPACE)",type="used"})
+            / max by (resource) (kube_resourcequota{namespace="$(CI_NAMESPACE)",type="hard"}) > 0.9
+          for: 15m
+          labels:
+            severity: warning
+            component: argo-ci
+            # max by (resource) drops namespace, which the Overlay's alert
+            # route matches on.
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argociquotanearlyfull
+            cause: "Pods and finished runs fill the namespace quota; finished runs are not being cleaned up or too many checks run at once"
+            summary: "Argo CI: quota for {{ $labels.resource }} is {{ $value | humanizePercentage }} used"
+            description: New CI pods will be refused. See limits.yaml.
+        - alert: ArgoCIWatchDown
+          expr: >-
+            absent(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"})
+            or (time() - argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"} > 600)
+          for: 10m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argociwatchdown
+            cause: "The ci-watch pod is down, or its scrape is blocked by network policy"
+            summary: "Argo CI: ci-watch isn't reporting, so the other Argo CI alerts can't fire"
+            description: kubectl -n $(CI_NAMESPACE) logs deploy/ci-watch
+        - alert: ArgoCIPRStatusStale
+          expr: >-
+            absent(argo_ci_pr_status_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"})
+            or (time() - argo_ci_pr_status_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"} > 1800)
+            or (min(argo_ci_pr_status_repo_ok{namespace="$(CI_NAMESPACE)"}) == 0)
+          for: 10m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-overview
+            runbook_url: $(RUNBOOK)#argociprstatusstale
+            cause: "The ci-pr-status pod is down, can't reach GitHub, or the CI App lost access; the PR status panel on the board is stale"
+            summary: "Argo CI: PR status hasn't been read from GitHub for over 30 minutes, or a repo's PRs can't be read"
+            description: kubectl -n $(CI_NAMESPACE) logs deploy/ci-pr-status
+        # ci-reconciler (../../reconciler.yaml) heals blocked runs; if it has
+        # not finished a sweep for 3 minutes (a sweep is every minute), nothing is.
+        - alert: ArgoCIReconcilerStale
+          # Only while the Deployment is meant to run (an Overlay may hold it
+          # at 0 replicas until its image is built).
+          expr: >-
+            (absent(argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="$(CI_NAMESPACE)"})
+            or (time() - argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="$(CI_NAMESPACE)"} > 180))
+            and on() (max(kube_deployment_spec_replicas{namespace="$(CI_NAMESPACE)",deployment="ci-reconciler"}) > 0)
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocireconcilerstale
+            cause: "The reconciler pod is down, crash-looping, or its sweep fails on a Kubernetes API read"
+            summary: "Argo CI: ci-reconciler has not finished a sweep for over 3 minutes, so blocked runs are not being cleared"
+            description: kubectl -n $(CI_NAMESPACE) logs deploy/ci-reconciler

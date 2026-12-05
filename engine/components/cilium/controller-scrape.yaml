@@ -1,0 +1,78 @@
+# Prometheus (monitoring namespace) may scrape the controller's metrics, as
+# ci-watch-scrape (netpol.yaml) lets it scrape ci-watch. The PodMonitor is in
+# observability/rules/controller.yaml. Once a policy selects the controller,
+# nothing else may connect in; nothing needs to (its health checks come from
+# the node). The janitor and reconciler (pods labelled argo-ci/role: healer,
+# never a Check's pod, which runs a PR's code) may also read the metrics
+# (ghost locks, janitor.sh rule 5), egress policy below.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: argo-ci-controller-scrape
+  namespace: $(WORKFLOWS_NAMESPACE)
+  annotations:
+    description: "Argo CI: Prometheus may scrape the workflow controller's metrics"
+spec:
+  endpointSelector:
+    matchLabels:
+      app: workflow-controller
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: prometheus
+      toPorts:
+        - ports:
+            - port: "9090"
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: $(CI_NAMESPACE)
+            app.kubernetes.io/part-of: argo-ci
+            argo-ci/role: healer
+      toPorts:
+        - ports:
+            - port: "9090"
+              protocol: TCP
+---
+# netpol-base lets CI pods reach DNS, the API server and outbound HTTPS only;
+# this adds the controller's metrics port and Prometheus' query port, which
+# the janitor reads, and ci-pr-status's port, which the healer reads. Prometheus is matched by its stock labels in `monitoring`:
+# an Install whose `prometheus-url` points elsewhere patches this policy.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: argo-ci-controller-metrics-read
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    description: "Argo CI: CI pods may read the workflow controller's metrics"
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: argo-ci
+      argo-ci/role: healer
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: $(WORKFLOWS_NAMESPACE)
+            app: workflow-controller
+      toPorts:
+        - ports:
+            - port: "9090"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: prometheus
+      toPorts:
+        - ports:
+            - port: "9090"
+              protocol: TCP
+    # ci-pr-status's /dispatch.json: the PR heads the healer re-dispatches.
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: $(CI_NAMESPACE)
+            app.kubernetes.io/name: ci-pr-status
+      toPorts:
+        - ports:
+            - port: "9101"
+              protocol: TCP

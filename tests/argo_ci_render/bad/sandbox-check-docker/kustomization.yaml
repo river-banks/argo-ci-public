@@ -1,0 +1,9 @@
+# Breaks sandbox-checks: a Sandbox Check calls ci_postgres and ci_run, which need the VM Lane's Docker.
+resources:
+  - ../../../../engine
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.api.sh=checks/api.sh

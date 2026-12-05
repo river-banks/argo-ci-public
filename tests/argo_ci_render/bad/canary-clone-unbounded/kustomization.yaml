@@ -1,0 +1,14 @@
+# Breaks cron-pods-bounded: the Canary's clone step loses its retry on another
+# node, so one try on a bad node would use up the run.
+resources:
+  - ../../samples/canary
+patches:
+  - target:
+      kind: CronWorkflow
+      name: ci-canary
+    patch: |
+      - op: test
+        path: /spec/workflowSpec/templates/1/name
+        value: clone
+      - op: remove
+        path: /spec/workflowSpec/templates/1/retryStrategy/affinity

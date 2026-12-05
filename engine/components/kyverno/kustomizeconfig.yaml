@@ -1,0 +1,4 @@
+# The exception's RuntimeClass, $(VM_RUNTIME_CLASS) from components/vm-lane.
+varReference:
+  - kind: PolicyException
+    path: spec/conditions/all/value

@@ -1,0 +1,72 @@
+# Metrics a pull-agent host pushes to the Intake (ADR 0015) that the host
+# alerts and the host dashboard read. Every one carries the label host, set
+# by the host's Shipper. One name per line; rules/metrics.py reads this.
+#
+# The Shipper's own, from node_exporter and its remote-write queue:
+node_load1
+node_cpu_seconds_total
+node_memory_MemAvailable_bytes
+node_memory_MemTotal_bytes
+# Kernel pressure stall time (PSI), seconds: its rate is the share of time
+# tasks waited.
+node_pressure_cpu_waiting_seconds_total
+node_pressure_memory_waiting_seconds_total
+node_pressure_io_waiting_seconds_total
+# Shipper health: the time of the last sample sent, and samples it dropped.
+prometheus_remote_storage_queue_highest_sent_timestamp_seconds
+prometheus_remote_storage_samples_failed_total
+# The CI cgroup (ci.slice on pull-host-1), kept apart from the host's total:
+# CPU seconds, working-set memory, IO bytes, and scratch space used and its total size.
+ci_slice_cpu_usage_seconds_total
+ci_slice_memory_working_set_bytes
+ci_slice_io_bytes_total
+ci_slice_scratch_used_bytes
+ci_slice_scratch_total_bytes
+# A finished job's own cgroup, by repo, check and lane (spec #788): peak working-set
+# memory, and CPU throttled seconds. resources.yaml renames only the memory one to argo_ci_check_memory_peak_bytes.
+ci_job_memory_peak_bytes
+ci_job_cpu_throttled_seconds
+# Written by pull-host-1-runner's ci-scratch-reap textfile: last success time, used ratio, entries removed, bytes freed.
+ci_scratch_reap_last_success_timestamp_seconds
+ci_scratch_used_ratio
+ci_scratch_reap_removed_entries
+ci_scratch_reap_freed_bytes
+# A counter's first sample must be 0 (the Agent starts each at 0), or
+# increase() misses its first event.
+# The Agent's, by lane (and repo, check for claims): polls it made, Runs it
+# claimed, the Backlog it saw at its last poll, Runs executing, and 1 while
+# the PBS Guard holds it back.
+ci_agent_polls_total
+ci_agent_claimed_runs_total
+ci_agent_backlog_runs
+ci_agent_active_runs
+ci_agent_guard_paused
+ci_agent_api_requests_total
+# Its slots (configured concurrency), and heads from the github source's last
+# listing not yet looked at (not jobs; finished heads included). By lane.
+ci_agent_slots
+ci_agent_heads_unread
+# The GitHub App installation's hourly budget and what is left of it, from
+# the last GitHub answer (NaN until one). By lane. Served from ci-pull-agent
+# 4172c7ef25d6 (live on pull-host-1 29 Nov 2026).
+ci_agent_github_rate_remaining
+ci_agent_github_rate_limit
+# The Agent's read-only view of the host's backup tasks (PBS): failures
+# counted, the longest running task's age, tasks running now, and the last
+# finished task's duration.
+ci_agent_pbs_task_failures_total
+ci_agent_pbs_longest_task_seconds
+ci_agent_pbs_tasks_running
+ci_agent_pbs_last_task_duration_seconds
+# Time to Notice (GLOSSARY.md) of a commit the Agent's `github` job source saw
+# itself (the direct route): push time to the Agent first recording it. A
+# histogram with the buckets and push-time rule in speed-s2.txt, labels repo
+# and path = pull-host-1 (the Shipper adds host). The cluster's own is
+# argo_workflows_ci_time_to_notice_seconds, path = poller.
+ci_agent_time_to_notice_seconds
+# Time to Feedback (GLOSSARY.md) on the direct route: push time to the Agent
+# posting the commit's final argo-ci/all, only for a commit it recorded first
+# (so each commit counts once, beside the cluster's
+# argo_workflows_ci_time_to_feedback_from_push_seconds, with the same bucket
+# edges). Labels repo and path = pull-host-1. Served from ci-pull-agent 84ac8ff2ca48 (#67).
+ci_agent_time_to_feedback_seconds

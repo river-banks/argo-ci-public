@@ -1,0 +1,11 @@
+# Breaks cel-functions: an admission policy calls flatten(), which Kubernetes
+# 1.32's CEL doesn't have, so the API server refuses the policy and the app's
+# sync fails (as #1206's did on 3 Dec 2026).
+resources:
+  - ../../../../engine
+patches:
+  - target: {kind: ValidatingAdmissionPolicy, name: argo-ci-release-secrets-only-in-release-pods}
+    patch: |-
+      - op: replace
+        path: /spec/validations/0/expression
+        value: "variables.release || !variables.secretLists.flatten().exists(n, n.startsWith('ci-release-'))"

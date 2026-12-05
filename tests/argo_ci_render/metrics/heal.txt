@@ -1,0 +1,8 @@
+# The healer's metrics (engine/heal/heal.sh), served
+# in ci-reconciler's metrics.txt. The metrics rule (rules/metrics.py) reads this.
+argo_ci_heal_fault
+argo_ci_heal_escalated
+argo_ci_heal_actions_total
+argo_ci_heal_last_pass_timestamp_seconds
+argo_ci_heal_last_pass_ok
+argo_ci_reconciler_alert_wakes_total

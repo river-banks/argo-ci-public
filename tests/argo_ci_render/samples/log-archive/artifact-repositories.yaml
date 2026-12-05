@@ -1,0 +1,21 @@
+# Argo's artifact repositories for the Install's namespace: one S3 bucket,
+# key ci-logs, which the Overlay names as its log-store. The Secret
+# ci-logs-s3 holds the bucket's keys; the Install makes it as it likes.
+# No keyFormat: Argo's default, {{workflow.name}}/{{pod.name}}, is where
+# the Status links look.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: artifact-repositories
+  namespace: $(CI_NAMESPACE)
+data:
+  ci-logs: |
+    s3:
+      bucket: ci-logs
+      endpoint: s3.example.org
+      accessKeySecret:
+        name: ci-logs-s3
+        key: accesskey
+      secretKeySecret:
+        name: ci-logs-s3
+        key: secretkey

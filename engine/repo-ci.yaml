@@ -1,0 +1,1643 @@
+# One run per commit: clone the commit, pick the checks this commit needs,
+# mark them pending, run them, and post each result back to the commit on
+# GitHub. Started by github-poller (github-poller.yaml), never by the PR itself.
+#
+# The checks are the files in checks/<owner>.<repo>/ (ConfigMap ci-checks,
+# kustomization.yaml), always as they are on main: a PR changes the files being
+# checked, never what runs. Each check runs in one of three lanes:
+#
+#   plain    The check's own image, reading the clone. For tools that read
+#            the files and run nothing from the PR (gitleaks, checkov,
+#            shellcheck).
+#   sandbox  The check's own image in a sandbox apart from the node's
+#            kernel, with its Services beside it and no Docker, for checks
+#            that run the PR's code (docs/sandbox-lane.md).
+#   vm       A throwaway VM with its own Docker, for checks that boot a
+#            cluster or need Docker.
+# Sandbox and vm checks get the source as a one-time download link, never a
+# credential, and no ServiceAccount token.
+#
+# Only the plain checks run in this run. Once they are done, it hands its
+# sandbox and vm checks to a run of its own (repo-ci-vm.yaml) and ends, so a
+# run slot is held for minutes, not for the hours those checks can wait.
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: repo-ci
+  namespace: $(CI_NAMESPACE)
+spec:
+  entrypoint: ci
+  onExit: on-exit
+  # Time to Feedback (GLOSSARY.md) of this Run: seconds from the Run starting
+  # (the controller's startedAt, so a Run waiting for a slot is not counted:
+  # that wait is Time to Start's) to its result, whatever the result. The Run is one Lane's: repo-ci's is the
+  # plain Lane's, and the Sandbox and VM Checks have a Run of their own
+  # (repo-ci-vm.yaml). The `install` label says which Install it came from.
+  metrics:
+    prometheus:
+      - name: ci_time_to_feedback_seconds
+        help: "Seconds from an Argo CI Run being made to its result."
+        labels:
+          - {key: repo, value: "{{workflow.parameters.repo}}"}
+          - {key: lane, value: plain}
+          - {key: install, value: "$(INSTALL_NAME)"}
+        histogram:
+          buckets: [30, 60, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 7200, 14400, 28800, 86400]
+          value: "{{workflow.duration}}"
+  serviceAccountName: ci-runner
+  arguments:
+    parameters:
+      - name: repo # owner/name, for example octo-org/octo-repo
+      - name: sha # the full 40-character commit
+      - name: ref # pull/<n> or the branch name; picks what "changed" means
+      - name: vm-lane # "on" or "off" for this run only; empty uses ci-limits
+        value: ""
+      # The run's argo-ci/head label (github-poller.yaml), copied to its vm
+      # run so the poller stops that too when the PR moves on. A parameter,
+      # not read from the label, so a run started by hand (no label) still
+      # gets its vm run. That vm run's label is then empty, which no PR or
+      # branch's key matches, so the poller leaves it alone.
+      - name: head
+        value: ""
+      # The Run Record Attempt number of this commit's Checks (ADR 0018):
+      # github-poller's own, seconds since 2026-01-01 when it decided to
+      # start the run. Empty (a rerun, a run started by hand): the run's
+      # creation time on the same scale, so a rerun's number is always
+      # higher than the run before it, and every step of one run, and of its
+      # vm run, works out the same number.
+      - name: attempt
+        value: ""
+      # Set on a vm run only: when the repo-ci run that handed it its checks
+      # was made (epoch seconds), so the vm run's Attempt is its parent's.
+      - name: parent-created
+        value: ""
+      # The Checks the direct route's pull host left to the cluster
+      # (github-poller, route_subset), space-separated: only these run, and
+      # argo-ci/all is left to the pull host, which owns the commit
+      # (docs/direct-route.md). Empty: every Check the commit needs.
+      - name: only
+        value: ""
+  # At most ci-limits/repo-ci runs at once; the rest wait in Pending, and
+  # their time limit only starts once they hold a slot. Without this a
+  # burst of commits all start together, queue on the namespace quota, and the
+  # ones still waiting at the limit end as "CI itself failed".
+  synchronization:
+    semaphores:
+      - configMapKeyRef:
+          name: ci-limits
+          key: repo-ci
+  # Clone and the plain checks, one at a time: minutes, but a plain check
+  # may take up to 30 (run-plain). The vm checks' time is their own run's.
+  activeDeadlineSeconds: 7200
+  # One pod at a time: its steps run one after another anyway (the ci DAG;
+  # limits.yaml sizes the quota on it).
+  parallelism: 1
+  # Keep a passed run for 2 hours and any other for a day: its statuses keep
+  # the outcome, and every pod kept stays with it. The workflow controller
+  # holds every kept run in memory, and on 23 Nov 2026 passed repo-ci and
+  # repo-ci-vm runs were 49 of the 73.6 MiB it held, while passed runs
+  # were kept 6 h. Each controller restart
+  # re-lists every run kept (466 on 17 Oct 2026, after 17 restarts in a
+  # day); the poller decides what to run from the statuses, never from the
+  # runs, so a deleted run is not run again. Of its pods, only those with logs worth
+  # reading stay: clone, the plain checks, and any pod that failed. The
+  # rest go as soon as they succeed: the GitHub steps log nothing useful.
+  # Every pod kept is one more for the cluster's shared controllers (Argo,
+  # policy reports) to track; on 16 Oct runs kept ~450 on one node.
+  ttlStrategy:
+    secondsAfterSuccess: 7200
+    # Failed, Error (which Argo doesn't count as failed) and stopped runs.
+    secondsAfterCompletion: 86400
+  podGC:
+    strategy: OnPodSuccess
+    labelSelector:
+      matchExpressions:
+        - key: argo-ci/keep-logs
+          operator: DoesNotExist
+  # No volume of the run's own (CI speed 24, #969): each pod's work is its
+  # own emptyDir. clone reads the commit there to pick the Checks, and each
+  # plain Check fetches the Tested Commit for itself (run-plain's fetch), so
+  # a run with no plain Check (only Sandbox and VM Checks) makes
+  # no PersistentVolumeClaim and waits for none to bind.
+  # Bounded as the run volume was (2Gi): a pod whose clone outgrows it is
+  # evicted, so a large or hostile tree can't fill a node's disk.
+  volumes:
+    - name: work
+      emptyDir:
+        sizeLimit: 2Gi
+    - name: github-app
+      secret:
+        secretName: ci-github-app
+        defaultMode: 0400
+    - name: ci-scripts
+      configMap:
+        name: ci-scripts
+    - name: ci-checks
+      configMap:
+        name: ci-checks
+    - name: ci-flaky
+      configMap:
+        name: ci-flaky
+        optional: true
+  podMetadata:
+    labels:
+      app.kubernetes.io/part-of: argo-ci
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+
+  # Argo's own helper containers in every pod of this run (init copies
+  # argoexec in, wait collects outputs) ask 20m CPU each, not the
+  # controller's executor default of 100m. That default lives in the
+  # Helm-only controller ConfigMap, so Git sets it here instead. Pods in
+  # argo-ci used at most 0.02 cores in total over 7 days, and the 2 x 100m
+  # was most of what a check pod asked: 8 check pods could not schedule on
+  # 24 Nov 2026 for "Insufficient cpu" with the nodes' requests near full.
+  # The LimitRange's 200m limit still lets them burst. A template's own
+  # podSpecPatch goes on after this one, so pull-lane-router's route (10m)
+  # wins. Kubernetes merges these by container name, so a pod with no wait
+  # container (a resource template) gets a bare one with no image: such a
+  # template deletes it in its own podSpecPatch (render rule
+  # pods-inside-quota).
+  podSpecPatch: '{"initContainers": [{"name": "init", "resources": {"requests": {"cpu": "20m", "memory": "64Mi"}}}], "containers": [{"name": "wait", "resources": {"requests": {"cpu": "20m", "memory": "64Mi"}}}]}'
+
+  templates:
+    - name: ci
+      dag:
+        failFast: false
+        tasks:
+          # clone also marks the Checks pending (mark_pending), so no
+          # pod of its own does that (#969).
+          - name: clone
+            template: clone
+          # One per check, one after another; they take a minute or two
+          # each. A check that couldn't run doesn't stop the others
+          # (failFast: false); on-exit marks it "error".
+          - name: plain
+            template: plain-checks
+            depends: clone
+            arguments:
+              parameters:
+                - name: checks
+                  value: "{{tasks.clone.outputs.parameters.plain}}"
+                - name: tested
+                  value: "{{tasks.clone.outputs.parameters.tested}}"
+          # Hands the sandbox and vm checks to their own run, which waits
+          # for their lanes holding nothing (no run slot, no volume) and sums
+          # up argo-ci/all for the commit. Only after the plain checks,
+          # however they ended, so the vm run never sums up while one of
+          # them is still pending.
+          - name: vm
+            template: create-vm-run
+            depends: "plain.Succeeded || plain.Failed || plain.Errored || plain.Skipped"
+            when: "{{tasks.clone.outputs.parameters.handoff-count}} > 0"
+            arguments:
+              parameters:
+                - name: checks
+                  value: "{{tasks.clone.outputs.parameters.vm}}"
+                - name: sandbox
+                  value: "{{tasks.clone.outputs.parameters.sandbox}}"
+                - name: publish
+                  value: "{{tasks.clone.outputs.parameters.publish}}"
+                - name: tested
+                  value: "{{tasks.clone.outputs.parameters.tested}}"
+                - name: base
+                  value: "{{tasks.clone.outputs.parameters.base}}"
+
+    # Always runs. Any argo-ci/ status still pending on the commit becomes
+    # "error", so a PR never waits on a status that will never come. clone
+    # marks argo-ci/setup pending first, so a run that breaks before picking
+    # its checks turns the commit red even when an earlier run left it green.
+    # Then argo-ci/all sums up the commit's argo-ci/ statuses. If the vm run
+    # was made, its checks and argo-ci/all are left to it. vm-run and
+    # handoff-checks are unset (Argo leaves the text as written) when the run
+    # never got that far; github's finish reads that as no vm run.
+    # A run of only some Checks (only) passes only too: finish then leaves
+    # argo-ci/all alone, since the pull host owns the commit, and closes each
+    # of those Checks still on the pull host's "needs the cluster" when the
+    # run broke before marking them. Its handoff is the vm run, as above, so
+    # a vm Check it marked pending is closed here when the vm run was never
+    # made, and left to the vm run when it was.
+    - name: on-exit
+      steps:
+        - - name: finish
+            when: "'{{workflow.parameters.only}}' == ''"
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: finish
+                - name: run
+                  value: "{{workflow.status}}"
+                - name: failures
+                  value: "{{workflow.failures}}"
+                - name: labels
+                  value: "{{workflow.labels}}"
+                - name: annotations
+                  value: "{{workflow.annotations}}"
+                - name: handoff
+                  value: "{{workflow.outputs.parameters.vm-run}}"
+                - name: checks
+                  value: "{{workflow.outputs.parameters.handoff-checks}}"
+          - name: finish-only
+            when: "'{{workflow.parameters.only}}' != ''"
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: finish
+                - name: run
+                  value: "{{workflow.status}}"
+                - name: failures
+                  value: "{{workflow.failures}}"
+                - name: labels
+                  value: "{{workflow.labels}}"
+                - name: annotations
+                  value: "{{workflow.annotations}}"
+                - name: handoff
+                  value: "{{workflow.outputs.parameters.vm-run}}"
+                - name: checks
+                  value: "{{workflow.outputs.parameters.handoff-checks}}"
+                - name: only
+                  value: "{{workflow.parameters.only}}"
+
+    # Clones the commit onto the run's own volume, then picks the checks.
+    # The token goes in a header for these git commands only, never into
+    # .git/config, so the plain checks that read /work/src can't find it.
+    # Prints the checks as a JSON list of {name, file, lane, image, fetch, runon},
+    # and for a sandbox check its Services (services: the containers
+    # run-sandbox adds, as a JSON list), and for a vm check that makes
+    # images the images it publishes (publish: its header's words): all of
+    # them (checks), split by lane (plain, sandbox, vm; the vm checks that
+    # publish apart, as publish), and those handed to the vm run (handoff:
+    # sandbox and vm) and how many (handoff-count, for the ci DAG's "when").
+    - name: clone
+      # CI's own small step (status post, clone, hand-off): it takes the control
+      # class so a short-handed cluster does not leave a Run Pending with no
+      # check started (8 Nov 2026). Empty where an Overlay sets none.
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      metadata:
+        labels:
+          argo-ci/keep-logs: "true"
+      # A clone takes a minute or two, but nothing bounded it: on 17 Oct
+      # 2026 one ran 32 minutes holding a repo-ci slot. 10 minutes a try;
+      # it starts by removing /work/src, so one more try is safe, and no
+      # retry starts 20 minutes after the first. (A pod on a node whose
+      # kubelet hangs outlives any deadline: only the node coming back ends it.)
+      # Exit 100 is the PR having moved past the commit, which every try
+      # finds again, so it is not retried (#837). A pod that gave no exit
+      # code (evicted, deleted) has lastRetry.exitCode "-1", and is.
+      activeDeadlineSeconds: 600
+      retryStrategy:
+        limit: 1
+        retryPolicy: Always
+        expression: asInt(lastRetry.exitCode) != 100
+        backoff:
+          duration: 10s
+          maxDuration: 20m
+      outputs:
+        parameters:
+          - name: checks
+            valueFrom:
+              path: /tmp/checks.json
+          - name: plain
+            valueFrom:
+              path: /tmp/plain.json
+          - name: sandbox
+            valueFrom:
+              path: /tmp/sandbox.json
+          - name: vm
+            valueFrom:
+              path: /tmp/vm.json
+          - name: publish
+            valueFrom:
+              path: /tmp/publish.json
+          # Global too, for on-exit: the checks it leaves to the vm run.
+          - name: handoff
+            globalName: handoff-checks
+            valueFrom:
+              path: /tmp/handoff.json
+          - name: handoff-count
+            valueFrom:
+              path: /tmp/handoff-count
+          # The commit the checks run on: the PR merged into its base, or
+          # the commit itself on a branch. The vm run gets it as a
+          # parameter.
+          - name: tested
+            valueFrom:
+              path: /tmp/tested
+          # The PR's base commit (tested's first parent), or empty on a
+          # branch: the Checks' CI_BASE_SHA.
+          - name: base
+            valueFrom:
+              path: /tmp/base
+          # record.sh's count of events it could not send (0 if none).
+          - name: record-failures
+            valueFrom:
+              path: /tmp/record-failures
+              default: "0"
+      metrics:
+        prometheus:
+          - name: ci_record_send_failures_total
+            help: "Run Record events that could not be sent, after retries."
+            labels:
+              - {key: step, value: clone}
+            when: "'{{outputs.parameters.record-failures}}' != '0'"
+            counter:
+              value: "{{outputs.parameters.record-failures}}"
+      script:
+        image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        command: [sh]
+        env:
+          - name: REPO
+            value: "{{workflow.parameters.repo}}"
+          - name: SHA
+            value: "{{workflow.parameters.sha}}"
+          - name: REF
+            value: "{{workflow.parameters.ref}}"
+          # Only these Checks (repo-ci's only); empty: all the commit needs.
+          - name: ONLY
+            value: "{{workflow.parameters.only}}"
+          # "on" lets vm checks run; anything else fails each one the
+          # commit needs with "VM lane not available". The run's vm-lane
+          # parameter wins over ci-limits (limits.yaml).
+          # The uid makes each run's link its own: ci-rerun starts a
+          # commit again under the same name, and finish counts only the
+          # statuses carrying this run's link.
+          - name: TARGET_URL
+            value: "$(ARGO_UI)/workflows/$(CI_NAMESPACE)/{{workflow.name}}?uid={{workflow.uid}}"
+          # The Install's name, for the pending Statuses' words.
+          - name: INSTALL_NAME
+            value: "$(INSTALL_NAME)"
+          # The Run Record (ADR 0018), as the github template has it.
+          - name: RECORD_SEND
+            value: "$(RECORD_SEND)"
+          - name: RECORD_URL
+            value: "$(RECORD_URL)"
+          - name: RUN_NAME
+            value: "{{workflow.name}}"
+          - name: RUN_CREATED
+            value: "{{workflow.creationTimestamp.s}}"
+          - name: ATTEMPT
+            value: "{{workflow.parameters.attempt}}"
+          - name: PARENT_CREATED
+            value: ""
+          - name: ATTEMPT_BUMP
+            value: "0"
+          - name: VM_LANE_RUN
+            value: "{{workflow.parameters.vm-lane}}"
+          - name: VM_LANE
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: vm-lane
+                optional: true
+          # "on" lets sandbox checks run; anything else fails each one the
+          # commit needs with "Sandbox lane not available" (limits.yaml).
+          - name: SANDBOX_LANE
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: sandbox-lane
+                optional: true
+          # The Pull Lane names a sandbox check's `# argo-ci run-on:` header
+          # may use, space separated (limits.yaml). A name not listed runs the
+          # check in the Sandbox Lane as if the header were not there.
+          - name: RUN_ON_LANES
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: run-on-lanes
+                optional: true
+          # report (the default) or enforce: whether a failing _org or
+          # _type- Check fails the commit (limits.yaml).
+          - name: RING_MODE
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: ring-mode
+                optional: true
+          # The Pull Lane lane that gets every vm check first, and the golden
+          # VM image file it boots (limits.yaml). Empty: vm checks run in the
+          # cluster's VM only.
+          - name: VM_RUN_ON
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: vm-run-on
+                optional: true
+          - name: VM_RUN_ON_IMAGE
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: vm-run-on-image
+                optional: true
+          # The Overlay's image-mirror: "from=to" prefixes for the images a
+          # sandbox check's header names (docs/sandbox-lane.md).
+          - name: IMAGE_MIRROR
+            value: "$(IMAGE_MIRROR)"
+          # Every git transfer that stalls below 1 KB/s for a minute fails,
+          # rather than waiting out the deadline.
+          - name: GIT_HTTP_LOW_SPEED_LIMIT
+            value: "1000"
+          - name: GIT_HTTP_LOW_SPEED_TIME
+            value: "60"
+        volumeMounts:
+          - name: work
+            mountPath: /work
+          - name: github-app
+            mountPath: /github-app
+            readOnly: true
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+          - name: ci-checks
+            mountPath: /ci-checks
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        source: |
+          set -eu
+          case "$SHA" in *[!0-9a-f]* | "") echo "not a commit: $SHA" >&2; exit 1 ;; esac
+          [ "${#SHA}" -eq 40 ] || { echo "not a full commit: $SHA" >&2; exit 1; }
+          . /ci-scripts/github.sh
+          # The Run Record (ADR 0018): what this step leaves out is sent as a
+          # Skipped event with its Skip Reason, from the code that decides
+          # it. record_event never fails the step, and with record-send off
+          # it makes no call. Only a pull request has an Entry.
+          . /ci-scripts/record.sh
+          case "$REF" in pull/[0-9]*) PR=${REF#pull/}; PR=${PR%%/*} ;; *) PR= ;; esac
+          case "$PR" in *[!0-9]*) PR= ;; esac
+          SEEN=
+          if [ "${RECORD_SEND:-}" = 1 ] && [ -n "$PR" ]; then
+            case "$PARENT_CREATED" in "" | *[!0-9]*) PARENT_CREATED=$RUN_CREATED ;; esac
+            case "$ATTEMPT" in "" | *[!0-9]*) ATTEMPT=$((PARENT_CREATED - 1767225600)) ;; esac
+            SEEN=$(jq -rn --argjson s "$PARENT_CREATED" '$s | todate' 2>/dev/null) || SEEN=
+          fi
+          # rec TYPE field=value ...: also sends the Check's words (name,
+          # looks_for, plain) from /tmp/words/<check>, written where the
+          # Check's file is read, and its Band from its ring=.
+          mkdir -p /tmp/words
+          rec() {
+            [ -n "$SEEN" ] || return 0
+            _t=$1
+            shift
+            _c= _r=
+            for _kv; do
+              case "$_kv" in check=*) _c=${_kv#check=} ;; ring=*) _r=${_kv#ring=} ;; esac
+            done
+            set -- "$@" "band=$(band_of "$_r")"
+            if [ -n "$_c" ] && [ -f "/tmp/words/$_c" ]; then
+              set -- "$@" "name=$(jq -r '.label' "/tmp/words/$_c")" "looks_for=$(jq -r '.looks' "/tmp/words/$_c")" \
+                "plain=$(jq -r '.plain' "/tmp/words/$_c")"
+            fi
+            record_event "$_t" repo="$REPO" pr="$PR" head="$SHA" run="$RUN_NAME" attempt="$ATTEMPT" seen="$SEEN" "$@"
+          }
+          TOKEN=$(installation_token "$REPO")
+          # Pending until mark_pending (the end of this step) marks the
+          # checks; on-exit turns it
+          # into "error" if this run stops before then.
+          set_status "$REPO" "$SHA" pending argo-ci/setup "Picking the checks"
+          header="http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          rm -rf /work/src
+          git -c "$header" clone --quiet --no-checkout "https://github.com/$REPO.git" /work/src
+          git -C /work/src -c "$header" fetch --quiet origin "$SHA"
+          git -C /work/src checkout --quiet --detach "$SHA"
+          git -C /work/src log -1 --oneline
+
+          # What changed: for a PR, since where it left the default branch
+          # (as GitHub's path filters do). The default branch runs every
+          # check: the poller sees only its newest commit, so a push or two
+          # merges in one poll would hide earlier changes.
+          cd /work/src
+          default=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+          default=${default#origin/}
+          base=
+          if [ "$REF" != "$default" ]; then
+            base=$(git merge-base "origin/$default" "$SHA" || true)
+          fi
+          if [ -n "$base" ]; then
+            git diff --name-only --no-renames "$base" "$SHA" >/tmp/changed
+            echo "$(wc -l </tmp/changed) files changed since ${base%"${base#???????}"}"
+          else
+            echo "default branch or no base commit: running every check"
+          fi
+
+          # A PR runs merged into its base branch, as Actions' pull_request
+          # runs did, so a branch cut before main gained a file isn't failed
+          # for missing it. GitHub makes the merge (refs/pull/<n>/merge) a
+          # little after each push or move of the base, and the ref can lag,
+          # so wait until the ref, the API's merge commit and $SHA agree. A
+          # failed API call is waited out like an unfinished merge.
+          # Statuses still go on the PR's own commit.
+          printf '%s' "$SHA" >/tmp/tested
+          # The PR's base for the Checks (CI_BASE_SHA): the base branch commit
+          # the merge commit sits on, so a Check that reads history (the
+          # secret scans) can read only the commits the PR adds. Only for a
+          # PR into the default branch, whose pushes scan the whole history:
+          # a PR into another branch (a stacked PR) may sit on commits no
+          # scan has read yet, so it reads the whole history, as a branch
+          # push does (empty).
+          : >/tmp/base
+          case "$REF" in
+            pull/*)
+              n=${REF#pull/}
+              tested=
+              for _ in $(seq 36); do
+                pr=$(gh_api GET "/repos/$REPO/pulls/$n") || pr='{}'
+                head=$(printf '%s' "$pr" | jq -r '.head.sha // empty')
+                # moved-past begin
+                if [ -n "$head" ] && [ "$head" != "$SHA" ]; then
+                  # The poller starts a run for the new commit. Exit 100:
+                  # retryStrategy doesn't retry it.
+                  echo "PR $n has moved past $SHA" >&2
+                  exit 100
+                fi
+                # moved-past end
+                case "$(printf '%s' "$pr" | jq -r '.mergeable')" in
+                  false)
+                    set_status "$REPO" "$SHA" failure argo-ci/setup "Conflicts with its base branch: merge or rebase it"
+                    exit 1 ;;
+                  true)
+                    merge=$(printf '%s' "$pr" | jq -r '.merge_commit_sha // empty')
+                    if [ -n "$merge" ] &&
+                      git -c "$header" fetch --quiet origin "refs/pull/$n/merge" &&
+                      [ "$(git rev-parse FETCH_HEAD)" = "$merge" ] &&
+                      [ "$(git rev-parse "$merge^2")" = "$SHA" ]; then
+                      tested=$merge
+                      break
+                    fi ;;
+                esac
+                sleep 5
+              done
+              if [ -z "$tested" ]; then
+                set_status "$REPO" "$SHA" failure argo-ci/setup "GitHub hasn't made this PR's merge commit: push again"
+                exit 1
+              fi
+              git checkout --quiet --detach "$tested"
+              printf '%s' "$tested" >/tmp/tested
+              if printf '%s' "$pr" | jq -e '.base.ref != null and .base.ref == .base.repo.default_branch' >/dev/null; then
+                git rev-parse --verify --quiet "$tested^1" >/tmp/base || : >/tmp/base
+              fi
+              echo "testing $SHA merged into $(git rev-parse --short "$tested^1"): $tested" ;;
+          esac
+
+          # paths: space-separated patterns; ** and * both match across /.
+          touches() {
+            [ -n "$base" ] || return 0
+            set -f
+            for p in $1; do
+              p=$(printf '%s' "$p" | sed 's/\*\*/*/g')
+              while IFS= read -r f; do
+                # shellcheck disable=SC2254
+                case "$f" in $p) set +f; return 0 ;; esac
+              done </tmp/changed
+            done
+            set +f
+            return 1
+          }
+          field() { sed -n "s/^# argo-ci $1: *//p" "$path" | head -n 1; }
+          pinned() { printf '%s' "$1" | grep -Eq '^[a-z0-9][a-z0-9./_-]*:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}$'; }
+          # An image as the Install pulls it: Docker Hub's short names made
+          # whole, then the first image-mirror prefix that matches swapped.
+          mirror() {
+            i=$1
+            case "${i%%/*}" in
+              "$i") i=docker.io/library/$i ;;
+              *.* | *:* | localhost) ;;
+              *) i=docker.io/$i ;;
+            esac
+            for m in $IMAGE_MIRROR; do
+              case "$i" in "${m%%=*}"*) i="${m#*=}${i#"${m%%=*}"}"; break ;; esac
+            done
+            printf '%s' "$i"
+          }
+          # A sandbox check's Services, as the containers run-sandbox adds:
+          #   # argo-ci service: <name> <image>:<tag>@sha256:<digest> <port>
+          #   # argo-ci service-env: <name> KEY=value ...
+          #   # argo-ci service-command: <name> <word> ...
+          # service-command (the image's entrypoint then cmd) is required:
+          # without a command Argo reads the image's config from the registry
+          # while it builds the pod, and the check errors if the mirror can't
+          # serve it then.
+          # Each runs as the pod's user, locked down like the check, and is
+          # reached on 127.0.0.1:<port>. Requests from the gVisor trial: a
+          # Postgres Service took about 150Mi.
+          services() {
+            out='[]' names=' '
+            sed -n 's/^# argo-ci service: *//p' "$path" >/tmp/services
+            while read -r sname simage sport extra; do
+              case "$sname" in "" | *[!a-z0-9-]*) echo "$file: bad Service name: $sname" >&2; return 1 ;; esac
+              pinned "$simage" || { echo "$file: Service $sname's image must be pinned (name:tag@sha256:...): $simage" >&2; return 1; }
+              case "$sport" in "" | *[!0-9]*) echo "$file: Service $sname needs a port" >&2; return 1 ;; esac
+              [ -z "$extra" ] || { echo "$file: Service $sname: env goes on a service-env line" >&2; return 1; }
+              case "$names" in *" $sname "*) echo "$file: two Services named $sname" >&2; return 1 ;; esac
+              names="$names$sname "
+              env=$(sed -n "s/^# argo-ci service-env: *$sname  *//p" "$path" | tr '\n' ' ')
+              for kv in $env; do
+                case "$kv" in [A-Za-z_]*=*) ;; *) echo "$file: Service $sname env $kv is not KEY=value" >&2; return 1 ;; esac
+              done
+              cmd=$(sed -n "s/^# argo-ci service-command: *$sname  *//p" "$path")
+              case "$(printf '%s' "$cmd" | grep -c .)" in
+                0) echo "$file: Service $sname needs a service-command line" >&2; return 1 ;;
+                1) ;;
+                *) echo "$file: Service $sname has two service-command lines" >&2; return 1 ;;
+              esac
+              out=$(printf '%s' "$out" | jq -c --arg n "$sname" --arg i "$(mirror "$simage")" \
+                --argjson p "$sport" --arg env "$env" --arg cmd "$cmd" '. + [{
+                  name: ("service-" + $n), image: $i,
+                  ports: [{containerPort: $p}],
+                  env: [$env | splits(" +") | select(. != "")
+                    | {name: (split("=")[0]), value: (.[(index("=") + 1):])}],
+                  securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}},
+                  resources: {requests: {cpu: "100m", memory: "192Mi"}, limits: {cpu: "500m", memory: "512Mi"}},
+                  command: [$cmd | splits(" +") | select(. != "")]
+                }]')
+            done </tmp/services
+            for e in $(sed -n -e 's/^# argo-ci service-env: *\([^ ]*\).*/\1/p' \
+              -e 's/^# argo-ci service-command: *\([^ ]*\).*/\1/p' "$path"); do
+              case "$names" in *" $e "*) ;; *) echo "$file: service-env or service-command for $e, which is no Service" >&2; return 1 ;; esac
+            done
+            printf '%s' "$out"
+          }
+          # For a check that paths skip: its skip-status won't come now, so
+          # pass it, and a PR that requires it doesn't wait forever.
+          pass_skip_status() {
+            [ -n "$skip_status" ] || return 0
+            set_status "$REPO" "$SHA" success "${skip_status%% *}" \
+              "$(printf '%s: nothing changed under %s' "${skip_status#* }" "$paths" | cut -c1-140)"
+          }
+          # A Check the pull host handed over (repo-ci's only) that this run
+          # skips gets a passed Status with this run's link, with the reason,
+          # so the pull host's "needs the cluster" is answered and its
+          # argo-ci/all can sum it. A Check nobody handed over posts nothing.
+          only_skipped() {
+            [ -n "$ONLY" ] || return 0
+            set_status "$REPO" "$SHA" success "argo-ci/$name" "$(printf 'Skipped: %s' "$1" | cut -c1-140)"
+          }
+          lane_on() {
+            case "$1" in
+              plain) return 0 ;;
+              sandbox) [ "${SANDBOX_LANE:-off}" = on ] ;;
+              vm) [ "${VM_LANE_RUN:-${VM_LANE:-off}}" = on ] ;;
+            esac
+          }
+
+          # The Checks come in three rings (ring_candidates, scripts.yaml):
+          # _org (every repo), _type-<type> (every repo of a type detected
+          # from its files, or the repo's ci-type property) and the repo's
+          # own, which can add to a type Check or replace it.
+          types=$(repo_types /work/src "$(repo_type_override "$REPO")" | tr '\n' ' ')
+          echo "types: ${types:-none}"
+          ring_candidates "$REPO" "$types" >/tmp/candidates
+          # A type with no Check of its own was skipped without a word: say
+          # so. The "Check" is named like the files it would have come from.
+          for t in $types; do
+            set -- "${CI_CHECKS:-/ci-checks}"/_type-"$t".*.sh
+            [ ! -e "$1" ] || continue
+            echo "skip _type-$t: no Check of type $t"
+            rec skipped check="_type-$t" ring=type reason_code=no_check_of_type reason_text="no Check of type $t"
+          done
+          echo '[]' >/tmp/checks.json
+          found='' lane_off=''
+          # A branch head reuses the passes of the PR whose merge made it,
+          # looked up once, at its first reuse Check (merged_pr).
+          case "$REF" in pull/[0-9]*) reuse_pr=${REF#pull/} ;; *) reuse_pr=branch ;; esac
+          while read -r ring file name <&3; do
+            # A run of only some Checks: the pull host runs the rest.
+            if [ -n "$ONLY" ]; then
+              case " $ONLY " in *" $name "*) ;; *) continue ;; esac
+              echo "$name" >>/tmp/only-found
+            fi
+            path=/ci-checks/$file
+            lane=$(field lane)
+            runon=$(field run-on)
+            image=$(field image)
+            paths=$(field paths)
+            if [ -z "$paths" ] && [ "$ring" = type ]; then
+              # _type-<type>.<name>.sh: the type's default paths.
+              ttype=${file#_type-}
+              paths=$(type_default_paths "${ttype%%.*}")
+            fi
+            fetch=$(field fetch)
+            # "<context> <description>": a status that something outside
+            # Argo CI posts once this check has run (a deploy's, say).
+            skip_status=$(field skip-status)
+            # project/name of each image the check makes (vm-publish-check
+            # in repo-ci-vm.yaml).
+            publish=$(field publish)
+            for i in $publish; do
+              case "$lane $i" in
+                "vm "[a-z0-9]*/[a-z0-9]*) case "$i" in */*/* | *[!a-z0-9/._-]*) false ;; esac ;;
+                *) false ;;
+              esac || { echo "$file: publish needs the vm lane and project/name images, not $i" >&2; exit 1; }
+            done
+            # "<branch> <secret> <owner/repo>": after the check passes on
+            # <branch>, the release step (vm-publish-check, repo-ci-vm.yaml)
+            # runs the check's release mode in release-image (pinned) with an
+            # installation token for <owner/repo> from the GitHub App key in
+            # Secret <secret>.
+            release=$(field release) rbranch='' rsecret='' rrepo=''
+            release_image=$(field release-image)
+            if [ -n "$release" ] || [ -n "$release_image" ]; then
+              rbranch=$(printf '%s\n' "$release" | awk '{print $1}')
+              rsecret=$(printf '%s\n' "$release" | awk '{print $2}')
+              rrepo=$(printf '%s\n' "$release" | awk '{print $3}')
+              [ "$lane" = vm ] && [ -z "$publish" ] && [ "$(printf '%s\n' "$release" | awk '{print NF}')" = 3 ] || {
+                echo "$file: release needs the vm lane, no publish, and <branch> <secret> <owner/repo>" >&2; exit 1; }
+              case "$rbranch" in
+                -* | pull/* | *[!A-Za-z0-9._/-]* | *..*) echo "$file: release branch is not a plain branch name: $rbranch" >&2; exit 1 ;;
+              esac
+              case "$rsecret" in
+                -* | *[!a-z0-9-]*) echo "$file: release secret is not a Secret name: $rsecret" >&2; exit 1 ;;
+              esac
+              case "$rrepo" in
+                */*/* | *[!A-Za-z0-9._/-]*) echo "$file: release repo is not owner/name: $rrepo" >&2; exit 1 ;;
+                [A-Za-z0-9]*/[A-Za-z0-9._-]*) ;;
+                *) echo "$file: release repo is not owner/name: $rrepo" >&2; exit 1 ;;
+              esac
+              pinned "$release_image" || { echo "$file: a release check needs release-image, pinned (name:tag@sha256:...)" >&2; exit 1; }
+              release_image=$(mirror "$release_image")
+            fi
+            # The publish check's own lock (vm-publish-check's second mutex).
+            # A release run of its branch takes ci-release-<owner>.<repo>, one
+            # name for every run, so two commits of the branch never release
+            # to the same repo at once: the later one waits, holding no VM,
+            # and its stale gate then skips it if it is no longer the head.
+            # Anything else gets a name only this run uses, so it never waits.
+            if [ -n "$rbranch" ] && [ "$REF" = "$rbranch" ]; then
+              release_lock="ci-release-$(printf '%s' "$rrepo" | tr 'A-Z/' 'a-z.')"
+            else
+              release_lock="$RUN_NAME-publish-$name"
+            fi
+            # The Check's words, for the Run Record (spec #673), kept for the
+            # events below and carried in the Check's item for its Queued event.
+            jq -cn --arg label "$(check_word "$path" name 128)" --arg looks "$(check_word "$path" looks-for 512)" \
+              --arg plain "$(check_word "$path" plain 2000)" --arg band "$(band_of "$ring")" \
+              '{label: $label, looks: $looks, plain: $plain, band: $band}' >"/tmp/words/$name"
+            svc='[]'
+            case "$lane" in
+              plain) [ -n "$image" ] || { echo "$file: a plain check needs an image" >&2; exit 1; } ;;
+              sandbox)
+                pinned "$image" || { echo "$file: a sandbox check needs a pinned image (name:tag@sha256:...)" >&2; exit 1; }
+                image=$(mirror "$image")
+                svc=$(services) ;;
+              vm) ;;
+              *) echo "$file: lane must be plain, sandbox or vm" >&2; exit 1 ;;
+            esac
+            case "$runon" in
+              "") ;;
+              *[!a-z0-9-]*) echo "$file: run-on must be a lane name (a-z, 0-9, -): $runon" >&2; exit 1 ;;
+              *)
+                # A host runs the check's file, its download and its
+                # Services: no VM, and no cluster Secret.
+                if [ "$lane" != sandbox ]; then
+                  echo "$file: only a sandbox check can have run-on" >&2
+                  exit 1
+                fi
+                case " ${RUN_ON_LANES:-} " in *" $runon "*) ;; *) runon='' ;; esac ;;
+            esac
+            # `# argo-ci fallback: none`: a routed sandbox check the Sandbox
+            # Lane can't answer (it needs the host's git history), offered to
+            # the host again rather than run there (repo-ci-vm routed-check).
+            # fallback-rule begin
+            case "$(field fallback | tr -d ' ')" in
+              "") ;;
+              none)
+                if [ "$lane" != sandbox ] || [ -z "$(field run-on)" ]; then
+                  echo "$file: fallback: none needs a sandbox check with run-on" >&2
+                  exit 1
+                fi ;;
+              *) echo "$file: fallback must be none: $(field fallback)" >&2; exit 1 ;;
+            esac
+            # Its lane is not routed here (not in run-on-lanes, so runon was
+            # cleared above): it can't run anywhere, so it fails as not run.
+            unrouted=''
+            if [ "$(field fallback | tr -d ' ')" = none ] && [ -z "$runon" ]; then unrouted=$(field run-on); fi
+            # fallback-rule end
+            # A routed lane (and its image) gets every vm check first; the
+            # cluster's VM is the fallback (repo-ci-vm.yaml).
+            if [ "$lane" = vm ] && [ -n "${VM_RUN_ON:-}" ]; then
+              case "$VM_RUN_ON" in
+                *[!a-z0-9-]*) echo "ci-limits vm-run-on must be a lane name (a-z, 0-9, -): $VM_RUN_ON" >&2; exit 1 ;;
+              esac
+              [ -n "${VM_RUN_ON_IMAGE:-}" ] || { echo "ci-limits vm-run-on needs vm-run-on-image" >&2; exit 1; }
+              runon=$VM_RUN_ON image=$VM_RUN_ON_IMAGE
+            fi
+            if [ "$lane" != sandbox ] && grep -q '^# argo-ci service' "$path"; then
+              echo "$file: only a sandbox check can have Services" >&2
+              exit 1
+            fi
+            if [ -n "$skip_status" ]; then
+              case "${skip_status%% *}" in
+                "" | "$skip_status" | argo-ci/* | *[!a-z0-9/._-]*)
+                  echo "$file: skip-status must be <context> <description>, outside argo-ci/" >&2
+                  exit 1 ;;
+              esac
+            fi
+            if grep -q '^# argo-ci timeout:' "$path"; then
+              [ "$lane" = vm ] || [ "$lane" = sandbox ] || { echo "$file: only a vm or sandbox check can have a timeout" >&2; exit 1; }
+              timeout_minutes "$path" >/dev/null || exit 1
+            fi
+            check_moment "$path" || exit 1
+            # `# argo-ci shards: N` (2 to 8, a sandbox check, or a vm check on
+            # a routed lane) runs the check N times, each with CI_SHARD (1..N)
+            # and CI_SHARDS, and joins the results into argo-ci/<name> (github
+            # report). A vm check off a routed lane has one VM: run it whole.
+            # So does a publishing one: vm-publish-check always takes the
+            # cluster's VM and carries no shard, so its shards would never join.
+            # shards-rule begin
+            shards=$(field shards | tr -d ' ')
+            case "$shards" in
+              "") ;;
+              [2-8])
+                [ "$lane" = vm ] || [ "$lane" = sandbox ] || { echo "$file: only a vm or sandbox check can have shards" >&2; exit 1; }
+                if [ "$lane" = vm ] && [ -n "$publish$rbranch" ]; then
+                  echo "note $name: a check that publishes images or releases runs on the cluster's VM; running it whole"
+                  shards=
+                elif [ "$lane" = vm ] && [ -z "$runon" ]; then
+                  echo "note $name: shards needs a routed vm lane (ci-limits vm-run-on); running it whole"
+                  shards=
+                fi ;;
+              *) echo "$file: shards must be a number from 2 to 8: $shards" >&2; exit 1 ;;
+            esac
+            # shards-rule end
+            found=1
+            # A ring Check marked `# argo-ci pr-skip-when: <name>` is Skipped
+            # on a pull request of a repo with its own <name> Check, which
+            # covers the same ground (pr_covered, scripts.yaml). Branch
+            # pushes and the Nightly Scan still run it.
+            case "$ring:$REF" in
+              repo:*) ;;
+              *:pull/[0-9]*)
+                if covered=$(pr_covered "$REPO" "$file"); then
+                  echo "skip $name: $covered"
+                  rec skipped check="$name" ring="$ring" lane="$lane" reason_code=covered_by_repo_check \
+                    reason_text="$(printf '%s' "$covered" | cut -c1-256)"
+                  only_skipped "$covered"
+                  continue
+                fi ;;
+            esac
+            # Before the lane check, so a check that paths skip posts its
+            # skip-status even while its lane is off.
+            if [ -n "$paths" ] && ! touches "$paths"; then
+              echo "skip $name: nothing changed under $paths"
+              pass_skip_status
+              rec skipped check="$name" ring="$ring" lane="$lane" reason_code=no_changed_file \
+                reason_text="$(printf 'nothing changed under %s' "$paths" | cut -c1-256)"
+              only_skipped "nothing changed under $paths"
+              continue
+            fi
+            if [ -n "$unrouted" ]; then
+              echo "skip $name: fallback: none, and $unrouted is not in run-on-lanes"
+              # Same ring rule as a lane that is off, just below.
+              if [ "$ring" = repo ] || [ "${RING_MODE:-report}" = enforce ]; then
+                lane_off="$lane_off $name:route-$unrouted:$ring"
+              else
+                rec skipped check="$name" ring="$ring" lane="$lane" reason_code=lane_off_report_only \
+                  reason_text="fallback: none, $unrouted is not in run-on-lanes and this Check is report-only"
+                only_skipped "$unrouted is not routed here and this Check is report-only"
+              fi
+              continue
+            fi
+            if ! lane_on "$lane"; then
+              echo "skip $name: the $lane lane is off ($lane-lane)"
+              # A ring Check nobody enforces yet is not failed for that.
+              if [ "$ring" = repo ] || [ "${RING_MODE:-report}" = enforce ]; then
+                lane_off="$lane_off $name:$lane:$ring"
+              else
+                rec skipped check="$name" ring="$ring" lane="$lane" reason_code=lane_off_report_only \
+                  reason_text="the $lane lane is off and this Check is report-only"
+                only_skipped "the $lane lane is off and this Check is report-only"
+              fi
+              continue
+            fi
+            # A Check that says "# argo-ci reuse: tree" is not run again
+            # when an earlier commit of this PR passed it with the same
+            # files under its paths, script and image (reuse_lookup,
+            # scripts.yaml). Its result is posted here, on this run's link,
+            # so argo-ci/all counts it. On a branch head the commits are
+            # those of the PR whose merge made it: a PR tests its merge
+            # into the base, so when the base did not move the merge
+            # commit's files are the ones that PR's last run tested.
+            if [ "$(field reuse)" = tree ] && [ -z "$fetch" ] && [ "$reuse_pr" = branch ]; then
+              reuse_pr=$(merged_pr "$REPO" "$SHA" "$REF")
+              echo "reuse: $REF head merged ${reuse_pr:+PR #}${reuse_pr:-no PR}"
+            fi
+            if [ "$(field reuse)" = tree ] && [ -z "$fetch" ] && [ -n "$reuse_pr" ]; then
+              key=$(reuse_key "$name" "$path" "$lane:$image" "$(paths_tree_hash /work/src HEAD "$paths")")
+              if [ ! -e /tmp/prior.json ]; then
+                me=$(ci_login) || me=
+                echo '[]' >/tmp/prior.json
+                if [ -n "$me" ]; then
+                  for c in "$SHA" $(gh_api GET "/repos/$REPO/pulls/$reuse_pr/commits?per_page=100" \
+                      | jq -r --arg s "$SHA" '[.[].sha | select(. != $s)] | reverse | .[:10][]'); do
+                    st=$(ci_statuses "$REPO" "$c" "$me" argo-ci) || continue
+                    prior_add /tmp/prior.json "$c" "$st"
+                  done
+                fi
+              fi
+              hit=$(reuse_lookup "$name" "$key" "$(cat /tmp/prior.json)")
+              set_status "$REPO" "$SHA" success "argo-ci-key/$name" "$key"
+              if [ -n "$hit" ]; then
+                set_status "$REPO" "$SHA" success "argo-ci/$name" "Reused from $(printf '%s' "${hit%% *}" | cut -c1-7): same files, script and image"
+                rec passed check="$name" ring="$ring" lane="$lane" reason_text="Reused from $(printf '%s' "${hit%% *}" | cut -c1-7): same files, script and image"
+                echo "reuse $name: ${hit%% *}"
+                continue
+              fi
+            fi
+            # services goes in as a JSON list, not a string: Argo fills
+            # item.services with a string item's JSON text, its quotes
+            # still escaped, so podSpecPatch would not parse.
+            # A sharded check is N items, "<name>-<i>of<N>", each carrying its
+            # group (<name>), shard and shards; the rest carry them empty,
+            # since Argo fails on an item field that is missing.
+            for shard in $(if [ -n "$shards" ]; then seq 1 "$shards"; else echo 0; fi); do
+              iname=$name group='' ishard='' ishards=''
+              if [ "$shard" -gt 0 ]; then
+                iname="$name-${shard}of${shards}" group=$name ishard=$shard ishards=$shards
+                echo "run  $iname ($lane, $ring, shard $shard of $shards)"
+              else
+                echo "run  $name ($lane, $ring)"
+              fi
+              jq -c --slurpfile w "/tmp/words/$name" --arg name "$iname" --arg file "$file" --arg lane "$lane" --arg ring "$ring" \
+                --arg image "$image" --arg fetch "$fetch" --arg runon "$runon" --arg moment "$(moment_of "$path")" --argjson services "$svc" \
+                --arg group "$group" --arg shard "$ishard" --arg shards "$ishards" --arg publish "$publish" \
+                --arg release "$rbranch" --arg release_secret "$rsecret" --arg release_repo "$rrepo" --arg release_image "$release_image" \
+                --arg release_lock "$release_lock" \
+                '. + [{name: $name, file: $file, ring: $ring, lane: $lane, image: $image, fetch: $fetch, runon: $runon, moment: $moment,
+                  group: $group, shard: $shard, shards: $shards} + $w[0]
+                  + (if $lane == "sandbox" then {services: $services} else {} end)
+                  + (if $publish != "" or $release != "" then {publish: $publish, release: $release, release_secret: $release_secret,
+                      release_repo: $release_repo, release_image: $release_image, release_lock: $release_lock} else {} end)]' \
+                /tmp/checks.json >/tmp/checks.next
+              mv /tmp/checks.next /tmp/checks.json
+            done
+          done 3</tmp/candidates
+          # A Check the pull host left to the cluster that the cluster has
+          # none of fails on its own, so the pull host's sum can't pass
+          # without it and doesn't wait for ever. Failed in the Run Record
+          # too, as a Check on a lane that is off is below. With no
+          # file here its ring is unknown: it is recorded as the repo's own.
+          for n in $ONLY; do
+            grep -qxF "$n" /tmp/only-found 2>/dev/null && continue
+            set_status "$REPO" "$SHA" failure "argo-ci/$n" "Not run: the cluster has no Check $n"
+            rec failed check="$n" ring=repo reason_text="Not run: the cluster has no Check $n" report_only=false
+            echo "only: no Check $n here"
+          done
+          [ -n "$found" ] || { echo "no checks for $REPO in ci-checks" >&2; exit 1; }
+          jq -c '[.[] | select(.lane == "plain")]' /tmp/checks.json >/tmp/plain.json
+          jq -c '[.[] | select(.lane == "sandbox")]' /tmp/checks.json >/tmp/sandbox.json
+          # A releasing check goes with the publishing ones (vm-publish-check);
+          # each of those items carries publish, release and release_image.
+          jq -c '[.[] | select(.lane == "vm" and (.publish // "") == "" and (.release // "") == "")]' /tmp/checks.json >/tmp/vm.json
+          jq -c '[.[] | select(.lane == "vm" and ((.publish // "") != "" or (.release // "") != ""))]' /tmp/checks.json >/tmp/publish.json
+          jq -c '[.[] | select(.lane != "plain")]' /tmp/checks.json >/tmp/handoff.json
+          printf '%s' "$(jq length /tmp/handoff.json)" >/tmp/handoff-count
+          # Each check this commit needs but its lane can't run fails on its
+          # own, with this run's link, so it shows as not run rather than
+          # passed, and argo-ci/all (finish) can't pass without it.
+          for c in $lane_off; do
+            n=${c%%:*} rest=${c#*:}
+            l=${rest%%:*} r=${rest#*:}
+            case "$l" in
+              vm) set_status "$REPO" "$SHA" failure "argo-ci/$n" "VM lane not available"; why="VM lane not available" ;;
+              route-*) why="Not run: ${l#route-} is not routed here, and this Check can't run in the Sandbox Lane"
+                set_status "$REPO" "$SHA" failure "argo-ci/$n" "$why" ;;
+              *) set_status "$REPO" "$SHA" failure "argo-ci/$n" "Sandbox lane not available"; why="Sandbox lane not available" ;;
+            esac
+            # Failed, not Skipped: the Merge Gate must not pass without it.
+            # The Run Record's lane is a lane name: a route-<host> one is the
+            # sandbox Check's, with the host in its text.
+            case "$l" in route-*) l=sandbox ;; esac
+            rec failed check="$n" ring="$r" lane="$l" reason_text="$why" report_only=false
+          done
+          # The Checks this commit runs, pending with this run's link, as
+          # ci-report's pending action did in a pod of its own (CI speed 24,
+          # #969): one serial pod less before the first Check starts. The vm
+          # run leaves them as they are (its pending-posted). A Queued event
+          # for each, with where it waits, as rec_queued in ci-report.yaml.
+          mark_pending "$(cat /tmp/checks.json)" "$INSTALL_NAME"
+          if [ -n "$SEEN" ]; then
+            jq -c '.[]' /tmp/checks.json | while IFS= read -r c; do
+              _code=no_run_slot
+              [ "$(printf '%s' "$c" | jq -r .lane)" != vm ] || _code=no_vm_slot
+              [ -z "$(printf '%s' "$c" | jq -r '.runon // ""')" ] || _code=agent_unclaimed
+              set -- check="$(printf '%s' "$c" | jq -r .name)" reason_code="$_code" reason_text="Waiting to run in $INSTALL_NAME"
+              for _w in ring:ring lane:lane runon:host label:name looks:looks_for plain:plain band:band; do
+                _v=$(printf '%s' "$c" | jq -r --arg k "${_w%%:*}" '.[$k] // ""')
+                [ -z "$_v" ] || set -- "$@" "${_w#*:}=$_v"
+              done
+              record_event queued repo="$REPO" pr="$PR" head="$SHA" run="$RUN_NAME" attempt="$ATTEMPT" seen="$SEEN" "$@"
+            done
+          fi
+
+    # A run's plain checks, one at a time (see the ci DAG).
+    - name: plain-checks
+      parallelism: 1
+      inputs:
+        parameters:
+          - name: checks
+          - name: tested
+      steps:
+        - - name: check
+            template: plain-check
+            withParam: "{{inputs.parameters.checks}}"
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{item.name}}"
+                - name: file
+                  value: "{{item.file}}"
+                - name: image
+                  value: "{{item.image}}"
+                - name: tested
+                  value: "{{inputs.parameters.tested}}"
+
+    # A plain check, then its result to GitHub.
+    - name: plain-check
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: image
+          - name: tested
+      steps:
+        - - name: run
+            template: run-plain
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: tested
+                  value: "{{inputs.parameters.tested}}"
+        - - name: report
+            templateRef:
+              name: ci-report
+              template: github
+            arguments:
+              parameters:
+                - name: action
+                  value: report
+                - name: check
+                  value: "{{inputs.parameters.name}}"
+                - name: rc
+                  value: "{{steps.run.outputs.parameters.rc}}"
+                - name: started
+                  value: "{{steps.run.outputs.parameters.started}}"
+                - name: lane
+                  value: plain
+                - name: check-seconds
+                  value: "{{steps.run.outputs.parameters.phase_check}}"
+
+    # The checks that only read the files. They see the clone and the check
+    # scripts: no App key, and their ServiceAccount can only report the step
+    # result to Argo. The clone is the pod's own: its fetch init container
+    # (plain-fetch.sh) reads the Tested Commit into the pod's emptyDir with
+    # the App key, which only that container mounts (#969: the run has no
+    # volume of its own, so a run with no plain Check makes none).
+    - name: run-plain
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: image
+          - name: tested # the commit to check out (clone's tested)
+      outputs:
+        parameters:
+          # Empty if the pod never got to write it (the metrics' when below).
+          - name: rc
+            valueFrom:
+              path: /tmp/rc
+              default: ""
+          # Seconds from the Run's creation to this pod starting (the
+          # metrics' ci_time_to_start_seconds below); empty if it never did.
+          - name: time-to-start
+            valueFrom:
+              path: /tmp/time-to-start
+              default: ""
+          # The Check's moment (baseline, fast or gate) and the seconds from
+          # the Run's creation to this attempt's result (the metrics'
+          # ci_check_feedback_seconds below); empty if the pod never got there.
+          - name: moment
+            valueFrom:
+              path: /tmp/moment
+              default: ""
+          - name: feedback
+            valueFrom:
+              path: /tmp/feedback
+              default: ""
+          # When this pod started the Check, epoch seconds (the Run Record's
+          # Running); empty if it never did.
+          - name: started
+            valueFrom:
+              path: /tmp/started
+              default: ""
+          # Phase times in seconds (#665), as the vm Lane writes them: scheduled
+          # is the wait for a slot (Time to Start), check is the Check itself.
+          # Empty for a phase the pod never reached (the metrics' when below).
+          - name: phase_scheduled
+            valueFrom:
+              path: /tmp/phase-scheduled
+              default: ""
+          - name: phase_check
+            valueFrom:
+              path: /tmp/phase-check
+              default: ""
+          # This pod's fetch (its init container) finished to the Check
+          # starting; empty if the fetch left no time.
+          - name: phase_ready
+            valueFrom:
+              path: /tmp/phase-ready
+              default: ""
+      metadata:
+        labels:
+          argo-ci/keep-logs: "true"
+          argo-ci/repo: "{{=sprig.trimAll('-_.', sprig.trunc(63, sprig.replace('/', '_', workflow.parameters.repo)))}}"
+          argo-ci/check: "{{=sprig.trimAll('-_.', sprig.trunc(63, inputs.parameters.name))}}"
+          argo-ci/lane: plain
+        annotations:
+          argo-ci/check: "{{inputs.parameters.name}}"
+      # A pod that argo-ci-urgent (priority-urgent.yaml) evicts, or whose
+      # node goes, ends in Error and runs once more. A check that ran and
+      # failed is Failed: it is a result, never retried.
+      retryStrategy:
+        limit: 1
+        retryPolicy: OnError
+      activeDeadlineSeconds: 1800
+      # This attempt's Outcome (GLOSSARY.md, ADR 0012), which the controller
+      # serves as argo_workflows_<name>: passed or failed by the check's exit
+      # code, or broke when the pod didn't finish (CI broke), or stopped
+      # instead when the run was being stopped. branch is pr or default. No
+      # label names a PR, commit or run. run-vm (repo-ci-vm.yaml) declares the same metrics, and the
+      # render test's outcome-labels rule keeps the two alike.
+      metrics:
+        prometheus:
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: passed}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' == '0'"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: failed}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' != '0'"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: broke}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == ''"
+            counter:
+              value: "1"
+          # The same, in a Run being stopped (the poller's supersede labels it
+          # argo-ci/stopped): ended on purpose, not CI broke.
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: stopped}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' != ''"
+            counter:
+              value: "1"
+          # Time to Start (GLOSSARY.md): seconds from the Run's creation to this
+          # attempt's pod starting, which the pod wrote itself (RUN_CREATED
+          # is the Run's creation time in epoch seconds). Empty if the pod
+          # never started, so a broken attempt records none.
+          - name: ci_time_to_start_seconds
+            help: "Seconds from an Argo CI Run being made to a Check attempt starting."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.time-to-start}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400]
+              value: "{{outputs.parameters.time-to-start}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: phase, value: scheduled}
+            when: "'{{outputs.parameters.phase_scheduled}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_scheduled}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: phase, value: ready}
+            when: "'{{outputs.parameters.phase_ready}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_ready}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: phase, value: check}
+            when: "'{{outputs.parameters.phase_check}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_check}}"
+          # Time to feedback of one Check attempt, by its moment (#548): the Run's
+          # creation to this attempt's result. Empty if the pod never got there.
+          - name: ci_check_feedback_seconds
+            help: "Seconds from an Argo CI Run being made to a Check attempt's result, by the Check's moment."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: moment, value: "{{outputs.parameters.moment}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.feedback}}' != ''"
+            histogram:
+              buckets: [30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 7200]
+              value: "{{outputs.parameters.feedback}}"
+          - name: ci_outcome_duration_seconds
+            help: "How long each attempt of an Argo CI Check took."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+            histogram:
+              buckets: [30, 60, 120, 300, 600, 900, 1200, 1800, 2700, 3600]
+              value: "{{duration}}"
+          - name: ci_latest_default_outcome
+            help: "Latest default-branch Outcome of an Argo CI Check: 0 passed, 1 failed, 2 broke."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' == '0' && '{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}' == 'default'"
+            gauge:
+              realtime: false
+              value: "0"
+          - name: ci_latest_default_outcome
+            help: "Latest default-branch Outcome of an Argo CI Check: 0 passed, 1 failed, 2 broke."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.rc}}' != '0' && '{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}' == 'default'"
+            gauge:
+              realtime: false
+              value: "1"
+          - name: ci_latest_default_outcome
+            help: "Latest default-branch Outcome of an Argo CI Check: 0 passed, 1 failed, 2 broke."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: plain}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == '' && '{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}' == 'default'"
+            gauge:
+              realtime: false
+              value: "2"
+      initContainers:
+        - name: fetch
+          image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh, /ci-scripts/plain-fetch.sh]
+          env:
+            - name: REPO
+              value: "{{workflow.parameters.repo}}"
+            - name: REF
+              value: "{{workflow.parameters.ref}}"
+            - name: TESTED
+              value: "{{inputs.parameters.tested}}"
+            - name: GIT_HTTP_LOW_SPEED_LIMIT
+              value: "1000"
+            - name: GIT_HTTP_LOW_SPEED_TIME
+              value: "60"
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: github-app
+              mountPath: /github-app
+              readOnly: true
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      container:
+        image: "{{inputs.parameters.image}}"
+        command: [sh, -c]
+        args:
+          - |
+            echo $(( $(date +%s) - RUN_CREATED )) > /tmp/time-to-start
+            cp /tmp/time-to-start /tmp/phase-scheduled
+            date +%s > /tmp/started
+            # Getting ready: this pod's fetch ending to now.
+            if [ -r /work/.clone-done ]; then
+              r=$(( $(cat /tmp/started) - $(cat /work/.clone-done) ))
+              [ "$r" -ge 0 ] && echo "$r" > /tmp/phase-ready
+            fi
+            sh "/ci-checks/$CHECK_FILE"
+            echo $? > /tmp/rc
+            echo $(( $(date +%s) - $(cat /tmp/started) )) > /tmp/phase-check
+            # Time to feedback and the Check's moment, as scripts.yaml's
+            # moment_of reads it (no line means gate).
+            echo $(( $(date +%s) - RUN_CREATED )) > /tmp/feedback
+            m=$(sed -n 's/^# argo-ci moment: *//p' "/ci-checks/$CHECK_FILE" 2>/dev/null | head -n 1 | tr -d ' ')
+            echo "${m:-gate}" > /tmp/moment
+        workingDir: /work/src
+        env:
+          - name: CHECK_FILE
+            value: "{{inputs.parameters.file}}"
+          - name: CHECK_NAME
+            value: "{{inputs.parameters.name}}"
+          # The Run's creation, in epoch seconds, for Time to Start.
+          - name: RUN_CREATED
+            value: "{{workflow.creationTimestamp.s}}"
+          - name: HOME
+            value: /tmp
+          # The clone belongs to another user; let git read it anyway.
+          - name: GIT_CONFIG_COUNT
+            value: "1"
+          - name: GIT_CONFIG_KEY_0
+            value: safe.directory
+          - name: GIT_CONFIG_VALUE_0
+            value: "*"
+        volumeMounts:
+          - name: work
+            mountPath: /work
+            readOnly: true
+          - name: ci-checks
+            mountPath: /ci-checks
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            cpu: "1"
+            memory: 1536Mi
+
+    # Starts the vm run (repo-ci-vm.yaml) for this run's vm checks, named
+    # after this run, with the labels github-poller and ci-rerun find runs
+    # by: the poller stops a PR's with this run's PR (argo-ci/head) but not
+    # for its own commit (argo-ci/parent), and ci-rerun deletes it before it
+    # runs the commit again; one that is still there and has finished (the
+    # poller started the commit again, say) is deleted by the priority step
+    # before the create. No owner reference to this run: this run ends
+    # long before it, and anything that deletes this run (ci-rerun, a person
+    # tidying up) would then delete the vm run with it, skipping its exit
+    # handler and leaving its checks pending. It has its own ttl instead.
+    # It runs as ci-vm-start, the only ServiceAccount in a run that may read
+    # or create Workflows, so no check pod can.
+    #
+    # One pod (CI speed 24, #969; it was a script that read the priority and
+    # a resource step that made the run, one after the other). It reads this
+    # run's priority as it is now, for its vm run: ci-janitor raises a run
+    # still waiting for a slot after an hour, and the poller raises a PR's
+    # run when it gets the fast-lane label, and its vm checks should go as
+    # early as it did. Argo's {{workflow.priority}} won't do: it is the
+    # priority the run started with, and a run started by hand has none, so
+    # Argo would reject that run as an invalid spec. 0 if it can't be read:
+    # the vm checks still run, and the janitor raises the vm run to 2 after
+    # an hour (a default branch vm run then loses its 9). Then it creates
+    # the vm run from the manifest below. The name is fixed: a finished vm
+    # run an earlier run of the commit left under it is deleted first
+    # (clear_old_vm_run, #1060), and a 409 then goes on only when the vm run
+    # there is this run's own (an earlier try of this pod made it).
+    - name: create-vm-run
+      # CI's own small step (status post, clone, hand-off): it takes the control
+      # class so a short-handed cluster does not leave a Run Pending with no
+      # check started (8 Nov 2026). Empty where an Overlay sets none.
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      serviceAccountName: ci-vm-start
+      retryStrategy:
+        limit: 2
+        retryPolicy: Always
+        backoff:
+          duration: 5s
+      activeDeadlineSeconds: 120
+      inputs:
+        parameters:
+          - name: checks
+          - name: sandbox
+          - name: publish
+          - name: tested
+          # The PR's base commit (clone's base), empty for a branch push:
+          # the vm run's secret scans read only base..tested.
+          - name: base
+            value: ""
+          # The repos with a share of their own (limits.yaml, "Shares"),
+          # space separated owner/name. The vm run's share is the repo's
+          # (owner.name) when it is listed, else "default".
+          - name: shares
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: route-shares
+              default: ""
+      outputs:
+        parameters:
+          # Tells on-exit the vm run exists, so it leaves it the vm checks.
+          - name: name
+            globalName: vm-run
+            valueFrom:
+              path: /tmp/vm-run
+      script:
+        image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        command: [sh]
+        env:
+          - name: RUN
+            value: "{{workflow.name}}"
+          - name: RUN_UID
+            value: "{{workflow.uid}}"
+          # Urgent and above runs its pods at argo-ci-urgent.
+          - name: TIER_URGENT
+            value: "$(TIER_URGENT)"
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        source: |
+          set -eu
+          sa=/var/run/secrets/kubernetes.io/serviceaccount
+          api="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/$(cat "$sa/namespace")/workflows"
+          k() { curl -sS --max-time 30 --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" "$@"; }
+          # clear_old_vm_run: delete the vm run an earlier run of this commit
+          # left under the name this step is about to use ($RUN-vm), so
+          # the create doesn't fail with AlreadyExists (#1060: ci-janitor
+          # stopped a vm run for an Urgent one, the stopped run was kept, and
+          # every re-run of the commit that didn't come through ci-rerun's
+          # own delete failed here). Only one that has finished (stopped
+          # counts), was made for a run of this name, and isn't this run's
+          # own: a vm run still going is never deleted, and then the create
+          # fails as before. The delete names the uid and resourceVersion
+          # read here, so a vm run that changed since is left; the admission
+          # rule beside ci-vm-start's Role (rbac.yaml) refuses any other
+          # delete. Never fails the step.
+          clear_old_vm_run() {
+            code=$(k -o /tmp/old-vm.json -w '%{http_code}' "$api/$RUN-vm") || return 0
+            [ "$code" = 200 ] || return 0
+            del=$(jq -ce --arg run "$RUN" --arg uid "$RUN_UID" '
+              select(.metadata.labels["workflows.argoproj.io/completed"] == "true"
+                and .metadata.labels["argo-ci/parent"] == $run
+                and (.metadata.uid | type == "string" and length > 0)
+                and (.metadata.resourceVersion | type == "string" and length > 0)
+                and ($uid == "" or all(.spec.arguments.parameters[]? | select(.name == "parent") | .value;
+                  endswith("?uid=" + $uid) | not)))
+              | {preconditions: {uid: .metadata.uid, resourceVersion: .metadata.resourceVersion}}' /tmp/old-vm.json) \
+              || { echo "$RUN-vm exists and is left alone: it hasn't finished, or it is not an earlier run's"; return 0; }
+            code=$(k -o /dev/null -w '%{http_code}' -X DELETE -H "Content-Type: application/json" -d "$del" "$api/$RUN-vm") || code=
+            case "$code" in 200 | 202 | 404) ;; *) echo "couldn't delete the earlier $RUN-vm (HTTP ${code:-none})"; return 0 ;; esac
+            i=0
+            while [ "$i" -lt 15 ]; do
+              [ "$(k -o /dev/null -w '%{http_code}' "$api/$RUN-vm")" = 404 ] \
+                && { echo "deleted the earlier $RUN-vm: it had finished"; return 0; }
+              i=$((i + 1))
+              sleep 2
+            done
+            echo "the earlier $RUN-vm is still being deleted"
+          }
+          clear_old_vm_run
+          p=$(k -f "$api/$RUN" | jq -r '.spec.priority // 0') || p=
+          case "$p" in "" | *[!0-9]*) echo "can't read $RUN's priority; using 0" >&2; p=0 ;; esac
+          pc=
+          [ "$p" -lt "$TIER_URGENT" ] || pc=argo-ci-urgent
+          # The vm run, as Argo filled it in; quoted, so the shell expands
+          # nothing in it.
+          cat >/tmp/vm-run.yaml <<'MANIFEST'
+          apiVersion: argoproj.io/v1alpha1
+          kind: Workflow
+          metadata:
+            name: "{{workflow.name}}-vm"
+            namespace: $(CI_NAMESPACE)
+            labels:
+              app.kubernetes.io/part-of: argo-ci
+              argo-ci/head: "{{workflow.parameters.head}}"
+              argo-ci/sha: "{{workflow.parameters.sha}}"
+              argo-ci/parent: "{{workflow.name}}"
+              # When the commit was pushed, if the poller labelled this Run
+              # with it; empty if not. An expression, since a plain tag for
+              # an absent label would stay unresolved in the manifest.
+              argo-ci/pushed-at: "{{=workflow.labels['argo-ci/pushed-at'] ?? ''}}"
+          spec:
+            priority: __PRIORITY__
+            podPriorityClassName: "__PRIORITY_CLASS__"
+            workflowTemplateRef:
+              name: repo-ci-vm
+            arguments:
+              parameters:
+                - name: repo
+                  value: "{{workflow.parameters.repo}}"
+                - name: sha
+                  value: "{{workflow.parameters.sha}}"
+                - name: ref
+                  value: "{{workflow.parameters.ref}}"
+                - name: tested
+                  value: "{{inputs.parameters.tested}}"
+                - name: base
+                  value: "{{inputs.parameters.base}}"
+                - name: checks
+                  value: |-
+                    {{inputs.parameters.checks}}
+                - name: sandbox
+                  value: |-
+                    {{inputs.parameters.sandbox}}
+                - name: publish
+                  value: |-
+                    {{inputs.parameters.publish}}
+                - name: parent
+                  value: "$(ARGO_UI)/workflows/$(CI_NAMESPACE)/{{workflow.name}}?uid={{workflow.uid}}"
+                # The vm run's Checks are this run's Attempt (Run Record).
+                - name: attempt
+                  value: "{{workflow.parameters.attempt}}"
+                - name: only
+                  value: "{{workflow.parameters.only}}"
+                - name: parent-created
+                  value: "{{workflow.creationTimestamp.s}}"
+                # How many times its vm checks are offered to a Pull Lane host.
+                - name: vm-reoffer-cap
+                  value: "$(VM_REOFFER_CAP)"
+                # How long a busy host's checks go on being offered (#1271).
+                - name: vm-busy-wait-seconds
+                  value: "$(VM_BUSY_WAIT)"
+                # Its share bucket of the route slots (limits.yaml, "Shares").
+                - name: share
+                  value: "{{=sprig.has(workflow.parameters.repo, sprig.splitList(' ', inputs.parameters.shares)) ? sprig.replace('/', '.', workflow.parameters.repo) : 'default'}}"
+                # This run's clone marked the Checks pending (#969), so the
+                # vm run makes no pod to mark them again.
+                - name: pending-posted
+                  value: "1"
+          MANIFEST
+          sed -i -e "s/__PRIORITY__/$p/" -e "s/__PRIORITY_CLASS__/$pc/" /tmp/vm-run.yaml
+          code=$(k -o /tmp/answer -w '%{http_code}' -X POST -H 'Content-Type: application/yaml' \
+            --data-binary @/tmp/vm-run.yaml "$api") || code=000
+          case "$code" in
+            201) echo "made $RUN-vm at priority $p" ;;
+            409)
+              # Only this run's own vm run (an earlier try of this pod made
+              # it) lets the step go on; any other is still there because it
+              # hasn't finished, or isn't an earlier run's (clear_old_vm_run).
+              if k -f -o /tmp/vm-now.json "$api/$RUN-vm" && jq -e --arg uid "$RUN_UID" \
+                'any(.spec.arguments.parameters[]?; .name == "parent" and (.value | endswith("?uid=" + $uid)))' \
+                /tmp/vm-now.json >/dev/null; then
+                echo "$RUN-vm is already there (an earlier try made it)"
+              else
+                echo "couldn't make $RUN-vm: one that isn't this run's is still there" >&2; exit 1
+              fi ;;
+            *) echo "couldn't make $RUN-vm: HTTP $code" >&2; head -c 2000 /tmp/answer >&2 2>/dev/null || true; exit 1 ;;
+          esac
+          printf '%s' "$RUN-vm" >/tmp/vm-run

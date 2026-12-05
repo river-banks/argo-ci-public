@@ -1,0 +1,76 @@
+# The Argo Workflows controller: Prometheus scrapes it, and an alert says
+# when it can't (#202). Tests: controller.test.yaml.
+#
+# The controller runs every Run and serves the Outcome metrics the Engine's
+# templates declare (repo-ci.yaml, repo-ci-vm.yaml; ADR 0012). It is
+# installed apart from the Install, in $(WORKFLOWS_NAMESPACE), so its scrape
+# ships here: the PodMonitor, in this file so the observability
+# kustomization needs no new entry. The policy that lets Prometheus in is
+# Cilium's: components/cilium/controller-scrape.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-controller
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: controller
+spec:
+  groups:
+    - name: argo-ci-controller
+      rules:
+        # No Run starts, moves or ends, and no Outcome is recorded, while
+        # the controller is down. absent() covers a controller with no pod
+        # at all (scaled to 0, never scheduled), which leaves no target.
+        - alert: ArgoCIControllerDown
+          expr: >-
+            max(up{job="$(CI_NAMESPACE)/argo-ci-workflow-controller"}) == 0
+            or absent(up{job="$(CI_NAMESPACE)/argo-ci-workflow-controller"})
+          for: 5m
+          labels:
+            severity: critical
+            component: argo-ci
+            # absent() and max() keep no namespace, and the Overlay's alert
+            # route matches on it.
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            cause: "The workflow controller is down or its metrics port is blocked by network policy"
+            summary: "Argo CI: Prometheus can't scrape the Argo Workflows controller"
+            description: >-
+              No Run starts or finishes while the controller is down. Check its
+              pod in $(WORKFLOWS_NAMESPACE), then the scrape policy.
+            dashboard_url: "$(GRAFANA)/d/argo-ci-now"
+            runbook_url: "$(RUNBOOK)#argocicontrollerdown"
+---
+# Scrapes the controller from the Install's namespace. Its series carry the
+# Install's namespace, as ci-watch's do, so alerts and dashboards pick an
+# Install the same way for both. Argo Workflows 3.6 and later serve metrics
+# over TLS with a self-signed certificate, so it isn't verified.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: argo-ci-workflow-controller
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+spec:
+  namespaceSelector:
+    matchNames:
+      - $(WORKFLOWS_NAMESPACE)
+  # The label both Argo Workflows' install manifests and its Helm chart put
+  # on the controller's pods.
+  selector:
+    matchLabels:
+      app: workflow-controller
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      scheme: https
+      tlsConfig:
+        insecureSkipVerify: true
+      interval: 60s
+      relabelings:
+        # action is the CRD's default, written out so Argo CD sees no drift.
+        - action: replace
+          targetLabel: namespace
+          replacement: $(CI_NAMESPACE)

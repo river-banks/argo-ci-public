@@ -1,0 +1,119 @@
+# promtool tests for canary.yaml's alerts, against the Engine's own render
+# (namespace argo-ci). The render test's alerts rule runs them.
+rule_files: [canary.yaml]
+evaluation_interval: 1m
+tests:
+  # ArgoCICanaryFailing: two failed Canary runs in two and a half hours.
+  - name: the canary fails twice in a row
+    interval: 30m
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x4 1 1 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 240m
+        alertname: ArgoCICanaryFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-canary}
+  - name: the canary fails once and then passes
+    interval: 30m
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x4 1x12'
+    alert_rule_test:
+      - eval_time: 360m
+        alertname: ArgoCICanaryFailing
+        exp_alerts: []
+  - name: another job fails but the canary does not
+    interval: 30m
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x12'
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0 2 4 6 8 10 12 14 16 18 20 22 24'
+    alert_rule_test:
+      - eval_time: 300m
+        alertname: ArgoCICanaryFailing
+        exp_alerts: []
+  # ArgoCICanaryNotRunning: no run scheduled for over two and a half hours,
+  # and the CronWorkflow is not suspended. One sample a minute: the alert
+  # holds for 5 minutes before it fires.
+  - name: the canary is not scheduled for hours
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-canary"}'
+        values: '3600x400'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 360m
+        alertname: ArgoCICanaryNotRunning
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-canary}
+  # ci-watch exports 0 for a CronWorkflow the controller never scheduled.
+  - name: the canary was never scheduled in hours
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x400'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 360m
+        alertname: ArgoCICanaryNotRunning
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-canary}
+  - name: a canary just installed has until its first hour
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x120'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: ArgoCICanaryNotRunning
+        exp_alerts: []
+  - name: a canary that was scheduled once is read by its last time, not as never scheduled
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x20 3600x400'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x420'
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: ArgoCICanaryNotRunning
+        exp_alerts: []
+  - name: a canary suspended before its first run is meant to be quiet
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x400'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-canary"}'
+        values: '1x400'
+    alert_rule_test:
+      - eval_time: 360m
+        alertname: ArgoCICanaryNotRunning
+        exp_alerts: []
+  - name: the canary runs every hour
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-canary"}'
+        values: '3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 3600 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 7200 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 10800 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 14400 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 18000 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 21600 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200 25200'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 360m
+        alertname: ArgoCICanaryNotRunning
+        exp_alerts: []
+  - name: the canary is suspended on purpose
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-canary"}'
+        values: '3600x400'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-canary"}'
+        values: '1x400'
+    alert_rule_test:
+      - eval_time: 360m
+        alertname: ArgoCICanaryNotRunning
+        exp_alerts: []

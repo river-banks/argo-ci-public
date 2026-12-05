@@ -1,0 +1,118 @@
+[
+  {
+    "id": "ttf-p95",
+    "label": "Time to Feedback p95",
+    "unit": "seconds",
+    "drivers": [
+      "tts-p95",
+      "check-duration-p95"
+    ],
+    "query": "histogram_quantile(0.95, sum by (le, lane) (increase(argo_workflows_ci_time_to_feedback_seconds_bucket{namespace=\"@NAMESPACE@\", install=\"@INSTALL@\"}[7d] @OFFSET@)))"
+  },
+  {
+    "id": "tts-p95",
+    "label": "Time to Start p95 (cluster Lanes)",
+    "unit": "seconds",
+    "query": "histogram_quantile(0.95, sum by (le, lane) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"@NAMESPACE@\", install=\"@INSTALL@\", lane=~\"plain|sandbox|vm\"}[7d] @OFFSET@)))"
+  },
+  {
+    "id": "broken-share",
+    "label": "Share of Outcomes where CI broke",
+    "unit": "share",
+    "query": "sum(increase(argo_workflows_ci_outcomes_total{namespace=\"@NAMESPACE@\", result=\"broke\"}[7d] @OFFSET@)) / sum(increase(argo_workflows_ci_outcomes_total{namespace=\"@NAMESPACE@\", result=~\"passed|failed|broke\"}[7d] @OFFSET@))"
+  },
+  {
+    "id": "check-duration-p95",
+    "label": "Check duration p95",
+    "unit": "seconds",
+    "query": "histogram_quantile(0.95, sum by (le, repo, check, lane) (increase(argo_workflows_ci_outcome_duration_seconds_bucket{namespace=\"@NAMESPACE@\"}[7d] @OFFSET@)))"
+  },
+  {
+    "id": "check-runs",
+    "label": "Check attempts",
+    "unit": "count",
+    "query": "sum by (repo, check, lane) (increase(argo_workflows_ci_outcomes_total{namespace=\"@NAMESPACE@\"}[7d] @OFFSET@))"
+  },
+  {
+    "id": "check-cpu-throttled",
+    "label": "CPU seconds throttled",
+    "unit": "seconds",
+    "query": "sum by (repo, check, lane) (sum_over_time(argo_ci_check_cpu_throttled_seconds{namespace=\"@NAMESPACE@\"}[7d] @OFFSET@)) * 60"
+  },
+  {
+    "id": "image-pull-p95",
+    "label": "Image pull time",
+    "unit": "seconds",
+    "query": "max by (repo, check, lane) (max_over_time(argo_ci_pod_startup_phase_seconds{install=\"@INSTALL@\", phase=\"image-pull\"}[7d] @OFFSET@))"
+  },
+  {
+    "id": "cache-hit-ratio",
+    "label": "Registry cache hit ratio",
+    "unit": "share",
+    "query": "avg(avg_over_time(argo_ci_registry_cache_hit_ratio{install=\"@INSTALL@\"}[7d] @OFFSET@))"
+  },
+  {
+    "id": "ttf-push-p50",
+    "label": "Time to Feedback from the push, median",
+    "unit": "seconds",
+    "query": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"@NAMESPACE@\", install=\"@INSTALL@\", superseded!=\"true\"}[7d] @OFFSET@)))"
+  },
+  {
+    "id": "ttf-push-p95",
+    "label": "Time to Feedback from the push, p95",
+    "unit": "seconds",
+    "query": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"@NAMESPACE@\", install=\"@INSTALL@\", superseded!=\"true\"}[7d] @OFFSET@)))"
+  },
+  {
+    "id": "host-claim-p95",
+    "label": "Time to Start p95 on a host's Lane (to the Agent's claim)",
+    "unit": "seconds",
+    "query": "histogram_quantile(0.95, sum by (le, lane) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"@NAMESPACE@\", install=\"@INSTALL@\", lane!~\"plain|sandbox|vm\"}[7d] @OFFSET@)))"
+  },
+  {
+    "id": "direct-route-commits",
+    "label": "Commits a host noticed itself (Direct Route)",
+    "unit": "count",
+    "query": "sum(increase(ci_agent_time_to_notice_seconds_count[7d] @OFFSET@))"
+  },
+  {
+    "id": "host-share-of-feedback",
+    "label": "A host's claim wait plus run time, as a share of Time to Feedback (medians)",
+    "unit": "share",
+    "query": "(histogram_quantile(0.5, sum by (le, lane) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"@NAMESPACE@\", phase=\"claim\", lane!~\"plain|sandbox|vm\"}[7d] @OFFSET@))) + histogram_quantile(0.5, sum by (le, lane) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"@NAMESPACE@\", phase=\"check\", lane!~\"plain|sandbox|vm\"}[7d] @OFFSET@)))) / scalar(histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"@NAMESPACE@\", install=\"@INSTALL@\", superseded!=\"true\"}[7d] @OFFSET@))))"
+  },
+  {
+    "id": "host-pressure-active",
+    "label": "Host Pressure while Runs are active (worst of CPU, memory and IO)",
+    "unit": "share",
+    "query": "max by (host, lane) (avg_over_time((max by (host) (label_replace(rate(node_pressure_cpu_waiting_seconds_total[5m]), \"resource\", \"cpu\", \"\", \"\") or label_replace(rate(node_pressure_memory_waiting_seconds_total[5m]), \"resource\", \"memory\", \"\", \"\") or label_replace(rate(node_pressure_io_waiting_seconds_total[5m]), \"resource\", \"io\", \"\", \"\")) + on (host) group_right () (0 * (max by (host, lane) (ci_agent_active_runs) > 0)))[7d:5m] @OFFSET@))"
+  },
+  {
+    "id": "ttf-push-buckets",
+    "section": "speed",
+    "label": "Time to Feedback from the push, by repo, route, VM Run and Superseded (histogram buckets)",
+    "unit": "count",
+    "query": "sum by (le, repo, vm, route, superseded) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{install=\"@INSTALL@\"}[7d] @OFFSET@))"
+  },
+  {
+    "id": "superseded-commits",
+    "section": "trust",
+    "label": "Commits whose started Run was Superseded by a newer push (queued Runs the poller deleted are not counted)",
+    "unit": "count",
+    "query": "sum by (repo) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_count{install=\"@INSTALL@\", superseded=\"true\"}[7d] @OFFSET@))"
+  },
+  {
+    "id": "flaky-list",
+    "section": "trust",
+    "label": "Checks that ran while on the Flaky list this week, by the day each joined it",
+    "unit": "count",
+    "query": "sum by (repo, check, since) (increase(argo_workflows_ci_flaky_runs_total{install=\"@INSTALL@\"}[7d] @OFFSET@)) > 0"
+  },
+  {
+    "id": "check-attempts",
+    "section": "doubles",
+    "label": "Check attempts per commit: first, asked for (a rerun or the Broke retry), or not asked for",
+    "unit": "count",
+    "query": "sum by (repo, check, route, attempt) (increase(argo_workflows_ci_check_attempts_total{install=\"@INSTALL@\"}[7d] @OFFSET@))"
+  }
+]

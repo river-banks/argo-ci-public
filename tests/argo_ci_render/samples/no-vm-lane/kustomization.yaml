@@ -1,0 +1,22 @@
+# An Install with no VM Lane, Cilium or Kyverno: the base and its Checks,
+# no components. It must apply on any cluster that runs Argo Workflows; its
+# VM Check gets "VM lane not available" (docs/vm-lane.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        argo-ui: https://argo.example.org
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.lint.sh=checks/octo-org.octo-repo/lint.sh
+      - octo-org.octo-repo.e2e.sh=checks/octo-org.octo-repo/e2e.sh

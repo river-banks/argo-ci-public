@@ -1,0 +1,14 @@
+# Breaks canary: the Canary takes a repo-ci Run slot, so a full queue would
+# hold it (and its own Run would take a slot a pull request needs).
+resources:
+  - ../../samples/canary
+patches:
+  - target:
+      kind: CronWorkflow
+      name: ci-canary
+    patch: |
+      - op: add
+        path: /spec/workflowSpec/synchronization
+        value:
+          semaphores:
+            - configMapKeyRef: {name: ci-limits, key: repo-ci}

@@ -1,0 +1,27 @@
+# Kyverno's disallow-privileged-containers blocks the VM Checks' privileged
+# Docker. This lets it through only for pods in the namespace that run under
+# the VM Lane's RuntimeClass (the Overlay's vm-runtime-class), so it needs
+# components/vm-lane, whose guard (admission.yaml there) still refuses any
+# privileged pod here that isn't in the VM.
+apiVersion: kyverno.io/v2
+kind: PolicyException
+metadata:
+  name: argo-ci-vm-lane-privileged
+  namespace: $(CI_NAMESPACE)
+spec:
+  exceptions:
+    - policyName: disallow-privileged-containers
+      ruleNames:
+        - disallow-privileged
+  match:
+    any:
+      - resources:
+          kinds:
+            - Pod
+          namespaces:
+            - $(CI_NAMESPACE)
+  conditions:
+    all:
+      - key: "{{ request.object.spec.runtimeClassName || '' }}"
+        operator: Equals
+        value: $(VM_RUNTIME_CLASS)

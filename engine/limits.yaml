@@ -1,0 +1,184 @@
+# Caps what CI can take from the cluster, so a stuck or busy run can't crowd
+# out real workloads. An Overlay sizes it for its own nodes (README.md,
+# "Overlay contract"); keep ci-limits below inside it.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: argo-ci
+  namespace: $(CI_NAMESPACE)
+spec:
+  hard:
+    requests.cpu: "4"
+    requests.memory: 6Gi
+    limits.memory: 18Gi
+    pods: "20"
+    # A run holds no volume since CI speed 24 (#969): each pod's work is an
+    # emptyDir. The room stays for an Install's own claims, and so that a
+    # run made by an older repo-ci (with a 2Gi volume) still starts.
+    persistentvolumeclaims: "8"
+    requests.storage: 16Gi
+---
+# Defaults for containers that set no resources (Argo's own init and wait
+# containers), so the quota above can count them.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: argo-ci
+  namespace: $(CI_NAMESPACE)
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 200m
+        memory: 256Mi
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi
+---
+# How many repo-ci runs may hold a slot at once (repo-ci.yaml,
+# synchronization), how many vm checks may hold a VM at once (repo-ci-vm.yaml),
+# and whether vm checks run at all. Keep it inside the quota above. A repo-ci
+# run holds one pod at a time (and no volume, #969): clone, then its plain checks
+# one by one; its vm checks go to a vm run, which takes a VM for each check,
+# one pod at a time, and waits for it holding nothing. With vm above 1, note
+# Argo hands a lock only to the front run of its queue: while the front run's
+# next check waits for its own last one, a second free VM stays idle. With Argo's own containers, a
+# plain check pod (the largest of a repo-ci run's) requests 0.3 CPU and
+# 0.56Gi with 1.75Gi of limits; a vm check pod requests 0.475 CPU and 1.2Gi
+# with 4.4Gi of limits (the VM's overhead included). The CronWorkflows
+# (poller, janitor, rerun) add up to about 1.4Gi of limits; leave the
+# janitor room to run when CI is full.
+#
+# A vm check that publishes images also runs its throwaway registry beside
+# the VM for the whole check (repo-ci-vm.yaml, registry): about 0.1 CPU and
+# 128Mi of requests with 512Mi of limits, Argo's container included; its
+# publish step comes after the VM's pod ends.
+#
+# vm is how many VMs CI may run at once, at most one per VM node (run-vm's
+# anti-affinity keeps them apart). Keep it at most the number of VM nodes
+# with room for one: about 0.475 CPU and 1.2Gi of requests, and about 4.4Gi
+# of real memory when busy. A vm run does its checks one after another in
+# one VM, so a commit with many vm checks can't take every VM.
+#
+# sandbox is how many sandbox checks may run at once across all runs
+# (repo-ci-vm.yaml, sandbox-check); a vm run runs its own side by side up to
+# that. A sandbox check pod requests about 0.2 CPU and 0.45Gi with 1.3Gi of
+# limits (Argo's containers and a 50m/64Mi sandbox overhead included), and
+# each Service adds 0.1 CPU and 192Mi with 512Mi of limits.
+# sandbox-lane works as vm-lane does, below, with components/sandbox-lane:
+# off, each sandbox check a commit needs gets "Sandbox lane not available".
+#
+# run-on-lanes names the Pull Lane lanes (components/pull-lane) a sandbox
+# Check's `# argo-ci run-on: <lane>` header may use, space separated. Empty:
+# each such Check runs in the Sandbox Lane as if the header were not there.
+# An Overlay with a Pull Agent host patches it ("pull-host-1"); take the name out
+# to stop routing at once, with no other change.
+#
+# pull-host-fetch-repos names the repos (owner/name, space separated) whose
+# source a Pull Agent fetches on the host with its own read-only deploy key,
+# so the Job carries no download link (docs/pull-lane.md, "Host fetch"). Empty:
+# every routed Check's source comes by one-time link.
+#
+# pull-host-fetch-sealed-repos ("*", or owner/name space separated) names the
+# repos whose source the host fetches with a token made for that one Job and
+# sealed to the host's own public key (pull-host-fetch-sealed-pubkey, PEM), so
+# no deploy key is needed per repo. Either empty: not used.
+#
+# route is how many Checks may wait on a Pull Lane host at once, across all
+# runs and lanes (components/pull-lane, router.yaml): each holds one small
+# route pod in the cluster for its whole Check. Size it to the hosts' job
+# slots, every lane together, plus a few so the next Check is offered as one
+# ends; past that, a route pod only waits for a claim and falls back.
+#
+# Shares (#1052): one repo may not take every route slot. A vm run's routed
+# checks take route.<share> as well as route (repo-ci-vm.yaml, routed-offer
+# and routed-vm-check), where <share> is the repo as owner.name when
+# route-shares (owner/name, space separated) lists it, else "default": the
+# repos not listed share one bucket. Keep a route.owner.name key for every
+# listed repo and route.default, each at most route (the render test's
+# pods-inside-quota rule checks it); a missing key fails the run's routed
+# checks. The share is taken around the router, before route, because Argo
+# v3.7 hands a lock only to the front of its queue: with both on one template a
+# check whose repo is at its share would stand at the front of route's queue
+# and hold back every other repo. A sandbox check holds its share for the
+# offer only, not while it waits for or runs in the Sandbox Lane after a
+# fallback (#1228). And one run may have at most 4 routed sandbox checks and
+# 2 routed vm checks active at once (repo-ci-vm.yaml, routed-checks' and
+# routed-vm-checks' parallelism), so two big commits of one repo can't fill
+# its share alone either.
+#
+# repo-ci has no per-repo share: its lock is the run's own (Workflow level),
+# and Argo starts the run, with its deadline, as soon as
+# that lock is taken. A share beside it on the same level would block the
+# front of the queue as above; one taken first would start runs, and make
+# their volumes, before they hold a repo-ci slot, past the volume quota. A
+# repo-ci slot is held for minutes (the clone and the plain checks), so
+# its queue moves; the long holders were route slots.
+#
+# Pods: keep the quota's pods at what the nodes can schedule, and at least
+# the standing pods (Deployments, StatefulSets, databases) + route + the
+# biggest other slot + 1 (the render test's pods-inside-quota rule checks
+# it). A full pods line breaks nothing in Argo: the controller marks the
+# refused pod Pending and tries again every 10 s. But every try reads and
+# writes the whole run, so the slots, not the quota, should hold CI back
+# most of the time. A route pod asks 30m CPU (router.yaml), so route costs
+# little room; size the rest to the nodes' free CPU requests.
+#
+# vm-run-on names one Pull Lane lane (a host's qemu Agent) that gets every vm
+# check first; vm-run-on-image is the golden VM image file the host boots for
+# it. A vm check the host did not run (no claim in 3 minutes, boot failed,
+# download failed) takes the cluster's VM as before, so vm above stays the
+# fallback's size. Empty: vm checks use the cluster's VM only.
+#
+# ring-mode is "report" or "enforce". _org and _type- Checks (docs/
+# watched-repos.md, "Rings") run in either, but in report, a failing one is
+# posted as a success that says "Report only, not enforced", so argo-ci/all
+# never waits on a ring nobody has chosen to enforce. A repo's own Checks are
+# always enforced. Set "enforce" per Overlay once the rings' results are
+# trusted.
+#
+# run-starts-per-hour bounds churn, not concurrency (#1069): at most this
+# many runs per repo made in any hour, by github-poller or by ci-rerun's
+# re-runs on its own (a /argo-ci rerun comment is not held). A commit over it
+# waits, with nothing posted, for a later poll that has room. The slots and
+# the quota cap pods at once; a stream of failing runs can still make
+# hundreds of pods an hour, each through the admission webhooks and the
+# kubelet and container runtime of the same few nodes. "0" (or empty): no bound.
+#
+# vm-lane is off by default: each vm check a commit needs gets a failed
+# "VM lane not available" status, so argo-ci/all fails. components/vm-lane,
+# which an Overlay with a VM runtime turns on, turns it on; an Overlay can
+# still patch it off. On without that component, vm checks start, but
+# their Docker isn't privileged and can't start, so they end in error.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-limits
+  namespace: $(CI_NAMESPACE)
+  labels:
+    # Argo reads a ConfigMap as an input parameter's source (valueFrom
+    # configMapKeyRef, repo-ci.yaml's create-vm-run reads route-shares) only
+    # when it carries this label; without it the lookup falls back to its
+    # default and every repo would share the "default" route bucket.
+    workflows.argoproj.io/configmap-type: Parameter
+data:
+  # One more than vm, so a run can do its plain checks while the others
+  # hold the VMs.
+  repo-ci: "2"
+  vm: "1"
+  vm-lane: "off"
+  sandbox: "2"
+  sandbox-lane: "off"
+  route: "2"
+  # Shares of route (above): every repo is in the default bucket, the whole
+  # of route, until an Overlay lists one.
+  route-shares: ""
+  route.default: "2"
+  run-on-lanes: ""
+  ring-mode: report
+  run-starts-per-hour: "0"
+  pull-host-fetch-repos: ""
+  pull-host-fetch-sealed-repos: ""
+  pull-host-fetch-sealed-pubkey: ""
+  vm-run-on: ""
+  vm-run-on-image: ""

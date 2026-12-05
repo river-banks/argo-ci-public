@@ -1,0 +1,9 @@
+# Breaks sandbox-checks: a service-command names no Service of its Sandbox Check.
+resources:
+  - ../../../../engine
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.api.sh=checks/api.sh

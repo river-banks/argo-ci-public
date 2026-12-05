@@ -1,0 +1,22 @@
+# Breaks pods-before-claim: repo-ci holds a run volume again, so every run,
+# even one with no plain Check, waits for a PersistentVolumeClaim to bind
+# before its clone starts.
+resources:
+  - ../../samples/pull-lane
+patches:
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci
+    patch: |-
+      - op: add
+        path: /spec/volumeClaimTemplates
+        value:
+          - metadata:
+              name: scratch
+            spec:
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: 2Gi

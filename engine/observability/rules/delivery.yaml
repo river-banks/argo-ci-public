@@ -1,0 +1,35 @@
+# Alerts on the alert path itself: notifications failing to send (#205).
+# Tests: delivery.test.yaml. Alertmanager's own metrics carry its
+# namespace, so the alert sets namespace to the Install's for the
+# Overlay's AlertmanagerConfig to route it. Sent through the integration
+# that is failing it may not arrive, so an Overlay routes it to a second
+# receiver as well.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-delivery
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: delivery
+spec:
+  groups:
+    - name: argo-ci-delivery
+      rules:
+        # $(ALERT_INTEGRATION) is the Overlay's alert-integration: a regex
+        # on Alertmanager's integration label (the receiver type). One
+        # failed send is retried, so it takes 3 in 30 minutes.
+        - alert: ArgoCIAlertDeliveryFailing
+          expr: >-
+            sum by (integration) (increase(alertmanager_notifications_failed_total{integration=~"$(ALERT_INTEGRATION)"}[30m])) >= 3
+          for: 10m
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            cause: "The alert receiver rejects the send: its credential, address or network path to it"
+            summary: "Argo CI: Alertmanager failed {{ $value | humanize }} {{ $labels.integration }} sends in 30 minutes"
+            description: Argo CI alerts may not be reaching you. Alertmanager's log says why each send failed.
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocialertdeliveryfailing

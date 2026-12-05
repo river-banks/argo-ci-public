@@ -1,0 +1,36 @@
+# Metrics the Argo Workflows controller serves, scraped by the Install's
+# PodMonitor (engine/observability/rules/controller.yaml). Argo prefixes each
+# with argo_workflows_ and adds no _total or unit suffix
+# (https://argo-workflows.readthedocs.io/en/latest/metrics/, v3.7).
+
+# Prometheus' own, for every target.
+up
+
+# The controller's own.
+argo_workflows_cronworkflows_concurrencypolicy_triggered
+argo_workflows_cronworkflows_triggered_total
+argo_workflows_deprecated_feature
+argo_workflows_error_count
+argo_workflows_gauge
+argo_workflows_is_leader
+argo_workflows_k8s_request_duration
+argo_workflows_k8s_request_total
+argo_workflows_log_messages
+argo_workflows_operation_duration_seconds
+argo_workflows_pod_missing
+argo_workflows_pod_pending_count
+argo_workflows_pods_gauge
+argo_workflows_pods_total_count
+argo_workflows_queue_adds_count
+argo_workflows_queue_depth_gauge
+argo_workflows_queue_duration
+argo_workflows_queue_latency
+argo_workflows_queue_longest_running
+argo_workflows_queue_retries
+argo_workflows_queue_unfinished_work
+argo_workflows_total_count
+argo_workflows_version
+argo_workflows_workers_busy_count
+argo_workflows_workflow_condition
+argo_workflows_workflowtemplate_runtime
+argo_workflows_workflowtemplate_triggered_total

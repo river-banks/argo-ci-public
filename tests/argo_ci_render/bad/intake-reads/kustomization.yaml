@@ -1,0 +1,9 @@
+# Breaks intake: the Intake also forwards a store's query API, so the push token could read.
+resources:
+  - ../../samples/intake
+configMapGenerator:
+  - name: ci-intake-nginx
+    namespace: $(INTAKE_NAMESPACE)
+    behavior: replace
+    files:
+      - nginx.conf

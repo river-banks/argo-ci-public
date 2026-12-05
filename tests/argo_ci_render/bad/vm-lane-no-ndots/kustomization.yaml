@@ -1,0 +1,27 @@
+# Breaks vm-lane-guard: the VM Lane is on, but run-vm's podSpecPatch has
+# lost its dnsConfig ndots 1, so a busy node's one slow DNS answer fails a
+# lookup the default ndots 5 turns into about 4 queries.
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/vm-lane
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-runtime-class: microvm
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci-vm
+    patch: |-
+      - op: test
+        path: /spec/templates/4/name
+        value: run-vm
+      - op: replace
+        path: /spec/templates/4/podSpecPatch
+        value: '{"runtimeClassName": "microvm"}'

@@ -1,0 +1,1146 @@
+{
+  "uid": "argo-ci-speed-before-after",
+  "title": "Argo CI: speed before and after",
+  "description": "Is CI faster than before? Each headline speed number now beside its frozen Speed Baseline (ADR 0023), a marker where each Tweak went live, and each Tweak's 3 days before vs 3 days after.",
+  "tags": [
+    "argo-ci"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-14d",
+    "to": "now"
+  },
+  "refresh": "5m",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "namespace",
+        "label": "Install namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+          "refId": "namespace"
+        },
+        "definition": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+        "refresh": 1,
+        "current": {
+          "text": "$(CI_NAMESPACE)",
+          "value": "$(CI_NAMESPACE)"
+        },
+        "hide": 0
+      },
+      {
+        "name": "install",
+        "label": "Install",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_time_to_feedback_seconds_count{namespace=\"$namespace\"}, install)",
+          "refId": "install"
+        },
+        "definition": "label_values(argo_workflows_ci_time_to_feedback_seconds_count{namespace=\"$namespace\"}, install)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".+",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "hide": 0
+      },
+      {
+        "name": "repo",
+        "label": "Repo",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"repo\"}, repo)",
+          "refId": "repo"
+        },
+        "definition": "label_values(argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"repo\"}, repo)",
+        "refresh": 1,
+        "current": {},
+        "hide": 0
+      }
+    ]
+  },
+  "links": [
+    {
+      "title": "Argo CI",
+      "type": "dashboards",
+      "tags": [
+        "argo-ci"
+      ],
+      "asDropdown": false,
+      "keepTime": true,
+      "includeVars": true
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      },
+      {
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "enable": true,
+        "iconColor": "purple",
+        "name": "Tweak live",
+        "expr": "argo_ci:tweak:live_timestamp_seconds{namespace=\"$namespace\"} * 1000",
+        "step": "5m",
+        "useValueForTime": true,
+        "titleFormat": "Tweak {{tweak}} live",
+        "textFormat": "{{tweak}}",
+        "tagKeys": "tweak"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Headline: push to answer (Time to Feedback), all repos",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Change vs before, typical (p50)",
+      "description": "Push to answer over the last 7 days against the Speed Baseline (ADR 0023), in percent. Below zero (green) is faster than before; above is slower; red is more than 15% slower. A guide: the live side is these histograms and the baseline is the Install's replay, which read differently on the same week; the After Reading is the verdict. Counts both routes: the cluster's own histogram and the pull agent's direct route (ci_agent_time_to_feedback_seconds), as the baseline did.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 0,
+          "noValue": "no data yet",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.0001
+              },
+              {
+                "color": "red",
+                "value": 15
+              }
+            ]
+          }
+        }
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "100 * (histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d]) or increase(ci_agent_time_to_feedback_seconds_bucket[7d]))) - scalar(max(argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"all\",quantile=\"0.5\"}))) / scalar(max(argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"all\",quantile=\"0.5\"}))",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Change vs before, slowest 5% (p95)",
+      "description": "Push to answer over the last 7 days against the Speed Baseline (ADR 0023), in percent. Below zero (green) is faster than before; above is slower; red is more than 15% slower. A guide: the live side is these histograms and the baseline is the Install's replay, which read differently on the same week; the After Reading is the verdict. Counts both routes: the cluster's own histogram and the pull agent's direct route (ci_agent_time_to_feedback_seconds), as the baseline did.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 0,
+          "noValue": "no data yet",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.0001
+              },
+              {
+                "color": "red",
+                "value": 15
+              }
+            ]
+          }
+        }
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "100 * (histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d]) or increase(ci_agent_time_to_feedback_seconds_bucket[7d]))) - scalar(max(argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"all\",quantile=\"0.95\"}))) / scalar(max(argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"all\",quantile=\"0.95\"}))",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "The Speed Baseline",
+      "description": "The frozen before numbers from Git (argo_ci:baseline:*), one row per measure and scope. The baseline file in Git says how each was read.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0
+        }
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "{__name__=~\"argo_ci:baseline:.+\",namespace=\"$namespace\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "namespace": true,
+              "job": true,
+              "prometheus": true
+            },
+            "renameByName": {
+              "__name__": "measure",
+              "Value": "before"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Push to answer: now vs before",
+      "description": "Rolling 7-day p50 and p95 of push to answer, both routes (the cluster's argo_workflows_ci_time_to_feedback_from_push_seconds and the pull agent's direct-route ci_agent_time_to_feedback_seconds, same bucket edges) beside the flat Speed Baseline lines (dashed). Purple markers are Tweaks going live.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "no data yet",
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/before/"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d]) or increase(ci_agent_time_to_feedback_seconds_bucket[7d])))",
+          "legendFormat": "now p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d]) or increase(ci_agent_time_to_feedback_seconds_bucket[7d])))",
+          "legendFormat": "now p95",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"all\",quantile=\"0.5\"}",
+          "legendFormat": "before p50",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"all\",quantile=\"0.95\"}",
+          "legendFormat": "before p95",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Push to answer, 1-day view: now vs before",
+      "description": "The same measure over a rolling day, so a Tweak's effect shows within a day of its marker. Noisier than the 7-day view.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "no data yet",
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/before/"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[1d]) or increase(ci_agent_time_to_feedback_seconds_bucket[1d])))",
+          "legendFormat": "now p50 (1 day)",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[1d]) or increase(ci_agent_time_to_feedback_seconds_bucket[1d])))",
+          "legendFormat": "now p95 (1 day)",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"all\",quantile=\"0.5\"}",
+          "legendFormat": "before p50",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"all\",quantile=\"0.95\"}",
+          "legendFormat": "before p95",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Push to answer for $repo: now vs before",
+      "description": "Rolling 7-day p50/p95 for the repo picked above, beside its own Speed Baseline. Only repos with a baseline are offered. Both routes, as above.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 13
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "no data yet",
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/before/"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\",repo=\"$repo\"}[7d]) or increase(ci_agent_time_to_feedback_seconds_bucket{repo=\"$repo\"}[7d])))",
+          "legendFormat": "now p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\",repo=\"$repo\"}[7d]) or increase(ci_agent_time_to_feedback_seconds_bucket{repo=\"$repo\"}[7d])))",
+          "legendFormat": "now p95",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"repo\",repo=\"$repo\",quantile=\"0.5\"}",
+          "legendFormat": "before p50",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"repo\",repo=\"$repo\",quantile=\"0.95\"}",
+          "legendFormat": "before p95",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "Where the time goes: now vs before",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "panels": []
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Time to Notice: now vs before",
+      "description": "Push to the first path recording the commit, both routes (the cluster's argo_workflows_ci_time_to_notice_seconds and the direct route's ci_agent_time_to_notice_seconds), rolling 7 days, beside its baseline.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "no data yet",
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/before/"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_notice_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d]) or increase(ci_agent_time_to_notice_seconds_bucket[7d])))",
+          "legendFormat": "now p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_time_to_notice_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d]) or increase(ci_agent_time_to_notice_seconds_bucket[7d])))",
+          "legendFormat": "now p95",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_notice_seconds{namespace=\"$namespace\",quantile=\"0.5\"}",
+          "legendFormat": "before p50",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_notice_seconds{namespace=\"$namespace\",quantile=\"0.95\"}",
+          "legendFormat": "before p95",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Time to Start by Lane: now vs before",
+      "description": "The commit's first Run made to the Check starting, per Lane, rolling 7 days, beside each Lane's baseline p50.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "no data yet",
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/before/"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (lane, le) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d])))",
+          "legendFormat": "now p50 {{lane}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_start_seconds{namespace=\"$namespace\",quantile=\"0.5\"}",
+          "legendFormat": "before p50 {{lane}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "row",
+      "title": "Push to answer by route: now vs before",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 30
+      },
+      "panels": []
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Push to answer, cluster route: now vs before",
+      "description": "Pushes the cluster noticed and ran (argo_workflows_ci_time_to_feedback_from_push_seconds), rolling 7 days, beside the cluster route's own Speed Baseline (dashed).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 31
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "no data yet",
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/before/"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d])))",
+          "legendFormat": "now p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d])))",
+          "legendFormat": "now p95",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"route\",route=\"cluster\",quantile=\"0.5\"}",
+          "legendFormat": "before p50",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"route\",route=\"cluster\",quantile=\"0.95\"}",
+          "legendFormat": "before p95",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Push to answer, direct route: now vs before",
+      "description": "Pushes the pull agent noticed itself and answered (ci_agent_time_to_feedback_seconds: push to its final argo-ci/all), rolling 7 days, beside the direct route's own Speed Baseline (dashed), with its Time to Notice. A commit counts only when the agent recorded it before the cluster did; reruns and commits resumed after an agent restart add nothing. \"no data yet\" until the agent serving this metric is pinned and a direct-route push lands.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 31
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "no data yet",
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/before/"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(ci_agent_time_to_feedback_seconds_bucket[7d])))",
+          "legendFormat": "now p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(ci_agent_time_to_feedback_seconds_bucket[7d])))",
+          "legendFormat": "now p95",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"route\",route=\"direct\",quantile=\"0.5\"}",
+          "legendFormat": "before p50",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:baseline:time_to_feedback_seconds{namespace=\"$namespace\",scope=\"route\",route=\"direct\",quantile=\"0.95\"}",
+          "legendFormat": "before p95",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(ci_agent_time_to_notice_seconds_bucket[7d])))",
+          "legendFormat": "Time to Notice p50",
+          "refId": "E"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "row",
+      "title": "Each Tweak: 3 days before vs 3 days after it went live",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 39
+      },
+      "panels": []
+    },
+    {
+      "id": 12,
+      "type": "table",
+      "title": "Tweaks: before vs after",
+      "description": "Push to answer for the 3 days before each Tweak went live and the 3 days after (argo_ci:tweak:time_to_feedback_seconds, added by each Tweak's own PR once it is live; the after columns fill in over its first 3 days). Empty until the first Tweak is live.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "noValue": "no Tweak live yet"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:tweak:time_to_feedback_seconds{namespace=\"$namespace\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "joinByLabels",
+          "options": {
+            "value": "window",
+            "join": [
+              "tweak",
+              "quantile"
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

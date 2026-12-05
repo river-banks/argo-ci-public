@@ -1,0 +1,13 @@
+# Breaks pods-inside-quota: ci-rerun's control pod asks Argo's 100m executor
+# default for its wait sidecar again, so every rerun pod books 0.1 CPU it
+# doesn't use (#1133).
+resources:
+  - ../../samples/pull-lane
+patches:
+  - target:
+      kind: CronWorkflow
+      name: ci-rerun
+    patch: |
+      - op: replace
+        path: /spec/workflowSpec/templates/0/podSpecPatch
+        value: '{"initContainers": [{"name": "init", "resources": {"requests": {"cpu": "10m"}}}], "containers": [{"name": "wait", "resources": {"requests": {"cpu": "100m"}}}]}'

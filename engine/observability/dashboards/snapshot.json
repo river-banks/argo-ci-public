@@ -1,0 +1,1345 @@
+{
+  "uid": "argo-ci-snapshot",
+  "title": "Argo CI: Snapshot",
+  "description": "One screen of what CI is doing: what waits, what runs, what finished in the last hour, split by lane, type, repo and Check, with the queue depth. Works for any repo, org or lane: nothing here names one (ADR 0013).",
+  "tags": [
+    "argo-ci"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "namespace",
+        "label": "Install namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+          "refId": "namespace"
+        },
+        "definition": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+        "refresh": 1,
+        "current": {
+          "text": "$(CI_NAMESPACE)",
+          "value": "$(CI_NAMESPACE)"
+        },
+        "hide": 0
+      },
+      {
+        "name": "repo",
+        "label": "Watched Repo",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+          "refId": "repo"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, repo)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "check",
+        "label": "Check",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+          "refId": "check"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\"}, check)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "lane",
+        "label": "Lane",
+        "description": "Lanes of live work and of finished Checks. A cluster run is lane repo-ci while it waits or runs and lane plain once its Outcome is published, so pick both to follow it across.",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "query_result(count by (lane) (argo_ci_run_seconds{namespace=\"$namespace\"}) or count by (lane) (argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}))",
+          "refId": "lane"
+        },
+        "definition": "query_result(count by (lane) (argo_ci_run_seconds{namespace=\"$namespace\"}) or count by (lane) (argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}))",
+        "regex": "/lane=\"([^\"]+)\"/",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "sort": 1,
+        "hide": 0
+      }
+    ]
+  },
+  "links": [
+    {
+      "title": "Argo UI: this Install's Runs",
+      "type": "link",
+      "url": "$(ARGO_UI)/workflows/${namespace}",
+      "targetBlank": true
+    },
+    {
+      "title": "Argo CI",
+      "type": "dashboards",
+      "tags": [
+        "argo-ci"
+      ],
+      "asDropdown": false,
+      "keepTime": true,
+      "includeVars": true
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Right now",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Waiting for CI",
+      "description": "Runs and Pull Lane Jobs that have not started: they wait for a run slot, a VM, a node, the controller, or a host to claim them. Each Check offered to a host is one Job; a cluster run is one row for all its Checks.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "count(argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"waiting\"}) or vector(0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 10
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Oldest wait",
+      "description": "How long the longest-waiting run or Job has waited.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 4,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"waiting\"}) or vector(0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 300
+              },
+              {
+                "color": "red",
+                "value": 1800
+              }
+            ]
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Running now",
+      "description": "Runs and Jobs doing work: a cluster run with a pod, or a host Job a host has claimed.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "count(argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"running\"}) or vector(0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Idle (stuck?)",
+      "description": "Runs holding a slot with no pod: waiting on another lock or stuck.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "count(argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"idle\"}) or vector(0)",
+          "legendFormat": "",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Completed, last hour",
+      "description": "Checks that finished in the last hour, by any result.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "round(sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"} offset 1h))) or vector(0))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Passed / not, last hour",
+      "description": "Share of the last hour's finished Checks that passed (failed and broke both count against it).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 20,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"passed\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"passed\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"passed\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"passed\"} offset 1h))) / sum(((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"} offset 1h)))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "no runs",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.7
+              },
+              {
+                "color": "green",
+                "value": 0.9
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "Queue depth: what waits, what runs",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 9,
+      "type": "bargauge",
+      "title": "Waiting, by lane and type",
+      "description": "One bar per lane and type. Type: run (a cluster run: clone plus plain Checks), vm-run (a VM Check run), sandbox (a Check sent to a host), vm (a VM Check sent to a host).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 6,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "count by (lane, kind) (argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"waiting\"})",
+          "legendFormat": "{{lane}} / {{kind}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "None",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "bargauge",
+      "title": "Running, by lane and type",
+      "description": "Same split for what is running now.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 6,
+        "w": 6,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "count by (lane, kind) (argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"running\"})",
+          "legendFormat": "{{lane}} / {{kind}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "None",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "bargauge",
+      "title": "Completed last hour, by lane",
+      "description": "Finished Checks by the lane that ran them.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 6,
+        "w": 6,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"} offset 1h)))",
+          "legendFormat": "{{lane}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "None",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "bargauge",
+      "title": "Completed last hour, by repo",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 6,
+        "w": 6,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"} offset 1h)))",
+          "legendFormat": "{{repo}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "None",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Queue depth over time (waiting)",
+      "description": "Runs and Jobs waiting, stacked by lane. A queue that only grows means a lane is not keeping up.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 12,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "count by (lane) (argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"waiting\"})",
+          "legendFormat": "{{lane}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 15,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "noValue": "None",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Running over time",
+      "description": "Runs and Jobs running, stacked by lane.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 13,
+        "w": 12,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "count by (lane) (argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"running\"})",
+          "legendFormat": "{{lane}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 15,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "noValue": "None",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 15,
+      "type": "row",
+      "title": "Each job",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 16,
+      "type": "table",
+      "title": "Waiting now",
+      "description": "Every run and Job that waits, longest first. Check is filled for host Jobs; a cluster run holds many Checks, so it is blank and drops out when a single Check is picked. Click a run to open it in Argo.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 21,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"waiting\"}",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true,
+              "service": true,
+              "prometheus": true,
+              "state": true
+            },
+            "indexByName": {
+              "run": 0,
+              "repo": 1,
+              "check": 2,
+              "kind": 3,
+              "lane": 4,
+              "ref": 5,
+              "waiting_on": 6,
+              "Value": 7
+            },
+            "renameByName": {
+              "Value": "waiting for",
+              "waiting_on": "waits on",
+              "kind": "type"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Nothing waits"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "waiting for"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1800
+                    },
+                    {
+                      "color": "red",
+                      "value": 7200
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "run"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the run in the Argo UI",
+                    "url": "$(ARGO_UI)/workflows/${namespace}/${__data.fields.run}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "waiting for",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 17,
+      "type": "table",
+      "title": "Running now",
+      "description": "Every run and Job in progress, longest first.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 21,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci_run_seconds{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",check=~\"$check\",state=~\"running|idle\"}",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "job": true,
+              "instance": true,
+              "pod": true,
+              "container": true,
+              "endpoint": true,
+              "namespace": true,
+              "service": true,
+              "prometheus": true,
+              "state": true
+            },
+            "indexByName": {
+              "run": 0,
+              "repo": 1,
+              "check": 2,
+              "kind": 3,
+              "lane": 4,
+              "ref": 5,
+              "Value": 6
+            },
+            "renameByName": {
+              "Value": "running for",
+              "waiting_on": "waits on",
+              "kind": "type"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Nothing runs"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "running for"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 3600
+                    },
+                    {
+                      "color": "red",
+                      "value": 7200
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "run"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the run in the Argo UI",
+                    "url": "$(ARGO_UI)/workflows/${namespace}/${__data.fields.run}",
+                    "targetBlank": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "running for",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 18,
+      "type": "table",
+      "title": "Completed in the last hour, by Check",
+      "description": "Each Check that finished in the last hour, with how it ended and how long it took on average. Broke means CI itself broke (not the code under test): read the Pull Lane router panels on the Overview.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo, check, lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"passed\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"passed\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"passed\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"passed\"} offset 1h)))",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "legendFormat": ""
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo, check, lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"failed\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"failed\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"failed\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"failed\"} offset 1h)))",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "legendFormat": ""
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo, check, lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"broke\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"broke\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"broke\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"broke\"} offset 1h)))",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "legendFormat": ""
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (repo, check, lane) (((increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"stopped\"}[1h]) and argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"stopped\"} offset 1h) or (max_over_time(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"stopped\"}[1h]) unless argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\",result=\"stopped\"} offset 1h)))",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "legendFormat": ""
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum by (repo, check, lane) (increase(argo_workflows_ci_outcome_duration_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h])) / sum by (repo, check, lane) (increase(argo_workflows_ci_outcome_duration_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",check=~\"$check\",lane=~\"$lane\"}[1h]))) > 0",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "legendFormat": ""
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "repo": 0,
+              "check": 1,
+              "lane": 2
+            },
+            "renameByName": {
+              "Value #A": "passed",
+              "Value #B": "failed",
+              "Value #C": "broke",
+              "Value #D": "stopped",
+              "Value #E": "average time"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "passed|failed|broke|stopped"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "noValue",
+                "value": "0"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "average time"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "broke"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "passed",
+            "desc": true
+          }
+        ]
+      }
+    }
+  ]
+}

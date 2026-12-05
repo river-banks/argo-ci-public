@@ -1,0 +1,25 @@
+# Pods of an Urgent run (the ci-priority label, or a change to CI itself:
+# run_priority in scripts.yaml) outrank ordinary check pods. The run's own
+# priority only orders runs waiting for a slot; once its pods exist the
+# scheduler knows nothing of it, so on a full node an Urgent run's pod sat
+# Pending behind ordinary checks (16 and 28-29 Oct 2026) until ci-janitor
+# stopped them. With this class the scheduler evicts an ordinary check pod
+# for it instead; the evicted check runs again (its step retry).
+#
+# Above the default class (0) and the Sandbox Lane's (-100); below
+# argo-ci-control (1000), so Argo and CI's control pods still win. The
+# poller and ci-rerun set it as the run's podPriorityClassName when they
+# start an Urgent run, and on a run raised to Urgent later (pods Argo makes
+# after that; a pod already Pending keeps the class it was made with, and
+# ci-janitor makes room for that one).
+#
+# A PriorityClass's value can't be changed in place: delete and recreate it
+# (or sync it with Replace=true).
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: argo-ci-urgent
+value: 500
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: Argo CI check pods of Urgent runs (ci-priority); above ordinary check pods, below the control pods.

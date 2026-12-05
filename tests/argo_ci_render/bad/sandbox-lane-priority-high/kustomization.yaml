@@ -1,0 +1,21 @@
+# Breaks sandbox-lane: the Sandbox Lane is on, but its PriorityClass is
+# raised above the default, so Sandbox pods would keep a VM Check's pod
+# waiting (or evict ordinary pods) instead of giving way to it.
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/sandbox-lane
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        sandbox-runtime-class: sandboxed
+  - patch: |
+      apiVersion: scheduling.k8s.io/v1
+      kind: PriorityClass
+      metadata:
+        name: argo-ci-sandbox
+      value: 1000

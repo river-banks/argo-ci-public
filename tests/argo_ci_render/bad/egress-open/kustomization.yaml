@@ -1,0 +1,23 @@
+# Breaks egress: the base policy selects every pod again, so a VM pod may
+# reach HTTPS anywhere, not just the allowlist.
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/vm-lane
+  - ../../../../engine/components/cilium
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-runtime-class: microvm
+  - target:
+      group: cilium.io
+      kind: CiliumNetworkPolicy
+      name: netpol-base
+    patch: |-
+      - op: replace
+        path: /spec/endpointSelector
+        value: {}

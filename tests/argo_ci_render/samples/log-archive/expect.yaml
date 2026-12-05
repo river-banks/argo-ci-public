@@ -1,0 +1,5 @@
+namespace: argo-ci
+workflows-namespace: argo
+vm-runtime-class: microvm
+log-store: ci-logs
+log-url: https://ci-logs.s3.example.org

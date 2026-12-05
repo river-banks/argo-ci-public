@@ -1,0 +1,140 @@
+# CI pods may reach DNS, the Kubernetes API (Argo's step results) and HTTPS
+# outside the cluster (GitHub, Alpine packages, the registry a publish step
+# pushes to). Nothing outside the namespace may connect in.
+# Not Sandbox or VM pods, which run a PR's code: sandbox-egress.yaml.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: netpol-base
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    description: "Argo CI: outbound DNS, API server and HTTPS only; no inbound"
+spec:
+  endpointSelector:
+    matchExpressions:
+      - {key: argo-ci/lane, operator: NotIn, values: [sandbox]}
+      - {key: argo-ci/vm, operator: NotIn, values: ["true"]}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toEntities:
+        - kube-apiserver
+    - toCIDRSet:
+        - cidr: 0.0.0.0/0
+          except:
+            - 10.0.0.0/8
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: $(CI_NAMESPACE)
+---
+# Prometheus (monitoring namespace) may scrape ci-watch (watch.yaml);
+# netpol-base above allows nothing else in.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ci-watch-scrape
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    description: "Argo CI: Prometheus may scrape ci-watch's metrics"
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: ci-watch
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: prometheus
+      toPorts:
+        - ports:
+            - port: "9100"
+              protocol: TCP
+---
+# Prometheus (monitoring namespace) may scrape ci-pr-status (pr-status.yaml);
+# netpol-base above allows nothing else in.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ci-pr-status-scrape
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    description: "Argo CI: Prometheus may scrape ci-pr-status's metrics"
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: ci-pr-status
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: prometheus
+      toPorts:
+        - ports:
+            - port: "9101"
+              protocol: TCP
+---
+# Prometheus (monitoring namespace) may scrape ci-reconciler (reconciler.yaml),
+# and Alertmanager may call its alert webhook (POST /cgi-bin/alert, which
+# only wakes the healer); netpol-base above allows nothing else in.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ci-reconciler-scrape
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    description: "Argo CI: Prometheus may scrape ci-reconciler, Alertmanager may wake it"
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: ci-reconciler
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: prometheus
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: alertmanager
+      toPorts:
+        - ports:
+            - port: "9100"
+              protocol: TCP
+---
+# Only a publishing vm check's run-vm and publish pods (label
+# argo-ci/registry-client, set in repo-ci-vm.yaml) may reach its throwaway
+# registry. Other pods in the namespace have no egress to port 5000 at all.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: netpol-ci-registry
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    description: "Argo CI: a publishing check's pods may reach its throwaway registry (TCP 5000)"
+spec:
+  endpointSelector:
+    matchLabels:
+      argo-ci/registry-client: "true"
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: $(CI_NAMESPACE)
+            argo-ci/registry: "true"
+      toPorts:
+        - ports:
+            - port: "5000"
+              protocol: TCP

@@ -1,0 +1,23 @@
+# Breaks pull-lane: the router's Role can also read Secrets, so a leaked
+# ci-router token (which sits beside the CI App key) could read any of them.
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/pull-lane
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        namespace: ci-pull
+        argo-ui: https://argo.example.org
+  - target: {kind: Role, name: ci-router}
+    patch: |-
+      - op: add
+        path: /rules/-
+        value:
+          apiGroups: [""]
+          resources: ["secrets"]
+          verbs: ["get"]

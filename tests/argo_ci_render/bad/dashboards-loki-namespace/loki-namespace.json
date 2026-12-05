@@ -1,0 +1,14 @@
+{
+  "uid": "argo-ci-loki-namespace",
+  "title": "Argo CI: Loki fixed namespace",
+  "templating": {"list": [
+    {"name": "datasource", "type": "datasource", "query": "prometheus"},
+    {"name": "loki", "type": "datasource", "query": "loki"},
+    {"name": "namespace", "type": "query", "datasource": {"type": "prometheus", "uid": "${datasource}"},
+     "query": {"query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)"}}
+  ]},
+  "panels": [
+    {"title": "Check logs", "type": "logs", "datasource": {"type": "loki", "uid": "${loki}"},
+     "targets": [{"expr": "{namespace=\"argo-ci\"} |= \"error\""}]}
+  ]
+}

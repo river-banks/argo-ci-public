@@ -1,0 +1,329 @@
+# ci-janitor: every 10 minutes, clears CI runs that died or hung so they
+# don't hold run slots, VMs, the namespace quota or Argo's lock. It works
+# in its own namespace (repo-ci and its vm runs, github-poller) and Argo
+# Workflows' own (image builds and hand-run workflows; workflows-namespace in
+# overlay-values.yaml). It only touches Workflows and the pods and volumes
+# Argo made for them; nothing else in those namespaces.
+#
+# What it does, oldest first (ages from when the run or its newest step
+# started, set below; a repo-ci run starts once it holds a slot, and a vm
+# run's check once it holds a VM, so one still queued for either is never
+# stopped or deleted on age, however long it waits):
+#
+#   queued, told to stop        In the CI namespace, mark it argo-ci/clear:
+#                               github-poller ends its GitHub Statuses as
+#                               stopped and deletes it (Argo would only stop
+#                               it once it got a slot, and a deleted run has
+#                               no exit handler to post them). Still there
+#                               clear-after minutes later: delete it here.
+#                               In Argo's namespace, delete it. Not a vm run
+#                               already past a check: deleting it would skip
+#                               its exit handler. Argo ends that one itself
+#                               when its next check gets the VM, without
+#                               starting it.
+#   started > stop-after ago    Stop it, as the poller stops a superseded
+#                               run. repo-ci's exit handler still runs, so
+#                               its GitHub statuses end "error", not pending.
+#   stopped by us > 1 hour      Terminate it: the exit handler didn't finish.
+#   holds the VM, no progress   Stop it with the cause, mark it
+#   > vm-stall-after            argo-ci/vm-stalled and delete its VM step's
+#                               pods (the VM), so the one VM slot is free.
+#                               No progress: no step under the holder started
+#                               or ended and its running pods wrote no log
+#                               line. Still holding vm-stall-force minutes
+#                               after the mark: terminate it and force-delete
+#                               those pods.
+#   started > delete-after ago  Delete it. Kubernetes then removes its pods
+#                               and volumes (their owner is gone).
+#   told to stop, Running,     Mark it argo-ci/orphan-since; terminate it
+#   no live pod                 orphan-terminate-after minutes later and
+#                               delete it orphan-delete-after minutes after
+#                               the mark: nothing is left for Argo to stop.
+#                               One waiting for a lock is terminated but
+#                               not deleted (a stopped run must not wait,
+#                               and it holds its other slots meanwhile).
+#   pod Pending > pod-pending   Delete the pod: it is holding quota and will
+#                               never start (no room, admission, bad image).
+#   pod whose run is gone       Delete it.
+#   volume of a finished or     Delete it. volumeClaimGC normally does this,
+#   missing run                 but a controller restart can leave them.
+#   pod that failed to start    StartError, CreateContainerConfigError,
+#   (StartError, ErrImagePull,  ErrImagePull, ImagePullBackOff or
+#   InvalidImageName ...)       InvalidImageName: never retried. Stop the
+#                               run, with the cause in argo-ci/cause (the
+#                               Status says it), and quarantine the (Check,
+#                               image) in ci-quarantine for quarantine-for
+#                               minutes: a Pending pod of the same Check and
+#                               image stops its run at once. Tried again
+#                               after that, or when the Engine release
+#                               (ENGINE_RELEASE, else the rules' checksum)
+#                               changes.
+#   pod Pending on a volume     Delete the pod and its scratch volumes
+#   node affinity conflict      pending-fix-after minutes after it was made;
+#                               stop the run if the workspace volume is the
+#                               one (it holds the checkout and is kept).
+#   pod Pending on              Not deleted: report "cluster full" with the
+#   "Insufficient cpu"          scheduler's node numbers in the run's
+#                               argo-ci/pending-reason.
+#   pod Terminating >          Force-delete it: its node's kubelet is down
+#   stuck-terminating           and nothing will confirm it stopped. Argo then
+#                               fails its step and the run's slots and the
+#                               CronWorkflow's Forbid slot are freed.
+#   run of a stall-crons       Mark it argo-ci/stalled-since, which makes
+#   CronWorkflow Running with   the controller look at it again; still so
+#   every pod ended > stall-    stall-delete-after minutes later: delete it.
+#   after ago, or stall-after   The controller lost a write (24 Nov 2026)
+#   past its deadline           and Forbid held every later poll.
+#   pod failed > dead-pod-after Delete it, unless it ran and keeps its logs
+#                               (argo-ci/keep-logs) with its run.
+#   Urgent run waiting for a    Stop the lowest, latest started run below
+#   slot or VM held by a        CI Main that holds it (a Normal run), one per
+#   Normal run                  lock per sweep, marked argo-ci/preempted:
+#                               ci-rerun then starts that commit again. A CI
+#                               Main run is never stopped, and no other Tier
+#                               makes room (ADR 0014). Nothing is raised by
+#                               age: within a Tier Argo serves the oldest
+#                               run first.
+#   Argo's lock wedged          Runs wait for a slot or a VM while no CI pod
+#                               is running, or wait for a VM while runs hold
+#                               fewer vm slots than ci-limits/vm: restart the
+#                               workflow controller, at most once an hour.
+#                               This is the runbook's "Stuck queue" fix,
+#                               done for you.
+#
+# Finished runs are not touched: their own ttlStrategy removes them. A run
+# annotated argo-ci/janitor=skip is never stopped, deleted or marked.
+# Run it by hand with -p dry-run=true to see what it would do.
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ci-janitor
+  namespace: $(CI_NAMESPACE)
+spec:
+  schedules:
+    - "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  # Enough runs left to diagnose a sweep that failed in an outage.
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 10
+  workflowSpec:
+    entrypoint: sweep
+    serviceAccountName: ci-janitor
+    # Under the 10-minute schedule. Rule 5 waits a minute to look twice, and
+    # a slow API server on 16 Oct took one sweep past 5 minutes.
+    activeDeadlineSeconds: 540
+    ttlStrategy:
+      secondsAfterSuccess: 600
+      # Failed and Error runs (Argo's secondsAfterFailure misses Error).
+      secondsAfterCompletion: 86400
+    podGC:
+      strategy: OnWorkflowSuccess
+    podMetadata:
+      labels:
+        app.kubernetes.io/part-of: argo-ci
+        argo-ci/role: healer
+    securityContext:
+      seccompProfile:
+        type: RuntimeDefault
+    arguments:
+      parameters:
+        - name: namespaces
+          value: $(CI_NAMESPACE) $(WORKFLOWS_NAMESPACE)
+        # Minutes since a run's newest step started. A run still going after
+        # this is stuck, and holds CPU that the control pods (poller, rerun,
+        # janitor) need. 100 is past any run inside its declared limit: a
+        # Check may declare a timeout of up to 90 minutes, and a pod gets
+        # 15 more to start. Queued runs are never stopped on age: the clock
+        # starts when a run holds a slot or a VM. A run that must go on
+        # longer carries the argo-ci/janitor: skip annotation. delete-after
+        # leaves a stopped run an hour to finish its exit handler.
+        - name: stop-after
+          value: "100"
+        - name: delete-after
+          value: "180"
+        - name: pod-pending
+          value: "20"
+        # Minutes a run may hold the VM (ci-limits/vm, one slot by default)
+        # while its VM step makes no progress (no step under it starts or
+        # ends, and its running pods write no log line) before it is stopped
+        # and its VM pods are deleted (rule 1c); and minutes after that before
+        # it is terminated and they are force-deleted. With the reconciler's
+        # one-minute sweep a hung holder frees the VM about 20 minutes after
+        # its last progress, not stop-after minutes after its step began.
+        - name: vm-stall-after
+          value: "20"
+        - name: vm-stall-force
+          value: "10"
+        # How long runs may wait for the lock with nothing running before
+        # the controller is restarted. "off" never restarts it.
+        - name: wedge-after
+          value: "30"
+        # Minutes a run told to stop while still queued has to be cleared by
+        # github-poller (which ends its Statuses first) before this sweep
+        # deletes it.
+        - name: clear-after
+          value: "30"
+        # The Priority Tier numbers (ADR 0014, the Overlay's tier-*). A
+        # waiting run at tier-urgent or above makes room for itself (rule
+        # 4) by stopping a run below tier-ci-main; no other Tier does.
+        - name: tier-urgent
+          value: "$(TIER_URGENT)"
+        - name: tier-ci-main
+          value: "$(TIER_CI_MAIN)"
+        - name: tier-normal
+          value: "$(TIER_NORMAL)"
+        # Minutes after a stopped run with no live pod is first seen (the
+        # terminate one), and after it was marked (the delete one); a sweep
+        # every 10 minutes sets the real granularity.
+        - name: orphan-terminate-after
+          value: "5"
+        - name: orphan-delete-after
+          value: "15"
+        # Minutes: a failed pod is deleted this long after it failed; a pod
+        # stuck on a volume's node affinity is fixed this long after it was
+        # made; a (Check, image) that failed to start is quarantined this
+        # long before it is tried again (rule 2b).
+        - name: dead-pod-after
+          value: "10"
+        - name: pending-fix-after
+          value: "3"
+        # Minutes a pod may stay Terminating before it is force-deleted.
+        - name: stuck-terminating
+          value: "5"
+        - name: quarantine-for
+          value: "30"
+        # Minutes an Urgent run's pod waits for CPU before a lower run is
+        # stopped to make room (rule 4b).
+        - name: preempt-pending
+          value: "3"
+        # Rule 2d: runs of these CronWorkflows (space separated) that the
+        # workflow controller lost (Running, every pod ended stall-after
+        # minutes ago, or stall-after minutes past their deadline) are
+        # marked, which makes the controller look again, and deleted
+        # stall-delete-after minutes after the mark. Only a CronWorkflow
+        # whose next run redoes the work belongs here.
+        - name: stall-crons
+          value: github-poller
+        - name: stall-after
+          value: "3"
+        - name: stall-delete-after
+          value: "2"
+        - name: dry-run
+          value: "false"
+    # The rules are in janitor/janitor.sh (kustomization.yaml, ci-janitor-script).
+    volumes:
+      - name: script
+        configMap:
+          name: ci-janitor-script
+      - name: ci-scripts
+        configMap:
+          name: ci-scripts
+    templates:
+      - name: sweep
+        # Empty: the cluster's default class. The Overlay's
+        # control-priority-class keeps the janitor scheduled on a full node.
+        priorityClassName: $(CONTROL_PRIORITY_CLASS)
+        # record.sh's count of Run Record events it could not send.
+        outputs:
+          parameters:
+            - name: record-failures
+              valueFrom:
+                path: /tmp/record-failures
+                default: "0"
+            # What the Kubernetes API answered, {"kubernetes-api": "ok"},
+            # from dep-reason.sh. ci-watch reads it from the finished sweep
+            # (#476).
+            - name: deps
+              valueFrom:
+                path: /tmp/deps
+                default: "{}"
+        metrics:
+          prometheus:
+            - name: ci_record_send_failures_total
+              help: "Run Record events that could not be sent, after retries."
+              labels:
+                - {key: step, value: sweep}
+              when: "'{{outputs.parameters.record-failures}}' != '0'"
+              counter:
+                value: "{{outputs.parameters.record-failures}}"
+        # Argo's init and wait helpers ask 10m CPU instead of the
+        # controller's 100m executor default, which Git can't reach
+        # (pods-inside-quota). The wait sidecar used about 1m CPU on
+        # 30 Nov 2026 (Prometheus, 5m rates), and these pods run every
+        # few minutes on a worker that needed CPU freed for the
+        # kubelet reserve (#1133). No wait container is deleted here:
+        # script templates have one.
+        podSpecPatch: '{"initContainers": [{"name": "init", "resources": {"requests": {"cpu": "10m", "memory": "64Mi"}}}], "containers": [{"name": "wait", "resources": {"requests": {"cpu": "10m", "memory": "64Mi"}}}]}'
+        script:
+          image: docker.io/library/alpine:3.22.4@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601
+          command: [sh]
+          env:
+            - name: NAMESPACES
+              value: "{{workflow.parameters.namespaces}}"
+            - name: STOP_AFTER
+              value: "{{workflow.parameters.stop-after}}"
+            - name: DELETE_AFTER
+              value: "{{workflow.parameters.delete-after}}"
+            - name: POD_PENDING
+              value: "{{workflow.parameters.pod-pending}}"
+            - name: VM_STALL_AFTER
+              value: "{{workflow.parameters.vm-stall-after}}"
+            - name: VM_STALL_FORCE
+              value: "{{workflow.parameters.vm-stall-force}}"
+            - name: WEDGE_AFTER
+              value: "{{workflow.parameters.wedge-after}}"
+            - name: CLEAR_AFTER
+              value: "{{workflow.parameters.clear-after}}"
+            - name: TIER_URGENT
+              value: "{{workflow.parameters.tier-urgent}}"
+            - name: TIER_CI_MAIN
+              value: "{{workflow.parameters.tier-ci-main}}"
+            - name: ORPHAN_TERMINATE_AFTER
+              value: "{{workflow.parameters.orphan-terminate-after}}"
+            - name: ORPHAN_DELETE_AFTER
+              value: "{{workflow.parameters.orphan-delete-after}}"
+            - name: DEAD_POD_AFTER
+              value: "{{workflow.parameters.dead-pod-after}}"
+            - name: PENDING_FIX_AFTER
+              value: "{{workflow.parameters.pending-fix-after}}"
+            - name: STUCK_TERMINATING
+              value: "{{workflow.parameters.stuck-terminating}}"
+            - name: QUARANTINE_FOR
+              value: "{{workflow.parameters.quarantine-for}}"
+            - name: PREEMPT_PENDING
+              value: "{{workflow.parameters.preempt-pending}}"
+            - name: STALL_CRONS
+              value: "{{workflow.parameters.stall-crons}}"
+            - name: STALL_AFTER
+              value: "{{workflow.parameters.stall-after}}"
+            - name: STALL_DELETE_AFTER
+              value: "{{workflow.parameters.stall-delete-after}}"
+            - name: DRY_RUN
+              value: "{{workflow.parameters.dry-run}}"
+            - name: SELF
+              value: "{{workflow.name}}"
+            # The Run Record (ADR 0018): the Overlay's switch and base link.
+            - name: RECORD_SEND
+              value: "$(RECORD_SEND)"
+            - name: RECORD_URL
+              value: "$(RECORD_URL)"
+          securityContext:
+            allowPrivilegeEscalation: false
+          # jq holds a whole list in memory: 128Mi ran out (OOMKilled on every
+          # sweep on 2026-10-14, with about 650 pods in argo-ci).
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 384Mi
+          volumeMounts:
+            - name: script
+              mountPath: /janitor
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+          source: |
+            exec sh /janitor/janitor.sh

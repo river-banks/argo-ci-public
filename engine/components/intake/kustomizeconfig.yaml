@@ -1,0 +1,14 @@
+# The fields only the Intake fills with a $(VAR); the Engine's own list is
+# ../../kustomizeconfig.yaml (metadata/namespace and ConfigMap data are
+# already in it).
+varReference:
+  - kind: Namespace
+    path: metadata/name
+  - kind: Deployment
+    path: spec/template/spec/volumes/secret/secretName
+  - kind: HTTPRoute
+    path: spec/hostnames
+  - kind: HTTPRoute
+    path: spec/parentRefs/name
+  - kind: HTTPRoute
+    path: spec/parentRefs/namespace

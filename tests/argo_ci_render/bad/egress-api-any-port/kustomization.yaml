@@ -1,0 +1,25 @@
+# Breaks egress: Sandbox pods may reach the API server's address on any
+# port, so PR code reaches the control-plane node's other listeners.
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/vm-lane
+  - ../../../../engine/components/cilium
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-runtime-class: microvm
+  - target:
+      group: cilium.io
+      kind: CiliumNetworkPolicy
+      name: sandbox-egress
+    patch: |-
+      - op: test
+        path: /specs/0/egress/1/toEntities/0
+        value: kube-apiserver
+      - op: remove
+        path: /specs/0/egress/1/toPorts

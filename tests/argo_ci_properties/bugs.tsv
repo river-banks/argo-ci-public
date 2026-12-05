@@ -1,0 +1,172 @@
+# Every Argo CI fix found in the history the Engine was imported from (commit 2007045), to 29 Nov 2026, one row each (fix subjects in git log, plus fixes worded otherwise; fixes outside Argo CI and lab names left out).
+# history: where the fix commit is: upstream (that imported history; prove.py needs ARGO_CI_PROPS_HISTORY) or here (this repo's history).
+# test: the property test that would have caught it (prove.py runs it before and after the fix), or - with why not in note. Rows with a test come first.
+id	fix	history	area	bug	test	note
+275	f2207aad	upstream	status sum	A failed or cut-off Statuses read summed to a green argo-ci/all ("All  checks passed")	test_status_props.SummaryProperties.test_a_read_that_is_not_one_list_of_statuses_is_never_green	re-synced into this Engine (river-banks/argo-ci-engine#41)
+130	a2df3b9f	upstream	failed line	A failed Check's status quoted a harmless [WARN] log line instead of the FAIL line	test_status_props.FailedLineProperties.test_a_fail_line_beats_a_later_log_warning	
+151	59947328	upstream	failed line	A failed unittest Check's status said only "FAILED (failures=1)", naming no test	test_status_props.FailedLineProperties.test_a_failed_unittest_names_its_first_failing_test_and_that_tests_own_exception	
+610	792f938a	upstream	case-seconds	A passing shard's case-seconds lines were all lost when the host's log had CRLF line ends	test_status_props.CaseSecondsProperties.test_lines_with_crlf_ends_are_kept	
+623	f5fc2b75	upstream	case-seconds	case-seconds lines carrying the VM console prefix were dropped	test_status_props.CaseSecondsProperties.test_lines_with_the_vm_console_prefix_are_kept	
+639	a5389eac	upstream	case-seconds	A NUL byte in the console log, or bytes before the prefix, lost the case-seconds lines	test_status_props.CaseSecondsProperties.test_nul_bytes_and_junk_before_the_line_are_skipped	
+225	4d24100a	upstream	gh_api	A burst of status posts met GitHub's secondary rate limit; the 403 failed the vm Check and the whole VM run started again	test_github_props.RateLimitProperties.test_a_rate_limited_answer_is_waited_out_then_the_call_succeeds	
+787	f12b4b1f	upstream	gh_api	An empty repo's 409 or a gone commit's 404/410/422 noted github-api down while GitHub was up	test_github_props.HealthNoteProperties.test_an_answer_about_one_object_never_marks_github_down	
+8e62dd17	8e62dd17	upstream	pull lane	A booted VM's guest exit 125 was read as Podman failing, so the Check ran again in the cluster and counted as a host fault	test_pull_lane_props.FallbackProperties.test_a_booted_vms_exit_code_is_always_the_checks_own_result	no issue number; re-synced from platform f441f22 (#43)
+827	a8b01ed9	upstream	poller	The find step opened its ready FIFO read-only; under busybox ash a job ending mid-open failed it and the poll hung	test_poller_props.FifoProperties.test_every_fifo_the_engine_makes_is_opened_read_write	#827 step 3
+bacd3225	bacd3225	upstream	poller	The start repo moved every 120 s while the poller runs every 60 s, so half the repos were never polled first	test_poller_props.RotationProperties.test_over_n_polls_each_of_n_repos_comes_first_once	review fix on #827
+407	a0a444fe	upstream	janitor	A run told to stop with no pod left was never ended by Argo and held its slot, VM and lock (two vm runs, 28 Oct)	test_janitor_props.StoppedRunProperties.test_a_stopped_run_with_no_live_pod_is_always_deleted_in_the_end	
+506	82377ab6	upstream	janitor	A stopped run waiting on a lock was never deleted, so it kept its sandbox slot	test_janitor_props.StoppedRunProperties.test_a_stopped_run_waiting_on_a_lock_is_always_deleted_in_the_end	
+134	90d0e3cd	upstream	janitor	Runs were aged from creation, so a run queued for a slot was stopped before it started	test_janitor_props.QueuedRunProperties.test_a_queued_run_not_told_to_stop_is_never_touched_however_long_it_waits	script was inline in janitor.yaml then
+487	1f99b806	upstream	janitor	A pod left Terminating by a NotReady node was never removed, and Forbid skipped every later poll	test_janitor_props.PodProperties.test_a_pod_stuck_terminating_is_force_deleted_after_stuck_terminating_and_never_before	
+0c8593e2	0c8593e2	upstream	janitor	A poll the workflow controller lost said Running for 22 minutes and Forbid held every poll	test_janitor_props.LostPollProperties.test_a_lost_poll_is_always_deleted_in_the_end	rule 2d
+e6b7f49c	e6b7f49c	upstream	janitor	Rule 2d marked and deleted a poll that was only waiting for Kubernetes to take its pod (quota, webhook)	test_janitor_props.LostPollProperties.test_a_poll_waiting_for_kubernetes_to_take_its_pod_is_never_deleted	review of #911
+256	31f890ca	upstream	templates	A comment in clone's script named {{item.services}}; Argo substitutes script text, so every base run was refused at submit	test_template_props.TemplateRules.test_every_placeholder_in_a_templates_own_text_resolves_in_that_template	
+857	988336a9	upstream	image builds	Image-build Workflows carried Replace=true, so every Argo CD sync deleted and re-ran a finished build	test_template_props.TemplateRules.test_no_image_build_workflow_is_replaced_on_every_sync	
+895	202cbc4a	upstream	tests	test(argo-ci): pin how the poller treats quiet stuck PRs and the cached Urgent label (#895)	-	a test-only commit; no product bug
+2e42ec7d	2e42ec7d	upstream	board	fix(argo-ci): Tweak percentiles count both routes, like the board's headline	-	dashboard or alert rule; the render test and promtool rule tests cover it
+a3acddb0	a3acddb0	upstream	board	Review fix: ArgoCICronFailing's summary names the poller's 15-minute window	-	dashboard or alert rule; the render test and promtool rule tests cover it
+064bd2d8	064bd2d8	upstream	board	Review fixes: the poller's failure alert, loop panel and a rule test follow the 1-minute poll	-	dashboard or alert rule; the render test and promtool rule tests cover it
+0ee3824f	0ee3824f	upstream	config	Review fixes: poller degraded window and phase comment follow the 1-minute poll	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+dd69dd88	dd69dd88	upstream	config	feat(argo-ci): the GitHub poller looks every minute instead of every 2	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+dd651ffd	dd651ffd	upstream	check content	Keep the apt diagnosis from stopping the container when the mirror fetch fails	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+0de2f0c5	0de2f0c5	upstream	tests	test: merge a status history over 200 KiB, and show the argv form fails on it	-	a test-only commit; no product bug
+979	ed57fbaa	upstream	board	Review fixes for the speed baseline and before-and-after board (#978, #979)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+979	7891e7a8	upstream	board	CI speed: a Speed Baseline kept in Git and a before/after board (stream zero, #978 #979)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+968	2f02abe9	upstream	candidate	The outside check pages when Prometheus stops storing (#968)	-	no test at all; property not written yet
+34dd565c	34dd565c	upstream	check content	Put the apt signature diagnosis first in the CI failure status	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+cbd483c7	cbd483c7	upstream	check content	Set the CI VM clock from the mirror before apt, and put the gpgv diagnosis in the install failure status	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+8438d47d	8438d47d	upstream	check content	Print clock, mirror date and gpgv errors when apt update fails in the CI VM	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+827	9f48cacb	upstream	candidate	Poller reads give up after 10 s of silence, not 10 s in all (#827)	-	example test only (argo_ci_poller); property not written yet
+c2083be6	c2083be6	upstream	board	fix(argo-ci): push chart draws the push target, poller tile fits the grid	-	dashboard or alert rule; the render test and promtool rule tests cover it
+827	043f7640	upstream	wording	fix(argo-ci): poller comment names no lab host (engine purity, #827 step 3)	-	a comment naming a lab host; the Engine purity check already enforces it
+0c1a6158	0c1a6158	upstream	config	fix(argo-ci): run-record service and its prune job get the CI control priority class	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+827	4eaa0663	upstream	candidate	fix(argo-ci): prefetch phase ends with the last prefetch's own end (#827 step 3)	-	example test only (argo_ci_poller); property not written yet
+765fa873	765fa873	upstream	candidate	argo-ci: don't ask GitHub for the Argo CI check run when the App has no Checks: write	-	example test only (test_argo_ci_summary.py,test_ci_report_deps.py); property not written yet
+6a992cad	6a992cad	upstream	config	argo-ci: let the weekly Performance Review reach Prometheus, and keep its log when it fails	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+2cf2f790	2cf2f790	upstream	board	argo-ci: a weekly cron that stops still alerts; a new cron's first start is not a gap	-	dashboard or alert rule; the render test and promtool rule tests cover it
+3fd7f001	3fd7f001	upstream	board	argo-ci: pass and broke tiles show 0% instead of no data when nothing passed or broke	-	dashboard or alert rule; the render test and promtool rule tests cover it
+3e2a2e3e	3e2a2e3e	upstream	candidate	argo-ci: stop the board crying Degraded for weekly crons and stopped runs	-	no test at all; property not written yet
+827	9364276f	upstream	candidate	argo-ci: a Run Record outage in a pool job stops the whole poll sending (#827)	-	example test only (argo_ci_poller); property not written yet
+d294be75	d294be75	upstream	check content	Put the apt update error in the CI install failure status	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+6b529ec7	6b529ec7	upstream	Argo CD	argo-ci app: make the registry push's robot by Git, and stop the false OutOfSync on run-record-db	-	manifest shape for Argo CD sync; the render test (kubeconform) covers it
+888	702aa802	upstream	check content	ci_run: put apt install's own error in the failure status (#888)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+910	65adcaf6	upstream	candidate	argo-ci: poller pool jobs stop at their first failure and skip statuses past 150 s (#910 review)	-	example test only (argo_ci_poller); property not written yet
+79f8eb48	79f8eb48	upstream	config	argo-ci: keep passed repo-ci and repo-ci-vm runs 2 h instead of 6 h	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+9	02b062b2	upstream	config	argo-ci: cap route pods, make them ask 30m CPU, and size the pod quota to what the nodes can schedule (26) (#9	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+869	5591ac19	upstream	config	argo-ci: give ci-watch 1Gi so it stops being OOMKilled at 256Mi (#868 stopgap) (#869)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+0981e272	0981e272	upstream	config	argo-ci: eight sandbox Checks run in the pinned Check image and stop installing tools each run (CI speed 19, p	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+92bb4525	92bb4525	upstream	candidate	argo-ci: sandbox Checks can run in shards; clone stops retrying a superseded commit (CI speed 15 engine, 8) (#	-	example test only (argo_ci_vm_lane); property not written yet
+846	d362cf94	upstream	candidate	argo-ci: tree-only Checks reuse a passing result for an unchanged tree (CI speed 14) (#846)	-	example test only (argo_ci_render); property not written yet
+847	ac3ea087	upstream	candidate	run-record: rebuild the image from main so a lab runner's results stop being refused (CI speed 17, part 1) (#847)	-	example test only (argo_ci_run_record); property not written yet
+801	28cd3243	upstream	check content	Stop running four of a repo's tests the deep clean archives (#801)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+768	ce5296e5	upstream	candidate	argo-ci: say which dependency the router and status reporting can't reach (#486) (#768)	-	example test only (test_ci_pull_router_record.py,test_ci_record_events.py,test_ci_report_deps.py,te); property not written yet
+769	4a482848	upstream	check content	ci_run: put apt-get update's real error in the failure status (#769)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+784	e35d4f9d	upstream	check content	fix(ci): isolate video backend runtime state (#784)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+772	04a236db	upstream	check content	fix(ci): give video checks a writable npm cache (#772)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+755	c2bfb95d	upstream	board	argo-ci: alert when a host's scratch reaper stops succeeding (#755)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+770	b0e735a3	upstream	candidate	run-record: start without the read-only role instead of crash-looping (#770)	-	example test only (argo_ci_run_record); property not written yet
+762	968a07f1	upstream	board	argo-ci: say which way the pull agent is refused, and when a lane last worked (#484) (#762)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+764	b1269cd2	upstream	check content	argo-ci: make ci_run fail loudly when CI_APT packages don't install (#764)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+751	612efeec	upstream	candidate	argo-ci: say which dependency the poller and janitor can't reach, and when they last worked (#483) (#751)	-	example test only (argo_ci_poller,test_ci_dep_reason.py,test_ci_watch_backlog.py,test_ci_watch_cron); property not written yet
+736	d9ef53af	upstream	candidate	fix(argo-ci): checks retry and cache their tool downloads (#736)	-	example test only (argo_ci_render); property not written yet
+734	47a3bceb	upstream	Argo CD	argo-ci verbs: fix the restart policy's CEL so the argo-ci app can sync again (#734)	-	manifest shape for Argo CD sync; the render test (kubeconform) covers it
+723	3a8b523c	upstream	config	argo-ci: ci-janitor stops runs after 100 minutes, not 5 hours (#723)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+726	d8f4e4f0	upstream	candidate	Fix dropped /argo-ci rerun comments and build worker main 10162e8 (#726)	-	example test only (test_ci_terminal_rerun.py); property not written yet
+f1e30430	f1e30430	upstream	candidate	Stream zero for the CI page: the Run Record learns each Check's words, the pull request's title and a place fo	-	example test only (argo_ci_run_record); property not written yet
+462	78b33e6a	upstream	candidate	Add Verbs: agents stop a CI run, restart, get and logs from a PR comment (#462)	-	example test only (test_ci_verbs_helm.py,test_ci_verbs_parse.py); property not written yet
+6608de43	6608de43	upstream	candidate	run-record S1: the Engine records every Check State (Seen, Queued, Running, results, Skipped, Not Offered, Sto	-	example test only (argo_ci_poller,argo_ci_render,argo_ci_run_record,test_ci_record_events.py,test_c); property not written yet
+649	91d88542	upstream	config	ci-estate: run weekly; runbook lists the App's Issues permission (#649)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+624	683e390b	upstream	candidate	Make ci-rerun finish its poll: read repos in parallel, skip empty repos (#624)	-	example test only (argo_ci_poller); property not written yet
+600	d337ebcf	upstream	candidate	engine: log GitHub's reason when an installation token is refused (#600)	-	no test at all; property not written yet
+591	77af8c55	upstream	candidate	argo-ci: reuse a passing result when files, script and image are unchanged (#545) (#591)	-	example test only (test_ci_rings.py); property not written yet
+599	ce8a6ec5	upstream	check content	atlas check: work on the container filesystem, not the virtiofs share (#599)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+594	e4b50999	upstream	check content	atlas check: install gitleaks for checks.d/10-secrets (#594)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+588	b857b50b	upstream	onboarding	argo-ci: share one gitleaks Check across all repos (#588)	-	which Checks run where; configuration, covered by the render test
+573	3243a331	upstream	Argo CD	Spell out controller defaults in manifests so Argo CD stops showing OutOfSync (#573)z	-	manifest shape for Argo CD sync; the render test (kubeconform) covers it
+566	fb6271f2	upstream	candidate	argo-ci router: say why the sealed token failed (no-seal-token, seal-failed) (#566)	-	no test at all; property not written yet
+565	87a0e909	upstream	onboarding	argo-ci: run an org's sandbox checks and gitleaks on a lab runner (#565)	-	which Checks run where; configuration, covered by the render test
+537	c625d406	upstream	onboarding	Add the first _org Check: secret-scan (gitleaks, report-only) (#537)	-	which Checks run where; configuration, covered by the render test
+531	644b50d6	upstream	onboarding	Close cheap CI gaps: secret scan in 4 repos, one gitleaks pin, pinned PyYAML (#531)	-	which Checks run where; configuration, covered by the render test
+529	06783611	upstream	board	ci-watch board: judge Report to GitHub from the post counter, add ArgoCIGitHubPostsFailing (#529)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+519	88eff4b6	upstream	onboarding	argo-ci: run gitleaks, checkov and the service checks on a lab runner (#519)	-	which Checks run where; configuration, covered by the render test
+511	dcc11477	upstream	check content	argo-ci: VM job extracts the source with tar --no-same-owner (virtfs cannot chown) (#511)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+510	ea9b5f45	upstream	check content	argo-ci: VM job leaves every exit-97 reason in job.err; copy the host-fetched source if mv fails (#510)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+505	b05f945e	upstream	candidate	argo-ci: vm checks never fall back to the cluster VM; re-offer to the host (#505)	-	no test at all; property not written yet
+493	81d59142	upstream	candidate	argo-ci: time-box helper pods so ci-rerun, janitor and poller stop hanging (#493)	-	example test only (argo_ci_poller,test_ci_terminal_rerun.py); property not written yet
+450	192b2438	upstream	config	Keep a failed lab-runner proof from marking the argo-ci app Degraded (#450)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+f975cb37	f975cb37	upstream	board	Argo CI Overview: keep Pull Lanes on the table when ci-watch stops	-	dashboard or alert rule; the render test and promtool rule tests cover it
+449	5df7cc59	upstream	config	Rerun the lab-runner proof as proof-3 and let Argo's set call change workflows.argoproj.io/ keys (#449)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+434	e9e45886	upstream	board	Argo CI: drop the Startup and cache dashboard until its metrics exist (#434)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+441	6f209b7d	upstream	tests	fix(argo-ci): vendor kubeconform schemas so the render test needs no network (#441)	-	a test-only commit; no product bug
+96590c30	96590c30	upstream	docs	Engine docs: do not name an Overlay's repo	-	docs only
+3682ce56	3682ce56	upstream	candidate	Retry the router pod if it fails before it reports	-	no test at all; property not written yet
+442	8e45320b	upstream	candidate	fix(argo-ci): poller find prints its list before its deadline (#442)	-	no test at all; property not written yet
+433	c1c11d17	upstream	candidate	Argo CI: Prometheus can scrape ci-reconciler; janitor says why it can't read Prometheus (#433)	-	example test only (argo_ci_poller); property not written yet
+19ff1f61	19ff1f61	upstream	config	Never print PASS when the lab-runner proof stopped early	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+437	ea0c5f09	upstream	tests	fix(argo-ci): bound and retry kubeconform schema downloads in the render test (#437)	-	a test-only commit; no product bug
+425	10ad9b92	upstream	config	Switch on ci-reconciler: pin image digest, drop 0-replica patch (#425)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+419	f2e07b42	upstream	candidate	feat(argo-ci): classify pods by cause, quarantine Checks that fail to start, clear dead pods (#400) (#419)	-	example test only (argo_ci_poller); property not written yet
+416	9286f29f	upstream	candidate	fix(argo-ci): run sandbox checks in /ci/src, not the image's WORKDIR (#416)	-	no test at all; property not written yet
+410	99c8d91c	upstream	config	fix(argo-ci): more timeout room for two slow lab Checks (#410)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+414	ea83961f	upstream	candidate	fix(argo-ci): a Stop-shutdown run says it was stopped, not that CI broke (#414)	-	example test only (test_ci_stop_message.py); property not written yet
+408	ec1b59a7	upstream	candidate	feat(argo-ci): stop a lower run when an Urgent run's pod waits for CPU (#408)	-	example test only (argo_ci_poller); property not written yet
+391	278ed5c7	upstream	check content	fix(argo-ci): stop VM e2e checks failing blind (retry downloads, explain stalled rollouts) (#391)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+387	0ef49abf	upstream	check content	fix(argo-ci): let VM Checks reach apt.grafana.com (#387)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+392	14fe9051	upstream	config	ci: give a slow lab Check 50 minutes so slow runs pass instead of failing and rerunning (#392)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+379	7199e416	upstream	check content	fix(argo-ci): drop ansible-galaxy from lab-runner checks (#379)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+378	8f381415	upstream	board	feat(argo-ci): performance stream zero: signals probe, metric names, stub dashboards (#378)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+341	26709d18	upstream	onboarding	argo-ci: watch one more repo (gitleaks, scripts/check) (#341)	-	which Checks run where; configuration, covered by the render test
+2c6819fe	2c6819fe	upstream	wording	argo-ci: drop the runtime name from a VM pod comment so the purity rule passes	-	a comment naming a lab host; the Engine purity check already enforces it
+9834dd49	9834dd49	upstream	wording	argo-ci: drop the runtime name from a VM pod comment so the purity rule passes	-	a comment naming a lab host; the Engine purity check already enforces it
+327f629a	327f629a	upstream	board	argo-ci: Failures reliability is green at 99%; pass rate leaves stopped attempts out	-	dashboard or alert rule; the render test and promtool rule tests cover it
+2bee3fe8	2bee3fe8	upstream	board	argo-ci: Now slot panels show time used, not slots; separate phase counts; pending reasons per pod (dashboards	-	dashboard or alert rule; the render test and promtool rule tests cover it
+c8aee8a9	c8aee8a9	upstream	board	argo-ci: Failures top steps ignore the Check picker; failure rate shows 0% for Checks that never failed	-	dashboard or alert rule; the render test and promtool rule tests cover it
+982c85a1	982c85a1	upstream	board	argo-ci: Failures dashboard shows whose fault, flaky Checks and CI reliability (dashboards v2 S3)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+299	6ddc5e8a	upstream	board	argo-ci: six dashboard slots, Loki picker and fixed metric names (dashboards v2 S0) (#299)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+301	97e85d67	upstream	candidate	argo-ci: time waiting for a node no longer comes out of a VM check's budget (#301)	-	example test only (test_ci_vm_source.py); property not written yet
+321	63b69379	upstream	candidate	argo-ci: rerun a failed run whose status is still Queued (#321)	-	example test only (test_ci_terminal_rerun.py); property not written yet
+279	07d093cd	upstream	candidate	fix(argo-ci): sandbox checks get a 1h revocable token, not a 5-minute link (#279)	-	example test only (argo_ci_render,test_ci_vm_source.py); property not written yet
+258	feb7971a	upstream	check content	argo-ci: show why the kind control plane didn't start in the labs vm checks (#258)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+273	573ee0c9	upstream	candidate	argo-ci: bound clone (10m a try, one retry), fail stalled git transfers (#273)	-	no test at all; property not written yet
+263	1c21719d	upstream	check content	argo-ci: vcluster trial retry fixes, cleanup and systems.yaml entry (#263)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+259	f82b9208	upstream	candidate	fix(argo-ci): give each Service its command, so Argo needs no registry lookup (#259)	-	example test only (argo_ci_render,argo_ci_vm_lane); property not written yet
+253	6e0f33f6	upstream	onboarding	argo-ci: labs VM checks run only when the engine or packs change (#253)	-	which Checks run where; configuration, covered by the render test
+252	70fe1735	upstream	onboarding	argo-ci: run argo-ci-render in the Sandbox Lane, not the VM (#252)	-	which Checks run where; configuration, covered by the render test
+235	a75754ca	upstream	config	fix(argo-ci): keep finished runs a day, give the janitor time to finish (#235)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+241	c58d3a2b	upstream	candidate	fix(argo-ci): main starves no more; fast lane only for CI's own repos (#241)	-	example test only (test_ci_fast_lane.py,test_ci_poller_orphans.py); property not written yet
+257	6ccb89c1	upstream	candidate	fix(argo-ci): start a commit again when Argo refused its run (#257)	-	example test only (test_ci_poller_orphans.py); property not written yet
+247	8b30a75a	upstream	check content	argo-ci: say why kind failed in the labs vm checks (#247)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+254	7345f03e	upstream	candidate	fix(argo-ci): pass a Sandbox Check's Services to Argo as a JSON list (#254)	-	example test only (argo_ci_vm_lane); property not written yet
+231	e0531a17	upstream	candidate	Sandbox Lane: secret-store Checks run beside Services, not in a VM (#183, #184) (#231)	-	example test only (the lab's own tool tests); property not written yet
+237	90d3882b	upstream	board	fix(argo-ci): write the PodMonitor relabel action so Argo CD stays in sync (#237)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+167	392a2f3a	upstream	check content	a lab e2e Check: split into two checks and fix three timing failures (#167)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+215	c94e6c1a	upstream	candidate	feat(argo-ci): optional VM Lane, "VM lane not available" Statuses, archived Check logs (#215)	-	example test only (argo_ci_render,argo_ci_vm_lane); property not written yet
+219	2864f1cf	upstream	board	Argo CI: the Now dashboard, with VM node and quota panels (#219)	-	dashboard or alert rule; the render test and promtool rule tests cover it
+154	faf81d27	upstream	check content	fix(argo-ci): build kind v0.26.0 for vm checks, as the Actions jobs used (#154)	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+153	29c21eef	upstream	candidate	fix(argo-ci): janitor restarts the controller when the vm lock leaks a slot (#153)	-	example test only (test_ci_janitor_age.py); property not written yet
+152	910df109	upstream	candidate	fix(argo-ci): keep a failed vm check's last 60 lines in the run (#152)	-	no test at all; property not written yet
+212	deb44b41	upstream	candidate	argo-ci: take the VM per vm check, not per vm run (#212)	-	example test only (test_ci_janitor_age.py,test_ci_queue_fairness.py,test_ci_watch_step_locks.py); property not written yet
+209	dbf2f5e3	upstream	candidate	argo-ci: fast lane, so work on CI itself never waits in the queue (#209)	-	example test only (test_ci_fast_lane.py,test_ci_terminal_rerun.py); property not written yet
+173	6ff79b22	upstream	candidate	argo-ci: run vm checks in their own run, so run slots aren't held for VMs (#173)	-	example test only (test_ci_terminal_rerun.py); property not written yet
+172	4f0c3b9a	upstream	candidate	argo-ci: one vm lock per run, not per check (#172)	-	no test at all; property not written yet
+170	b5425d75	upstream	onboarding	argo-ci: run the lab's VM checks only when their files change (#170)	-	which Checks run where; configuration, covered by the render test
+193	9ee84ae1	upstream	candidate	fix(ci): recover terminal runs with stale pending status (#193)	-	example test only (test_ci_terminal_rerun.py); property not written yet
+190	8165eb7b	upstream	candidate	Fix aging fairness for queued CI workflows (#190)	-	example test only (test_ci_queue_fairness.py); property not written yet
+169	bebd38d4	upstream	config	Temporarily cap CI at one VM after source-download scheduling failures (#169)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+161	cbdc9f53	upstream	candidate	argo-ci: stop PR runs starving main's CI runs (#161)	-	no test at all; property not written yet
+160	6b452fdb	upstream	candidate	argo-ci: main runs one commit at a time, so a merge can't stop its run (#160)	-	no test at all; property not written yet
+150	71e65fbf	upstream	candidate	Add a CI-operator agent login for stuck Argo CI runs (#150)	-	example test only (test_agent_ci_operator_rbac.py); property not written yet
+149	8efa9f8b	upstream	candidate	fix(argo-ci): GitHub calls and the status step can't hang a run slot (#149)	-	no test at all; property not written yet
+131	32cbcf8b	upstream	candidate	fix(argo-ci): poller deletes superseded runs still queued, marks new ones Queued (#131)	-	no test at all; property not written yet
+137	cb9a7307	upstream	candidate	fix(argo-ci): two VMs, one per run, and a janitor that doesn't run out of memory (#137)	-	no test at all; property not written yet
+133	cfc58f3e	upstream	candidate	argo-ci: say why CI broke on GitHub, retry it once, re-run on a PR comment (#133)	-	no test at all; property not written yet
+129	ecb5495b	upstream	candidate	feat(argo-ci): ci-janitor clears CI runs that die or hang (#129)	-	no test at all; property not written yet
+c8c62f06	c8c62f06	upstream	check content	fix(argo-ci): probe the CI registry's /v2/ API endpoint	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+09905956	09905956	upstream	check content	fix(argo-ci): publish labs images by digest; post skip-status with vm lane off	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+5a79e6b0	5a79e6b0	upstream	check content	fix(argo-ci): build labs images in the Kata VM, publish from a trusted step	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+125	1f108c20	upstream	candidate	fix(argo-ci): stop the poller and kept pods from wedging the queue (#125)	-	no test at all; property not written yet
+124	10832854	upstream	config	argo-ci: room for 8 CI volumes so a controller restart can't jam the queue (#124)	-	a size, time limit, retention, schedule or priority value; nothing to state as a property
+a118f214	a118f214	upstream	check content	argo-ci: labs checks prove mission 3 and run the unit tests	-	runs inside one Check or the CI VM image (apt, kind, a repo's own test); not Engine logic
+116	75ed3cc6	upstream	candidate	fix(argo-ci): run PR checks on the merge into the base branch (#116)	-	no test at all; property not written yet
+117	c558afbe	upstream	candidate	argo-ci: put a failed vm check's last error line in its GitHub status (#117)	-	no test at all; property not written yet
+e266e883	e266e883	upstream	Argo CD	argo-ci: longer poller deadline, ExternalSecret defaults to stop OutOfSync	-	manifest shape for Argo CD sync; the render test (kubeconform) covers it
+98	f3ea0106	upstream	onboarding	argo-ci: run gitleaks and checkov per PR in the lab (phase 1) (#98)	-	which Checks run where; configuration, covered by the render test

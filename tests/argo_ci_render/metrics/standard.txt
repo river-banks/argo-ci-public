@@ -1,0 +1,35 @@
+# Metrics other exporters serve that Argo CI alerts and dashboards read.
+# One name per line. Add a name here only once its exporter is scraped in
+# the Install's cluster; the metrics rule (rules/metrics.py) reads this.
+
+# kube-state-metrics
+kube_resourcequota
+# Why CI pods are Pending or ended (dashboards v2: Now, Investigate):
+# pod phase reasons, scheduling, and containers' waiting and last
+# terminated reasons (OOMKilled among them).
+kube_pod_status_reason
+kube_pod_status_scheduled
+kube_pod_container_status_waiting_reason
+kube_pod_container_status_last_terminated_reason
+# What a node has left to request, for the Headroom alert
+# (engine/observability/rules/backlog.yaml): its allocatable CPU and the CPU
+# requested by each pod on it.
+kube_node_status_allocatable
+kube_pod_container_resource_requests
+# Node churn (engine/observability/rules/nodes.yaml, #1069): pods each
+# kubelet started (the kubelet's own metrics, scraped by the Prometheus
+# Operator's kubelet ServiceMonitor) and node-exporter's CPU time by mode,
+# for steal.
+kubelet_started_pods_total
+node_cpu_seconds_total
+# The watchdog pages for what CI stands on (#1063,
+# overlays/platform/observability/rules/argo-ci-watchdog-deps.yaml): the
+# Run Record's Deployment, its database pod, and node readiness.
+kube_deployment_status_replicas_available
+kube_pod_status_ready
+kube_node_status_condition
+# An Overlay's registry robot rotation CronJob (#1019): when it
+# was made, last scheduled and last succeeded.
+kube_cronjob_created
+kube_cronjob_status_last_schedule_time
+kube_cronjob_status_last_successful_time

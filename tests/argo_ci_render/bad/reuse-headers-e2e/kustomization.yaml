@@ -1,0 +1,9 @@
+# Breaks reuse-headers: an end-to-end Check (e2e in its name) says it may reuse a passing result.
+resources:
+  - ../../../../engine
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.api-e2e.sh=checks/api-e2e.sh

@@ -1,0 +1,54 @@
+# Sandbox pods (argo-ci/lane: sandbox) and VM pods (argo-ci/vm: "true") run
+# a PR's code. They may reach DNS, the Kubernetes API (Argo's executor
+# reports the step's result there; the token can do nothing else) and,
+# by name, the Install's allowlist: a CiliumNetworkPolicy in the Overlay
+# that allows toFQDNs on TCP 443 for the same two selectors. With no
+# allowlist they reach nothing outside the cluster. Lookups go through
+# Cilium's DNS proxy (rules.dns), which is how Cilium learns the addresses
+# behind the allowed names. Nothing may connect in: their Services are
+# sidecars on localhost, and nothing else needs to.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: sandbox-egress
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    description: "Argo CI: Sandbox and VM pods reach DNS, the API server and the allowlist only"
+specs:
+  - endpointSelector:
+      matchLabels:
+        argo-ci/lane: sandbox
+    egress: &egress
+      - toEndpoints:
+          - matchLabels:
+              io.kubernetes.pod.namespace: kube-system
+              k8s-app: kube-dns
+        toPorts:
+          - ports:
+              - port: "53"
+                protocol: UDP
+              - port: "53"
+                protocol: TCP
+            rules:
+              dns:
+                - matchPattern: "*"
+      # The API server's ports only: on a self-hosted cluster the API backend
+      # is a control-plane node, and its other listeners (the node's own
+      # management API, etcd, kubelet) must stay out of reach. Cilium matches
+      # after the Service is translated, so both 443 and 6443 are listed.
+      - toEntities:
+          - kube-apiserver
+        toPorts:
+          - ports:
+              - port: "443"
+                protocol: TCP
+              - port: "6443"
+                protocol: TCP
+    ingress: &ingress
+      # One empty rule: ingress default deny, with nothing allowed.
+      - {}
+  - endpointSelector:
+      matchLabels:
+        argo-ci/vm: "true"
+    egress: *egress
+    ingress: *ingress

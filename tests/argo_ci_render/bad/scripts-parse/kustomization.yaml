@@ -1,0 +1,20 @@
+# Breaks scripts-parse: an apostrophe in a comment inside a single-quoted
+# program ends the quote, so the step's script no longer parses (the way #1052
+# broke the poller's find step on 29 Nov 2026).
+resources:
+  - ../../../../engine
+patches:
+  - target:
+      group: argoproj.io
+      kind: CronWorkflow
+      name: github-poller
+    patch: |-
+      - op: test
+        path: /spec/workflowSpec/templates/4/name
+        value: count-stopped
+      - op: replace
+        path: /spec/workflowSpec/templates/4/script/source
+        value: |
+          echo '{"n": 1}' | jq '
+            # the janitor's count
+            .n'

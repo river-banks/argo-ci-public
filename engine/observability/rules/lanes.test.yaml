@@ -1,0 +1,351 @@
+# promtool tests for lanes.yaml, against the Engine's own render (namespace
+# argo-ci). The render test's alerts rule runs them.
+rule_files: [lanes.yaml]
+evaluation_interval: 1m
+tests:
+  # 30 Oct 2026 replayed: pull-host-1 offered a Check every 2 minutes, none was
+  # claimed (the API server refused each claim), every one fell back.
+  - name: a lane that claims nothing
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_pull_routes_total{namespace="argo-ci",lane="pull-host-1",result="no-claim"}'
+        values: '1+0.5x60'
+      - series: 'apiserver_validating_admission_policy_check_total{policy="pull-agent-only-completes-jobs",policy_binding="pull-agent-only-completes-jobs",enforcement_action="deny",error_type="no_error"}'
+        values: '0+1x60'
+      - series: 'argo_ci_pull_jobs{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '1x60'
+      - series: 'argo_ci_pull_oldest_seconds{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '90x60'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIPullLaneNotClaiming
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, lane: pull-host-1}
+      - eval_time: 3m
+        alertname: ArgoCIPullLaneNotClaiming
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: ArgoCIPullAgentDenied
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, policy: pull-agent-only-completes-jobs}
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="lane",lane="pull-host-1"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="lane",lane="pull-host-1",namespace="argo-ci"}'
+            value: 2
+  - name: a lane that claims
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_pull_routes_total{namespace="argo-ci",lane="pull-host-1",result="no-claim"}'
+        values: '1+0.5x60'
+      - series: 'argo_workflows_ci_pull_routes_total{namespace="argo-ci",lane="pull-host-1",result="claimed"}'
+        values: '1+1x60'
+      - series: 'argo_ci_pull_jobs{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '0x60'
+      - series: 'argo_ci_pull_oldest_seconds{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '0x60'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIPullLaneNotClaiming
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: ArgoCIPullAgentDenied
+        exp_alerts: []
+    promql_expr_test:
+      # Some fell back: degraded, not failing.
+      - expr: argo_ci:component_state{component="lane",lane="pull-host-1"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="lane",lane="pull-host-1",namespace="argo-ci"}'
+            value: 1
+  # 24 Nov 2026: pushes kept stopping older Runs mid-Check; each stopped
+  # route pod used to count as router-failed and kept pull-host-1 degraded.
+  - name: routes stopped by a newer push leave the lane ok
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_pull_routes_total{namespace="argo-ci",lane="pull-host-1",result="stopped"}'
+        values: '1+0.5x60'
+      - series: 'argo_workflows_ci_pull_routes_total{namespace="argo-ci",lane="pull-host-1",result="claimed"}'
+        values: '1+1x60'
+      - series: 'argo_ci_pull_jobs{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '0x60'
+      - series: 'argo_ci_pull_oldest_seconds{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '0x60'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIPullLaneNotClaiming
+        exp_alerts: []
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="lane",lane="pull-host-1"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="lane",lane="pull-host-1",namespace="argo-ci"}'
+            value: 0
+  - name: a lane whose only offers were all stopped is not failing
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_pull_routes_total{namespace="argo-ci",lane="pull-host-1",result="stopped"}'
+        values: '1+0.5x60'
+      - series: 'argo_ci_pull_jobs{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '0x60'
+      - series: 'argo_ci_pull_oldest_seconds{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '0x60'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIPullLaneNotClaiming
+        exp_alerts: []
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="lane",lane="pull-host-1"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="lane",lane="pull-host-1",namespace="argo-ci"}'
+            value: 0
+  - name: a quiet lane is ok, and can't be seen once ci-watch stops
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_pull_jobs{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '0x20 _x40'
+      - series: 'argo_ci_pull_oldest_seconds{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '0x20 _x40'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x20 _x40'
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="lane",lane="pull-host-1"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="lane",lane="pull-host-1",namespace="argo-ci"}'
+            value: 0
+      - expr: argo_ci:component_state{component="lane",lane="pull-host-1"}
+        eval_time: 50m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="lane",lane="pull-host-1",namespace="argo-ci"}'
+            value: 3
+      - expr: argo_ci:component_state{component="observer"}
+        eval_time: 50m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="observer",namespace="argo-ci"}'
+            value: 3
+      - expr: argo_ci:component_state{component="observer"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="observer",namespace="argo-ci"}'
+            value: 0
+
+  # ArgoCIPullJobUnclaimed: a Job unclaimed for over 15 minutes, for 5.
+  - name: a Job left by a router that died
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_pull_oldest_seconds{namespace="argo-ci",lane="pull-host-1",step="claim"}'
+        values: '0+60x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCIPullJobUnclaimed
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, lane: pull-host-1, step: claim}
+      - eval_time: 15m
+        alertname: ArgoCIPullJobUnclaimed
+        exp_alerts: []
+
+  # The other parts.
+  # The poller's failures: two in 15 minutes is degraded, two 20 minutes
+  # apart is ok. It keeps starting every minute, so only failures count.
+  - name: the poller fails twice in 15 minutes, then twice 20 minutes apart
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x80'
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x80'
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="github-poller"}'
+        values: '0x10 1x5 2x25 3x20 4x20'
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="poller"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="poller",namespace="argo-ci"}'
+            value: 1
+      - expr: argo_ci:component_state{component="poller"}
+        eval_time: 66m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="poller",namespace="argo-ci"}'
+            value: 0
+  - name: the controller, poller and reconciler
+    interval: 1m
+    input_series:
+      - series: 'up{job="argo-ci/argo-ci-workflow-controller",namespace="argo-ci"}'
+        values: '1x10 0x20'
+      - series: 'argo_workflows_is_leader{namespace="argo-ci"}'
+        values: '1x30'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0x30'
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="github-poller"}'
+        values: '0x30'
+      - series: 'kube_deployment_spec_replicas{namespace="argo-ci",deployment="ci-reconciler"}'
+        values: '1x30'
+      - series: 'argo_ci_oldest_pending_seconds{namespace="argo-ci"}'
+        values: '0+300x30'
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="controller"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="controller",namespace="argo-ci"}'
+            value: 0
+      - expr: argo_ci:component_state{component="controller"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="controller",namespace="argo-ci"}'
+            value: 2
+      # Last started at 0: 5 minutes is ok, 15 degraded, over 30 failing.
+      - expr: argo_ci:component_state{component="poller"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="poller",namespace="argo-ci"}'
+            value: 0
+      - expr: argo_ci:component_state{component="poller"}
+        eval_time: 15m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="poller",namespace="argo-ci"}'
+            value: 1
+      - expr: argo_ci:component_state{component="poller"}
+        eval_time: 31m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="poller",namespace="argo-ci"}'
+            value: 2
+      # Meant to run and has never swept.
+      - expr: argo_ci:component_state{component="reconciler"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="reconciler",namespace="argo-ci"}'
+            value: 2
+      # Oldest wait 1500s at 5m (ok), 6000s at 20m (degraded).
+      - expr: argo_ci:component_state{component="lane",lane="repo-ci"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="lane",lane="repo-ci",namespace="argo-ci"}'
+            value: 0
+      - expr: argo_ci:component_state{component="lane",lane="repo-ci"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="lane",lane="repo-ci",namespace="argo-ci"}'
+            value: 1
+  - name: nothing to judge by
+    interval: 1m
+    input_series:
+      - series: 'unrelated'
+        values: '1x10'
+    promql_expr_test:
+      - expr: argo_ci:component_state
+        eval_time: 5m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="observer",namespace="argo-ci"}'
+            value: 3
+          - labels: 'argo_ci:component_state{component="controller",namespace="argo-ci"}'
+            value: 3
+          - labels: 'argo_ci:component_state{component="poller",namespace="argo-ci"}'
+            value: 3
+          - labels: 'argo_ci:component_state{component="reconciler",namespace="argo-ci"}'
+            value: 3
+          - labels: 'argo_ci:component_state{component="report",namespace="argo-ci"}'
+            value: 3
+          - labels: 'argo_ci:component_state{component="lane",lane="repo-ci",namespace="argo-ci"}'
+            value: 3
+          - labels: 'argo_ci:component_state{component="lane",lane="vm",namespace="argo-ci"}'
+            value: 3
+          - labels: 'argo_ci:component_state{component="lane",lane="sandbox",namespace="argo-ci"}'
+            value: 3
+  # 30 Oct 2026: two capacity and default-branch alerts fired and every part
+  # read ok, so the verdict was green.
+  - name: a firing alert no part reads
+    interval: 1m
+    input_series:
+      - series: 'ALERTS{alertname="ArgoCIHeadroomLow",alertstate="firing",severity="warning",component="argo-ci",namespace="argo-ci",node="n1"}'
+        values: '1x20'
+      - series: 'ALERTS{alertname="ArgoCIControllerDown",alertstate="firing",severity="critical",component="argo-ci",namespace="argo-ci"}'
+        values: '1x20'
+      - series: 'ALERTS{alertname="ArgoCIMainRed",alertstate="pending",severity="warning",component="argo-ci",namespace="argo-ci"}'
+        values: '1x20'
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="alert"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci:component_state{alertname="ArgoCIHeadroomLow",component="alert",namespace="argo-ci"}'
+            value: 1
+          - labels: 'argo_ci:component_state{alertname="ArgoCIControllerDown",component="alert",namespace="argo-ci"}'
+            value: 2
+
+  # Report to GitHub (argo_workflows_ci_github_posts_total from the github
+  # step): all posts failing is failing and alerts; no series ever is
+  # can't see; one failure among many is degraded.
+  - name: posts to GitHub all failing
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_github_posts_total{namespace="argo-ci",action="status",result="failed"}'
+        values: '0+1x40'
+      - series: 'argo_workflows_ci_github_posts_total{namespace="argo-ci",action="status",result="ok"}'
+        values: '5x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIGitHubPostsFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="report"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="report",namespace="argo-ci"}'
+            value: 2
+  - name: posts to GitHub with one failure among many
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_github_posts_total{namespace="argo-ci",action="status",result="failed"}'
+        values: '0x10 1x30'
+      - series: 'argo_workflows_ci_github_posts_total{namespace="argo-ci",action="status",result="ok"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIGitHubPostsFailing
+        exp_alerts: []
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="report"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="report",namespace="argo-ci"}'
+            value: 1
+  - name: posts to GitHub never counted
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="report"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="report",namespace="argo-ci"}'
+            value: 3
+
+  # A failed counter born at 1 inside the window (its first failure, the
+  # retry then succeeded) still counts: degraded, not green.
+  - name: posts to GitHub with a failed counter born in the window
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_github_posts_total{namespace="argo-ci",action="finish",result="failed"}'
+        values: '_x20 1x20'
+      - series: 'argo_workflows_ci_github_posts_total{namespace="argo-ci",action="finish",result="ok"}'
+        values: '3x40'
+    promql_expr_test:
+      - expr: argo_ci:component_state{component="report"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'argo_ci:component_state{component="report",namespace="argo-ci"}'
+            value: 1

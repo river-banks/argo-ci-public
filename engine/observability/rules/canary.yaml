@@ -1,0 +1,57 @@
+# Alerts on the hourly Canary Run (components/canary, #480): it runs once an
+# hour, so the generic cron alerts in backlog.yaml (30 minutes) skip it and
+# these read it on its own pace. They only have series where the Overlay
+# turns the Canary on. Tests: canary.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-canary
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: canary
+spec:
+  groups:
+    - name: argo-ci-canary
+      rules:
+        - alert: ArgoCICanaryFailing
+          expr: increase(argo_ci_cron_failed_total{namespace="$(CI_NAMESPACE)",cron="ci-canary"}[150m]) >= 2
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocicanaryfailing
+            cause: "The path a real Run takes is broken: a pod that won't schedule, a volume, the GitHub App or GitHub, or the clone (the Status argo-ci/canary on the branch's head says which step)"
+            summary: "Argo CI: the Canary Run failed {{ $value | humanize }} times in the last 2 and a half hours"
+            description: "Real Runs probably fail or wait too. Its logs are in the Argo UI (workflows named ci-canary-<number>)."
+        - alert: ArgoCICanaryNotRunning
+          # ci-watch exports 0 for a CronWorkflow the controller has never
+          # scheduled. That is not "hours ago" on the day the Canary is
+          # installed, so a never-scheduled one is read as a series that has
+          # been 0 for the whole window (the 140 samples are ci-watch's, one
+          # a minute): a controller that never schedules its first run is
+          # an alert too, after two and a half hours.
+          expr: >-
+            (
+              (
+                (time() - argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="ci-canary"} > 150 * 60)
+                and on(namespace, cron) (argo_ci_cron_last_scheduled_timestamp_seconds > 0)
+              )
+              or
+              (
+                (max_over_time(argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="ci-canary"}[150m]) == 0)
+                and on(namespace, cron) (count_over_time(argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="ci-canary"}[150m]) >= 140)
+              )
+            )
+            and on(namespace, cron) (argo_ci_cron_suspended == 0)
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocicanarynotrunning
+            cause: "The Argo controller is not scheduling it: the controller is down or the CronWorkflow is misconfigured"
+            summary: "Argo CI: the Canary Run hasn't started for over 2 and a half hours"
+            description: The workflow controller isn't scheduling it. Check the controller in $(WORKFLOWS_NAMESPACE).

@@ -1,0 +1,1706 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-scripts
+  namespace: $(CI_NAMESPACE)
+data:
+  # Sourced by the steps that talk to GitHub. Needs curl, jq and openssl, and
+  # the ci-github-app Secret mounted at /github-app. Never prints the key, the
+  # app token or the installation token.
+  #
+  # github.sh's interface, by what a step wants from it (the comment above
+  # each function says the rest). A function not listed here is internal.
+  #   Token and API      installation_token REPO, repo_token REPO (read-only),
+  #                      then gh_api METHOD PATH [JSON], gh_pages, archive_url.
+  #                      Steps set $TOKEN from installation_token; gh_api,
+  #                      ci_statuses and set_status need it.
+  #   Who we are         ci_login: the App's bot login. Statuses count only
+  #                      when it posted them.
+  #   Which repos        watched_repos, visible_repos. watched_repos returns
+  #                      1 if the repos can't be listed, and 2 after printing
+  #                      the rest if a repo with Checks is not visible, so a
+  #                      caller never takes a partial read for a full one.
+  #   Which Checks       repo_types, repo_type_override, ring_candidates,
+  #                      ring_soft, pr_covered, type_default_paths.
+  #   Priority Tier      ci_repo, run_priority, run_tier_spec, raise_runs.
+  #                      Need $TIER_URGENT, $TIER_CI_MAIN, $TIER_NORMAL;
+  #                      raise_runs also needs kube, $url and $name.
+  #   Statuses           ci_statuses, set_status (needs $TARGET_URL),
+  #                      route_owner, route_putback, route_gate, route_subset,
+  #                      route_lost, route_repo, route_pull_only (pure: who
+  #                      owns a commit under the direct route, which of its
+  #                      Checks the cluster runs, and what to post again
+  #                      after a takeover),
+  #                      sum_summary (pure: prints state and description),
+  #                      fast_status, shard_join, mark_pending.
+  #   Check timing       timeout_minutes, moment_budget, check_moment, moment_of.
+  #   Flaky list         flaky_update, flaky_entry, flaky_in, flaky_note, flaky_msg.
+  #   Reuse              paths_tree_hash, reuse_key, reuse_lookup, prior_add.
+  # Tests that run a step without GitHub fake the network-facing functions
+  # with tests/github_sh_fake.py (one fake for all of them; see
+  # engine/README.md, "Testing a step that sources github.sh"). Tests of one
+  # function source this file and call it directly.
+  github.sh: |
+    API=${GITHUB_API:-https://api.github.com}
+    # Every GitHub call gives up after a minute, so a stalled connection
+    # fails instead of hanging the step, and is tried twice more (curl
+    # retries timeouts, 429 and 5xx; a repeated status post is harmless).
+    # Its retries stop after 30 seconds, so a long Retry-After falls to
+    # gh_api's capped wait below instead of curl's uncapped one.
+    # The step's retry can't be relied on: on-exit gets none once the run
+    # is past its deadline.
+    CURL_LIMITS="--connect-timeout 10 --max-time 60 --retry 2 --retry-delay 5 --retry-max-time 30"
+
+    # Health signals (#476): a step that sourced dep-reason.sh first (the
+    # poller does) has every call to GitHub and to the token mint noted, for
+    # ci-watch to publish; for any other step these do nothing.
+    dep_seen() { command -v dep_note >/dev/null 2>&1 || return 0; dep_note "$@"; }
+    # dep_seen_http DEPENDENCY CURL_EXIT HTTP_CODE [BODY]
+    dep_seen_http() {
+      command -v dep_reason >/dev/null 2>&1 || return 0
+      dep_seen "$1" "$(dep_reason "$2" "$3" "${4:-}")"
+    }
+
+    b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+    # A 9-minute JWT signed with the App's key. Used to get an installation
+    # token and the App's own name.
+    app_jwt() {
+      now=$(date +%s)
+      header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+      payload=$(printf '{"iat":%s,"exp":%s,"iss":"%s"}' \
+        "$((now - 60))" "$((now + 540))" "$(cat /github-app/app-id)" | b64url)
+      sig=$(printf '%s.%s' "$header" "$payload" \
+        | openssl dgst -sha256 -sign /github-app/private-key | b64url)
+      printf '%s.%s.%s' "$header" "$payload" "$sig"
+    }
+
+    # install_token JWT ID BODY: a token for the App's installation ID,
+    # valid one hour, limited as the JSON BODY asks (repositories,
+    # permissions). Prints nothing if GitHub gives none.
+    # On a refusal (a 422 means the App's installation lacks a permission asked
+    # for) it logs GitHub's message, not just curl's code, and prints nothing.
+    install_token() {
+      _it_b=$(mktemp)
+      _it_c=$(curl -sS $CURL_LIMITS -X POST -H "Authorization: Bearer $1" \
+        -H "Accept: application/vnd.github+json" -d "$3" \
+        -o "$_it_b" -w '%{http_code}' "$API/app/installations/$2/access_tokens") && _it_rc=0 || { _it_rc=$?; _it_c=000; }
+      dep_seen_http github-token-mint "$_it_rc" "$_it_c" "$(head -c 2000 "$_it_b" 2>/dev/null)"
+      case "$_it_c" in
+        2??)
+          # With _IT_PERMS set (token_for, for a whole-App token), what the
+          # token may do is kept beside it, so a call the App has no
+          # permission for (post_check_run) can be left out, not refused.
+          if [ -n "${_IT_PERMS:-}" ]; then
+            _it_p=$(mktemp "$_IT_PERMS.XXXXXX" 2>/dev/null) \
+              && { jq -ce '.permissions | objects' "$_it_b" >"$_it_p" 2>/dev/null \
+                && mv -f "$_it_p" "$_IT_PERMS" || rm -f "$_it_p"; }
+          fi
+          jq -r '.token // empty' "$_it_b" ;;
+        *) echo "GitHub installation $2 token: HTTP $_it_c: $(jq -r '.message // empty' "$_it_b" 2>/dev/null | head -c 300)" >&2 ;;
+      esac
+      rm -f "$_it_b"
+    }
+
+    # token_for REPO [PERMISSIONS]: a token for REPO alone, valid one hour.
+    # With the App, it comes from whichever installation covers REPO, so one
+    # App installed on several accounts (organisations) serves them all, and
+    # has the App's permissions or the PERMISSIONS JSON given (a subset).
+    # The App's values win whenever they are there; a plain `token` (the
+    # stopgap in the runbook) is used only when they are not.
+    token_for() {
+      if [ -s /github-app/app-id ] && [ -s /github-app/private-key ]; then
+        jwt=$(app_jwt)
+        if command -v dep_curl >/dev/null 2>&1; then _tf_curl="dep_curl github-token-mint"; else _tf_curl="curl -fsS"; fi
+        id=$($_tf_curl $CURL_LIMITS -H "Authorization: Bearer $jwt" \
+          -H "Accept: application/vnd.github+json" \
+          "$API/repos/$1/installation" | jq -r '.id // empty')
+        [ -n "$id" ] || { echo "GitHub App is not installed on $1" >&2; return 1; }
+        # Only a token with all the App's permissions says what the App may
+        # do on REPO; a narrowed one (repo_token) would read as less.
+        if [ -z "${2:-}" ]; then _IT_PERMS=$(gh_perms_file "$1"); else _IT_PERMS=; fi
+        t=$(install_token "$jwt" "$id" "$(jq -nc --arg r "${1#*/}" --argjson p "${2:-null}" \
+            '{repositories: [$r]} + (if $p then {permissions: $p} else {} end)')")
+        _IT_PERMS=
+        [ -n "$t" ] || { echo "GitHub App: no token for $1" >&2; return 1; }
+        printf '%s' "$t"
+      elif [ -s /github-app/token ]; then
+        # No mint with the stopgap token; it is not a failure to report.
+        dep_seen github-token-mint ok
+        cat /github-app/token
+      else
+        echo "no GitHub App values or token in /github-app" >&2
+        return 1
+      fi
+    }
+
+    # gh_perms_file REPO: where token_for keeps the permissions of the App's
+    # latest whole token for REPO, as GitHub gave them ({"statuses":
+    # "write", ...}). No file: not known (the stopgap token, or no token
+    # minted yet in this pod).
+    gh_perms_file() {
+      mkdir -p "${GH_PERMS_DIR:-/tmp/gh-perms}" 2>/dev/null
+      printf '%s/%s' "${GH_PERMS_DIR:-/tmp/gh-perms}" "$(printf '%s' "$1" | tr / _)"
+    }
+
+    # installation_token REPO: what the steps use for the repo they check.
+    installation_token() { token_for "$1"; }
+
+    # repo_token REPO: read-only, for a check that downloads a second repo
+    # (a Check's "fetch:" repo). The App must be installed on that repo's
+    # account too; the stopgap token works wherever its user can read.
+    repo_token() { token_for "$1" '{"contents":"read"}'; }
+
+    # archive_url REPO REF. Needs $TOKEN. GitHub's answer is a one-time
+    # codeload link that downloads REF of REPO as a .tar.gz for about five
+    # minutes; it carries no reusable credential.
+    archive_url() {
+      url=$(curl -fsS $CURL_LIMITS -o /dev/null -w '%{redirect_url}' \
+        -H "Authorization: Bearer $TOKEN" \
+        -H "Accept: application/vnd.github+json" \
+        "$API/repos/$1/tarball/$2")
+      case "$url" in
+        https://codeload.github.com/*) printf '%s\n' "$url" ;;
+        *) echo "no archive link for $1@$2" >&2; return 1 ;;
+      esac
+    }
+
+    # gh_api METHOD PATH [JSON]. Needs $TOKEN. Prints the answer; on a
+    # failure logs the HTTP code and GitHub's message, not just curl's.
+    # GitHub's secondary rate limit (403 or 429, seen in bursts of status
+    # posts on 2026-10-16) is waited out: Retry-After, else the reset time
+    # if the hour's calls are used up, else a minute; at most a minute a
+    # time and three tries, so a step stays inside its deadline.
+    gh_header() { tr -d '\r' < "$_gh_d/h" | awk -v k="$1" 'tolower($1) == k ":" {v = $2} END {print v}'; }
+    gh_api() {
+      _gh_d=$(mktemp -d)
+      _gh_try=1
+      while :; do
+        if [ -n "${3:-}" ]; then
+          _gh_code=$(curl -sS $CURL_LIMITS -X "$1" -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -d "$3" -D "$_gh_d/h" -o "$_gh_d/b" -w '%{http_code}' "$API$2") && _gh_rc=0 || { _gh_rc=$?; _gh_code=000; }
+        else
+          _gh_code=$(curl -sS $CURL_LIMITS -X "$1" -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -D "$_gh_d/h" -o "$_gh_d/b" -w '%{http_code}' "$API$2") && _gh_rc=0 || { _gh_rc=$?; _gh_code=000; }
+        fi
+        case "$_gh_code" in 2??)
+          dep_seen github-api ok
+          cat "$_gh_d/b"; rm -rf "$_gh_d"; return 0 ;;
+        esac
+        _gh_msg=$(jq -r '.message // empty' "$_gh_d/b" 2>/dev/null | head -c 200) || _gh_msg=""
+        _gh_wait="" _gh_left=""
+        case "$_gh_code" in 403|429)
+          _gh_after=$(gh_header retry-after)
+          _gh_left=$(gh_header x-ratelimit-remaining)
+          _gh_reset=$(gh_header x-ratelimit-reset)
+          if [ -n "$_gh_after" ]; then _gh_wait=$_gh_after
+          elif [ "$_gh_left" = 0 ] && [ -n "$_gh_reset" ]; then _gh_wait=$((_gh_reset - $(date +%s)))
+          elif printf '%s' "$_gh_msg" | grep -qi 'rate limit'; then _gh_wait=60
+          fi ;;
+        esac
+        if [ -n "$_gh_wait" ] && [ "$_gh_try" -lt 3 ]; then
+          [ "$_gh_wait" -gt 0 ] 2>/dev/null || _gh_wait=1
+          [ "$_gh_wait" -le 60 ] || _gh_wait=60
+          echo "GitHub $1 $2: HTTP $_gh_code (${_gh_msg:-rate limited}, ${_gh_left:-?} calls left); waiting ${_gh_wait}s" >&2
+          sleep "$_gh_wait"
+          _gh_try=$((_gh_try + 1))
+          continue
+        fi
+        echo "GitHub $1 $2: HTTP $_gh_code${_gh_msg:+: $_gh_msg}" >&2
+        # An answer about one object (an empty repo's 409, a gone commit's
+        # 404, 410 or 422) proves GitHub is up and let us in: the call still
+        # fails, but the dependency is not down.
+        case "$_gh_code" in
+          404|409|410|422) dep_seen github-api ok ;;
+          *) dep_seen_http github-api "$_gh_rc" "$_gh_code" "$_gh_msg" ;;
+        esac
+        rm -rf "$_gh_d"
+        return 22
+      done
+    }
+
+    # ci_login: the account CI's statuses show as: the App's bot, or the
+    # stopgap token's user. Needs $TOKEN for the stopgap.
+    ci_login() {
+      if [ -s /github-app/app-id ] && [ -s /github-app/private-key ]; then
+        slug=$(curl -fsS $CURL_LIMITS -H "Authorization: Bearer $(app_jwt)" \
+          -H "Accept: application/vnd.github+json" "$API/app" | jq -r '.slug // empty')
+        [ -n "$slug" ] && printf '%s[bot]\n' "$slug"
+      else
+        gh_api GET /user | jq -r '.login // empty'
+      fi
+    }
+
+    # gh_pages PATH ITEMS: every page of the GitHub list PATH (no query),
+    # 100 a page, one item a line; ITEMS is the jq path to a page's list
+    # ('.' or '.repositories'). Fails if a page can't be read. Needs $TOKEN.
+    gh_pages() {
+      page=1
+      while :; do
+        got=$(gh_api GET "$1?per_page=100&page=$page") || return 1
+        got=$(printf '%s' "$got" | jq -ce "$2 | arrays") || return 1
+        printf '%s' "$got" | jq -c '.[]'
+        [ "$(printf '%s' "$got" | jq length)" -eq 100 ] || return 0
+        page=$((page + 1))
+      done
+    }
+
+    # visible_repos: every repo the CI App's installations can see, or the
+    # stopgap token's user can reach, one owner/name a line; an archived
+    # one reads "archived owner/name" (nothing can post a Status on it, so
+    # it is never watched). Fails if GitHub
+    # can't list them, or if it lists none at all (every installation lost
+    # its token, the App is on no account, the token reaches nothing), so
+    # a total loss of access fails the poll. An installation it can't get a
+    # token for, or read the repos of, is skipped with a message. Sets
+    # $TOKEN, so call it in a subshell: $(visible_repos).
+    visible_repos() {
+      if [ -s /github-app/app-id ] && [ -s /github-app/private-key ]; then
+        jwt=$(app_jwt)
+        TOKEN=$jwt
+        installs=$(gh_pages /app/installations .) \
+          || { echo "GitHub App: can't list its installations" >&2; return 1; }
+        seen=$(for id in $(printf '%s\n' "$installs" | jq -r .id); do
+          # Reads only which repos it covers.
+          TOKEN=$(install_token "$jwt" "$id" '{"permissions":{"metadata":"read"}}') || TOKEN=""
+          [ -n "$TOKEN" ] || { echo "GitHub App: no token for installation $id; its repos are skipped" >&2; continue; }
+          got=$(gh_pages /installation/repositories .repositories) \
+            || { echo "GitHub App: can't list installation $id's repos; skipped" >&2; continue; }
+          printf '%s\n' "$got" | jq -r 'if .archived then "archived " + .full_name else .full_name end'
+        done)
+      elif [ -s /github-app/token ]; then
+        TOKEN=$(cat /github-app/token)
+        got=$(gh_pages /user/repos .) || { echo "can't list the stopgap token's repos" >&2; return 1; }
+        seen=$(printf '%s\n' "$got" | jq -r 'if .archived then "archived " + .full_name else .full_name end')
+      else
+        echo "no GitHub App values or token in /github-app" >&2
+        return 1
+      fi
+      [ -n "$seen" ] || { echo "CI can see no repo: check the CI App's installations or the token" >&2; return 1; }
+      printf '%s\n' "$seen"
+    }
+
+    # watched_repos: the Watched Repos, one owner/name a line: every repo
+    # visible_repos lists that has at least one Check in /ci-checks. So
+    # adding a repo's Checks to the Config Repo is all it takes to watch
+    # it, and removing them stops it. Returns 1 as visible_repos does. A
+    # repo that has Checks but that CI can't see is named on stderr
+    # ("not watched: ...") and makes it return 2, after printing the rest:
+    # the caller polls those, then fails, so a repo never drops out of the
+    # watched set quietly (lost access, a typo in a key).
+    #
+    # A Check's key is <owner>.<repo>.<check>.sh. An owner has no dots and
+    # a Check's name none either (repo-ci skips one that has), but a repo's
+    # name may, so the repo is what lies between the first dot and the
+    # last: owner.foo.bar.lint.sh is foo.bar's Check lint, never foo's.
+    # GitHub's names are case-insensitive, so they match whatever their
+    # case; the key's spelling is printed, as repo-ci builds its prefix
+    # from it.
+    watched_repos() {
+      visible=$(visible_repos) || return 1
+      wanted=$(for f in /ci-checks/*.*.*.sh; do
+        [ -e "$f" ] || continue
+        key=${f##*/}
+        # _org.* and _type-*.* are rings, not owners (ring_candidates).
+        case "$key" in _*) continue ;; esac
+        key=${key%.sh}
+        name=${key##*.}
+        case "$name" in "" | *[!a-z0-9-]*) continue ;; esac
+        key=${key%.*}
+        printf '%s/%s\n' "${key%%.*}" "${key#*.}"
+      done | sort -u)
+      # An _org Check (see ring_candidates) runs in every repo CI can see,
+      # so with one, a repo with no Checks of its own is watched too. The
+      # keys' spelling wins over GitHub's; archived repos are left out.
+      for f in /ci-checks/_org.*.sh; do
+        [ -e "$f" ] || continue
+        key=${f##*/}
+        key=${key#_org.}
+        case "${key%.sh}" in "" | *[!a-z0-9-]*) continue ;; esac
+        wanted=$(printf '%s\n%s\n' "$wanted" "$(printf '%s\n' "$visible" | grep -v '^archived ')" |
+          awk 'NF && !seen[tolower($0)]++')
+        break
+      done
+      unseen=0
+      for r in $wanted; do
+        if printf '%s\n' "$visible" | grep -qxiF "$r"; then
+          printf '%s\n' "$r"
+        elif printf '%s\n' "$visible" | grep -qxiF "archived $r"; then
+          # Archived on purpose: its Checks can go, but nothing is lost.
+          echo "not watched: $r is archived" >&2
+        else
+          echo "not watched: $r has Checks but CI can't see it" >&2
+          unseen=1
+        fi
+      done
+      [ "$unseen" = 0 ] || return 2
+    }
+
+    # repo_types DIR [OVERRIDE]: the types of the repo checked out in DIR,
+    # one a line, from its tracked files: go (go.mod), python (pyproject.toml,
+    # setup.py, requirements*.txt), node (package.json), docker (a
+    # Dockerfile), kubernetes (a kustomization.yaml or Chart.yaml, or YAML
+    # under k8s/, kubernetes/, manifests/, deploy/ or deployments/ at the
+    # root). A guess from the files, shared with scripts/ci-estate-measure.py.
+    # OVERRIDE (the repo's `ci-type` custom property) replaces the guess.
+    repo_types() {
+      case "${2:-}" in
+        "") ;;
+        *[!a-z0-9-]*) echo "ci-type must be a type name (a-z, 0-9, -): $2" >&2; return 1 ;;
+        *) printf '%s\n' "$2"; return 0 ;;
+      esac
+      git -C "$1" ls-files | awk '
+        /(^|\/)go\.mod$/ { t["go"] = 1 }
+        /(^|\/)(pyproject\.toml|setup\.py|requirements[^\/]*\.txt)$/ { t["python"] = 1 }
+        /(^|\/)package\.json$/ { t["node"] = 1 }
+        /(^|\/)(Dockerfile|Dockerfile\.[^\/]+|[^\/]+\.Dockerfile)$/ { t["docker"] = 1 }
+        /(^|\/)(kustomization\.ya?ml|Chart\.yaml)$/ { t["kubernetes"] = 1 }
+        /^(k8s|kubernetes|manifests|deploy|deployments)\/.*\.ya?ml$/ { t["kubernetes"] = 1 }
+        END { for (k in t) print k }' | sort
+    }
+
+    # repo_type_override REPO: the repo's `ci-type` custom property, or
+    # nothing (not set, or the App can't read properties). Needs $TOKEN.
+    repo_type_override() {
+      gh_api GET "/repos/$1/properties/values" 2>/dev/null |
+        jq -r '.[]? | select(.property_name == "ci-type") | .value // empty' 2>/dev/null | head -n 1 || true
+    }
+
+    # ring_candidates REPO "TYPE ...": the Checks a commit of REPO runs, one
+    # a line, "<ring> <file> <name>", in /ci-checks (or $CI_CHECKS):
+    #   org   _org.<name>.sh            every Watched Repo; no repo can drop
+    #                                   or replace one: the name is reserved
+    #   type  _type-<type>.<name>.sh    every repo of that type
+    #   repo  <owner>.<repo>.<name>.sh  that repo; with a type Check's name
+    #                                   it replaces it, else it adds one
+    # Names are a-z, 0-9, - (no dots) as for repo Checks. What it leaves
+    # out, it says on stderr: a repo or type Check with an _org name, and a
+    # type Check named by an earlier type (types sort by name).
+    ring_candidates() {
+      dir=${CI_CHECKS:-/ci-checks}
+      prefix="$(printf '%s' "$1" | tr / .)."
+      org=' ' repo=' ' taken=' '
+      for path in "$dir"/_org.*.sh; do
+        [ -e "$path" ] || continue
+        file=${path##*/} name=${file#_org.}
+        name=${name%.sh}
+        case "$name" in "" | *[!a-z0-9-]*) continue ;; esac
+        org="$org$name "
+        printf 'org %s %s\n' "$file" "$name"
+      done
+      for path in "$dir"/"$prefix"*.sh; do
+        [ -e "$path" ] || continue
+        file=${path##*/} name=${file#"$prefix"}
+        name=${name%.sh}
+        case "$name" in "" | *[!a-z0-9-]*) continue ;; esac
+        repo="$repo$name "
+      done
+      for t in $2; do
+        for path in "$dir"/_type-"$t".*.sh; do
+          [ -e "$path" ] || continue
+          file=${path##*/} name=${file#_type-"$t".}
+          name=${name%.sh}
+          case "$name" in "" | *[!a-z0-9-]*) continue ;; esac
+          case "$org" in *" $name "*) echo "ignored $file: $name is an _org Check's name" >&2; continue ;; esac
+          case "$repo" in *" $name "*) echo "$file replaced by $1's own $name" >&2; continue ;; esac
+          case "$taken" in *" $name "*) echo "ignored $file: $name is already a Check of another type" >&2; continue ;; esac
+          taken="$taken$name "
+          printf 'type %s %s\n' "$file" "$name"
+        done
+      done
+      for path in "$dir"/"$prefix"*.sh; do
+        [ -e "$path" ] || continue
+        file=${path##*/} name=${file#"$prefix"}
+        name=${name%.sh}
+        case "$name" in "" | *[!a-z0-9-]*) continue ;; esac
+        case "$org" in *" $name "*) echo "ignored $file: $name is an _org Check's name" >&2; continue ;; esac
+        printf 'repo %s %s\n' "$file" "$name"
+      done
+    }
+
+    # ring_soft REPO CHECK: true while the _org and _type- Checks are in
+    # report-only mode ($RING_MODE is not "enforce") and CHECK is one of
+    # them for REPO, that is, REPO has no Check of its own by that name.
+    # Report posts such a Check's failure as a success that says so, so
+    # argo-ci/all does not wait on a ring nobody has chosen to enforce.
+    ring_soft() {
+      [ "${RING_MODE:-report}" != enforce ] || return 1
+      [ ! -e "${CI_CHECKS:-/ci-checks}/$(printf '%s' "$1" | tr / .).$2.sh" ]
+    }
+
+    # pr_covered REPO FILE: on a pull request, whether the ring Check FILE
+    # can be Skipped because REPO has a Check of its own that covers it.
+    # FILE names that Check with `# argo-ci pr-skip-when: <name>`; when
+    # <owner>.<repo>.<name>.sh is in /ci-checks (or $CI_CHECKS), it prints
+    # the Skip Reason text and is true. False for a Check without the line,
+    # a repo without that Check, or a bad name. The caller decides that the
+    # commit is a pull request's: a branch push and the Nightly Scan
+    # (nightly-scan.yaml) still run the Check in every repo.
+    pr_covered() {
+      _pc=$(sed -n 's/^# argo-ci pr-skip-when: *//p' "${CI_CHECKS:-/ci-checks}/$2" 2>/dev/null | head -n 1 | tr -d ' ')
+      case "$_pc" in "" | *[!a-z0-9-]*) return 1 ;; esac
+      [ -e "${CI_CHECKS:-/ci-checks}/$(printf '%s' "$1" | tr / .).$_pc.sh" ] || return 1
+      printf 'this repo has its own %s Check, which covers it on a pull request; branch pushes and the nightly scan still run it\n' "$_pc"
+    }
+
+    # ci_statuses REPO SHA LOGIN [PREFIX]: every argo-ci/ (or PREFIX) status on SHA posted by
+    # LOGIN, newest first, across all pages. LOGIN may be several logins split
+    # by spaces: CI's own and the direct route (route_owner). Anyone who
+    # can push can post a status with any context, so only the logins given count. Never argo-ci/canary:
+    # the Canary (components/canary) marks a branch's head with it, and that
+    # must not look like a Run having started on the commit. Needs $TOKEN.
+    ci_statuses() {
+      page=1 all='[]'
+      while :; do
+        got=$(gh_api GET "/repos/$1/commits/$2/statuses?per_page=100&page=$page") || return 1
+        all=$(printf '%s\n%s' "$all" "$got" | jq -sc 'add')
+        [ "$(printf '%s' "$got" | jq length)" -eq 100 ] || break
+        page=$((page + 1))
+      done
+      printf '%s' "$all" | jq -c --arg me "$3" --arg pfx "${4:-argo-ci/}" '
+        ($me | split(" ") | map(select(. != ""))) as $who
+        | [.[] | select((.creator.login | IN($who[])) and (.context | startswith($pfx))
+          and .context != "argo-ci/canary")]
+        | map({id, context, state, description, created_at, updated_at, target_url,
+            creator: {login: .creator.login}})'
+    }
+
+    # route_owner: reads a commit's argo-ci/ statuses from CI's own login and
+    # the direct route's (ci_statuses with both, newest first) on stdin, and
+    # prints who owns the commit under the direct route (docs/direct-route.md,
+    # "Who owns a commit"): among the claims on
+    # argo-ci/all ("<name>: claimed <time>", or "<name>: took over from
+    # <name> <time>") since the last takeover, or all of them if there is
+    # none, the one with the lowest id. Empty if nobody has claimed it. The
+    # cluster's own claims are "cluster: claimed <time>" (posted in place of
+    # "Queued" when it starts a commit it waited for) and its takeovers,
+    # "cluster: took over from ..."; its plain "Queued" is no claim (the
+    # pull host skips any commit that has an argo-ci/ Status). A name is
+    # everything before the first ": ", as the pull host cuts it. Calls nothing.
+    # The cut is the pull host's own (strings.Cut on ": ", then a prefix
+    # test), never a regex: "a: b: claimed" is no claim to either side, and
+    # tests/test_argo_ci_invariants.py checks both rules name the same owner.
+    route_owner() {
+      jq -r '[.[] | select(.context == "argo-ci/all")
+          | (.description // "" | split(": ")) as $p
+          | select(($p | length) > 1 and $p[0] != "")
+          | ($p[1:] | join(": ")) as $rest
+          | select(($rest | startswith("claimed")) or ($rest | startswith("took over")))
+          | {id, who: $p[0], takeover: ($rest | startswith("took over"))}]
+        | ([.[] | select(.takeover) | .id] | max // 0) as $from
+        | [.[] | select(.id >= $from)] | min_by(.id) | .who // empty'
+    }
+
+    # route_repo REPO: true if the direct route claims REPO's commits, named
+    # in $DIRECT_ROUTE_REPOS (owner/name words split by spaces, any case).
+    # With none named, every watched repo is.
+    route_repo() {
+      [ -n "${DIRECT_ROUTE_REPOS:-}" ] || return 0
+      _r=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+      for _w in $(printf '%s' "$DIRECT_ROUTE_REPOS" | tr 'A-Z' 'a-z'); do
+        [ "$_w" != "$_r" ] || return 0
+      done
+      return 1
+    }
+
+    # route_pull_only REPO: true if REPO is named in $DIRECT_ROUTE_PULL_ONLY
+    # (owner/name words split by spaces, any case): its required argo-ci/all
+    # is pinned to the pull host's App, so a result the cluster posts on it
+    # never counts. The cluster never claims or takes over such a repo's
+    # heads (docs/direct-route.md, "Pull-only repos"). Empty, the default:
+    # no repo is.
+    route_pull_only() {
+      [ -n "${DIRECT_ROUTE_PULL_ONLY:-}" ] || return 1
+      _r=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+      for _w in $(printf '%s' "$DIRECT_ROUTE_PULL_ONLY" | tr 'A-Z' 'a-z'); do
+        [ "$_w" != "$_r" ] || return 0
+      done
+      return 1
+    }
+
+    # prior_add FILE SHA STATUSES: appends {sha, statuses} to the JSON list in
+    # FILE (repo-ci's prior history for reuse_lookup). STATUSES goes through a
+    # file, never argv: a re-run PR's history passes the 128 KiB argument limit.
+    prior_add() {
+      printf '%s' "$3" >"$1.st"
+      jq -c --arg c "$2" --slurpfile st "$1.st" '. + [{sha: $c, statuses: $st[0]}]' "$1" >"$1.next" \
+        && mv "$1.next" "$1"
+    }
+
+    # route_gate CUR OWNER FILE NOW: reads the pull host's Statuses (bak) on
+    # stdin, CUR is CI's own (a JSON list, written to FILE so it never goes
+    # through argv); prints ours, done, stale, stalled, subset or fresh.
+    # Stale is either of (docs/direct-route.md, "What github-poller does"):
+    #   - silent: the pull host's newest claim is 15 minutes old (it refreshes
+    #     every 5 while its jobs run, so three refreshes were missed);
+    #   - held but stuck: its first claim since the commit's last final
+    #     argo-ci/all or takeover is 30 minutes old, and no Check result (a
+    #     final state on a Check, never a pending one) has come for 15
+    #     minutes. The refresh alone is not trusted: on
+    #     4 Dec 2026 pull-host-1 refreshed claims on Checks that sat queued on a
+    #     stalled lane for hours, so a silent-only rule never fired. A commit
+    #     that keeps posting results is never taken this way, however long.
+    # stalled (pull-host-1-runner #173): the commit's newest posts are all the pull
+    # host's "<name>: claimed <time>" on argo-ci/all and the oldest of that
+    # unbroken run is 90 minutes old. Held but stuck already covers every
+    # such commit; stalled is checked before it only so the takeover says
+    # why, and is taken over the same way.
+    # For both, CI's own posts (CUR) count as progress, its results as Check
+    # results: a run of the Checks handed over to the cluster moves the
+    # commit while the pull host only refreshes and waits on them, so a long
+    # subset run must not read as stuck at its finish and be taken over
+    # whole (backup review of #1264).
+    # subset: a Check waits on "<name>: needs the cluster", so the cluster
+    # runs only those Checks (route_subset) and the pull host, which still
+    # owns the commit, sums it up. stale and stalled win over subset: a pull
+    # host that stopped renewing, or whose jobs never start, will never sum
+    # it up.
+    route_gate() {
+      printf '%s' "$1" >"$3"
+      jq -r --slurpfile mine "$3" --arg owner "$2" --argjson now "$4" '
+        def refresh: .context == "argo-ci/all" and .state == "pending"
+          and ((.description // "") | split(": ") as $p | ($p | length) > 1 and $p[0] != ""
+            and ($p[1:] | join(": ") | startswith("claimed")));
+        (map(select(.context == "argo-ci/all")) | .[0] // null) as $b
+        | (map({id, created_at, r: refresh}) + ($mine[0] | map({id, created_at, r: false}))
+            | sort_by(.id) | reverse) as $d
+        | ($d | map(.r) | index(false) // length) as $k
+        | ((. + $mine[0]) | group_by(.context) | map(max_by(.id))) as $newest
+        | ($newest | map(select(.context == "argo-ci/all")) | .[0] // null) as $a
+        | ((. + $mine[0]) | map(select(.context == "argo-ci/all" and (.state != "pending"
+            or ((.description // "") | contains(": took over from "))))) | map(.id) | max // 0) as $from
+        | (map(select(.context == "argo-ci/all" and .state == "pending" and .id > $from))
+            | map(.created_at | fromdate) | min // null) as $held
+        | ([$held // empty] + ((. + $mine[0]) | map(select(.context != "argo-ci/all" and .state != "pending" and .id > $from))
+            | map(.created_at | fromdate)) | max // null) as $moved
+        | if $owner == "cluster" then "ours"
+          elif $a == null or $a.state != "pending" then "done"
+          elif ($now - (($b // max_by(.id)).created_at | fromdate)) >= 900 then "stale"
+          elif $k > 0 and ($now - ($d[$k - 1].created_at | fromdate)) >= 5400 then "stalled"
+          elif $held != null and ($now - $held) >= 1800 and ($now - $moved) >= 900 then "stale"
+          elif any($newest[]; .state == "pending"
+              and ((.description // "") | endswith(": needs the cluster"))) then "subset"
+          else "fresh" end'
+    }
+
+    # route_subset DIRECT_ROUTE_LOGIN: reads a commit's argo-ci/ Statuses from
+    # CI's own login and the pull host's (ci_statuses with both) on stdin, and
+    # prints the Checks the pull host left to the cluster, one name a line,
+    # sorted: each whose newest Status is the pull host's pending
+    # "<name>: needs the cluster". Once the cluster posts on one (its run's
+    # mark_pending), it is the cluster's, so each is offered once; a rerun on
+    # the pull host hands it over again. Only names a run parameter and an
+    # Argo when can carry ([A-Za-z0-9._-]). Calls nothing.
+    route_subset() {
+      jq -r --arg b "$1" 'group_by(.context) | map(max_by(.id)) | .[]
+        | select(.creator.login == $b and .state == "pending" and .context != "argo-ci/all"
+            and (.context | startswith("argo-ci/"))
+            and ((.description // "") | endswith(": needs the cluster")))
+        | .context | ltrimstr("argo-ci/") | select(test("^[A-Za-z0-9._-]+$"))' | sort -u
+    }
+
+    # route_lost DIRECT_ROUTE_LOGIN NOW: reads a commit's argo-ci/ Statuses from
+    # CI's own login and the pull host's (ci_statuses with both) on stdin, and
+    # prints the Checks of a lost run of only some Checks, one name a line,
+    # sorted: each whose newest Status is the cluster's pending and was posted
+    # 10 minutes or more before NOW. The caller asks only for a commit the pull
+    # host owns with no run of its own left (a run deleted before its exit
+    # handler, or never past a controller restart): nothing else would ever end
+    # those Statuses, and the pull host waits on them while it renews its
+    # claim, so it never goes stale. argo-ci/all, argo-ci/fast and
+    # argo-ci/setup are never a Check. A sharded Check's shard context
+    # (<name>-<i>of<N>) names its Check, not a Check of its own: clone has no
+    # Check file by that name and would fail it. Same names as route_subset.
+    # Calls nothing.
+    route_lost() {
+      jq -r --arg b "$1" --argjson now "$2" 'group_by(.context) | map(max_by(.id)) | .[]
+        | select(.creator.login != $b and .state == "pending"
+            and (.context | IN("argo-ci/all", "argo-ci/fast", "argo-ci/setup") | not)
+            and (.context | startswith("argo-ci/"))
+            and ($now - (.created_at | fromdate)) >= 600)
+        | .context | ltrimstr("argo-ci/") | sub("-[0-9]+of[0-9]+$"; "")
+        | select(test("^[A-Za-z0-9._-]+$"))' | sort -u
+    }
+
+    # route_putback DIRECT_ROUTE_LOGIN MINE [all]: after the cluster took a commit over
+    # from the pull host, the Statuses of this run (MINE, a JSON list, statuses() in
+    # ci-report) to post again because the pull host posted on their Check after the
+    # takeover. Reads the commit's argo-ci/ Statuses from both logins on
+    # stdin (ci_statuses); prints one of MINE a line. Nothing if there was no
+    # takeover. Calls nothing. ci-report calls it before its final argo-ci/all,
+    # so argo-ci/all is left out. With "all", argo-ci/all counts too and is
+    # printed last: github-poller calls it so after that final, with MINE the
+    # cluster's newest Status of each context, because a frozen pull host's
+    # queued post can land even then (docs/argo-ci-invariants, finding F3).
+    route_putback() {
+      jq -c --arg b "$1" --argjson mine "$2" --arg all "${3:-}" '
+        ([.[] | select(.creator.login != $b and .context == "argo-ci/all"
+            and ((.description // "") | startswith("cluster: took over from"))) | .id] | max // null) as $t
+        | if $t == null then empty else
+            [group_by(.context) | map(max_by(.id))
+              | .[] | select(.creator.login == $b and .id > $t and ($all == "all" or .context != "argo-ci/all"))
+              | .context] as $cs
+            | [$mine[] | select(.context | IN($cs[]))]
+            | sort_by(.context == "argo-ci/all") | .[] end'
+    }
+
+    # ci_repo REPO: true if REPO is CI's own, named in $FAST_PATHS (words
+    # of the form owner/name:path-prefix). With no $FAST_PATHS, every
+    # watched repo is.
+    ci_repo() {
+      [ -n "${FAST_PATHS:-}" ] || return 0
+      for w in $FAST_PATHS; do
+        case "$w" in "$1":?*) return 0 ;; esac
+      done
+      return 1
+    }
+
+    # run_priority REPO REF SHA [LABELS]: the Priority Tier a run of this
+    # commit starts in, as the Overlay's number (github-poller and ci-rerun
+    # both use it, so they agree; ADR 0014). Needs $TIER_URGENT,
+    # $TIER_CI_MAIN and $TIER_NORMAL, and $TOKEN.
+    # Urgent: a PR carrying the label $FAST_LABEL (LABELS is a JSON list of
+    # its label names), in any watched repo; or a PR that changes a path
+    # starting with one of $FAST_PATHS. That is for work on CI itself, which
+    # must never wait in the queue it is fixing: ci-janitor stops a Normal
+    # run to make room for one (janitor.yaml). If GitHub can't list the
+    # files, the path rule is skipped.
+    # CI Main: the default branch of CI's own repos (ci_repo): with every
+    # older commit of it superseded (github-poller) only its newest commit
+    # waits, ahead of every Normal run. 16 Oct 2026: main's vm runs, at 2,
+    # waited four hours while PR runs at 10 kept passing them. Below
+    # Urgent: the VM is taken per check, and at equal priority Argo serves
+    # the older run first, so a main vm run with 12 checks took it back
+    # after every check and starved Urgent PRs for over an hour (17 Oct).
+    # Normal: everything else, other repos' default branches included.
+    run_priority() {
+      case "$2" in
+        pull/*) ;;
+        *) if ci_repo "$1"; then echo "$TIER_CI_MAIN"; else echo "$TIER_NORMAL"; fi; return 0 ;;
+      esac
+      if [ -n "${FAST_LABEL:-}" ] && printf '%s' "${4:-[]}" \
+          | jq -e --arg l "$FAST_LABEL" 'any(.[]; . == $l)' >/dev/null 2>&1; then
+        echo "$TIER_URGENT"; return 0
+      fi
+      prefixes=$(for w in ${FAST_PATHS:-}; do
+        case "$w" in "$1":?*) printf '%s\n' "${w#"$1":}" ;; esac
+      done | jq -Rsc 'split("\n") | map(select(length > 0))')
+      if [ "$prefixes" != '[]' ]; then
+        # A PR's files over 3 pages (300) are not looked at: a CI fix is
+        # never that big, and a huge PR doesn't need to be Urgent.
+        files='[]'
+        for page in 1 2 3; do
+          got=$(gh_api GET "/repos/$1/pulls/${2#pull/}/files?per_page=100&page=$page" \
+            | jq -c '[.[].filename]') || break
+          files=$(printf '%s\n%s' "$files" "$got" | jq -sc add)
+          [ "$(printf '%s' "$got" | jq length)" -eq 100 ] || break
+        done
+        if printf '%s' "$files" | jq -e --argjson p "$prefixes" \
+            'any(.[]; . as $f | any($p[]; . as $x | $f | startswith($x)))' >/dev/null 2>&1; then
+          echo "$TIER_URGENT"; return 0
+        fi
+      fi
+      echo "$TIER_NORMAL"
+    }
+
+    # run_tier_spec TIER: the spec fields a run of Priority Tier TIER starts
+    # with, as JSON: {priority, podPriorityClassName}. At or above Urgent
+    # ($TIER_URGENT) the pods get the argo-ci-urgent class
+    # (priority-urgent.yaml); below it the class is empty. The one place
+    # that rule is written in shell; github-poller's start template has the
+    # same rule as an Argo expression (it can't call shell) and a test
+    # keeps the two equal.
+    run_tier_spec() {
+      jq -nc --argjson p "$1" --argjson u "$TIER_URGENT" \
+        '{priority: $p, podPriorityClassName: (if $p >= $u then "argo-ci-urgent" else "" end)}'
+    }
+
+    # raise_runs TIER REASON: raise run $name and its vm run ($name-vm) to
+    # Priority Tier TIER while unfinished, not told to stop and not marked
+    # argo-ci/janitor=skip, if they are lower (never lowers one). REASON is
+    # logged. Needs kube, $url (the Workflows URL), $name and $TIER_URGENT.
+    raise_runs() {
+      for n in "$name" "$name-vm"; do
+        r=$(kube "$url/$n" 2>/dev/null) || continue
+        printf '%s' "$r" | jq -e --argjson p "$1" '(.metadata.labels["workflows.argoproj.io/completed"] != "true")
+            and (.metadata.annotations // {})["argo-ci/janitor"] != "skip"
+            and (.spec.shutdown // "") == "" and (.spec.priority // 0) < $p' >/dev/null || continue
+        kube -X PATCH -H "Content-Type: application/merge-patch+json" \
+          -d "$(printf '%s' "$r" | jq -c --argjson s "$(run_tier_spec "$1")" '{metadata: {uid: .metadata.uid,
+            resourceVersion: .metadata.resourceVersion},
+            spec: ($s | with_entries(select(.value != "")))}')" "$url/$n" >/dev/null \
+          && echo "raised $n to priority $1: $2" >&2 \
+          || echo "couldn't raise $n; next poll" >&2
+      done
+    }
+
+    # set_status REPO SHA STATE CONTEXT DESCRIPTION. Needs $TOKEN and $TARGET_URL.
+    set_status() {
+      gh_api POST "/repos/$1/statuses/$2" "$(jq -nc \
+        --arg s "$3" --arg c "$4" --arg d "$5" --arg u "$TARGET_URL" \
+        '{state: $s, context: $c, description: $d, target_url: $u}')" >/dev/null \
+        && echo "status $4: $3 ($5)" \
+        && sleep 1 # GitHub asks for a second between posts from one client
+    }
+
+    # mark_pending CHECKS INSTALL: a run's Checks (CHECKS, clone's JSON list)
+    # marked pending on $SHA in $REPO with this run's link: argo-ci/all, each
+    # Check, each sharded Check's own Status (joined from its shards), and
+    # argo-ci/fast when a baseline or fast Check is among them; then
+    # argo-ci/setup passed, which also clears an error an earlier run left.
+    # INSTALL is the Install's name, for the Statuses' words. repo-ci's
+    # clone calls it (CI speed 24, #969), and so does the github template's
+    # pending action. Needs $TOKEN and $TARGET_URL. With $ONLY set (a run of
+    # only some Checks: docs/direct-route.md) it leaves argo-ci/all and
+    # argo-ci/fast to the pull host.
+    mark_pending() {
+      # A run of only the Checks the direct route's pull host left to the
+      # cluster ($ONLY, repo-ci's only): the pull host owns argo-ci/all and
+      # posts no argo-ci/fast, so neither is posted here.
+      [ -n "${ONLY:-}" ] || set_status "$REPO" "$SHA" pending argo-ci/all "Waiting for the other argo-ci checks"
+      for _c in $(printf '%s' "$1" | jq -r '.[] | select(.lane != "vm") | .name'); do
+        set_status "$REPO" "$SHA" pending "argo-ci/$_c" "Waiting to run in $2"
+      done
+      for _c in $(printf '%s' "$1" | jq -r '.[] | select(.lane == "vm") | .name'); do
+        set_status "$REPO" "$SHA" pending "argo-ci/$_c" "Waiting for a VM"
+      done
+      for _c in $(printf '%s' "$1" | jq -r '[.[] | select((.group // "") != "") | .group] | unique[]'); do
+        set_status "$REPO" "$SHA" pending "argo-ci/$_c" "Waiting for its shards"
+      done
+      # argo-ci/fast answers for the baseline and fast Checks alone
+      # (#544); report posts it once they are done. Not required.
+      if [ -z "${ONLY:-}" ] && [ "$(printf '%s' "$1" | jq '[.[] | select(.moment == "baseline" or .moment == "fast")] | length')" -gt 0 ]; then
+        set_status "$REPO" "$SHA" pending argo-ci/fast "$(printf 'Waiting for: %s' "$(printf '%s' "$1" \
+          | jq -r '[.[] | select(.moment == "baseline" or .moment == "fast") | .name] | join(", ")')" | cut -c1-140)"
+      fi
+      set_status "$REPO" "$SHA" success argo-ci/setup "Checks picked"
+    }
+
+    # sum_summary RUN PARENT_URL BROKE_MSG: the Summary Status (argo-ci/all)
+    # for a commit. Reads the commit's argo-ci/ Statuses (the ones carrying
+    # this run's link, as a JSON list) on stdin. RUN is the run's status
+    # (Succeeded, Failed, Error); PARENT_URL is the link of the run that
+    # handed a vm run its checks, or empty; BROKE_MSG is what to say when CI
+    # broke. Prints the state on line 1 (success, failure or error) and the
+    # description, at most 140 characters, on line 2. Calls nothing and
+    # posts nothing. Tested by tests/test_argo_ci_summary.py.
+    # It passes only if the run itself succeeded too. Anything on stdin but
+    # one JSON list of Statuses (nothing, an error answer, a cut-off read) is
+    # CI broke, never a pass (#275).
+    sum_summary() {
+      _run=$1 _parent=$2 broke_msg=$3
+      s=$(cat)
+      if ! printf '%s' "$s" | jq -se 'length == 1 and (.[0] | type == "array" and all(.[]; type == "object"))' >/dev/null 2>&1; then
+        printf 'error\n%s\n' "CI broke: couldn't read the Check Statuses"
+        return 0
+      fi
+      n=$(printf '%s' "$s" | jq '[.[] | select(.context != "argo-ci/setup")] | length')
+      bad=$(printf '%s' "$s" | jq -r '[.[] | select(.state != "success") | .context | ltrimstr("argo-ci/")] | join(", ")')
+    # A check that ran and failed is the PR's to fix. If nothing
+    # failed but CI itself broke, say why: ci-rerun retries that
+    # once on its own, and an agent can ask for a re-run. In a vm
+    # run, CI may have broken in its parent instead: the parent's
+    # finish left that in the statuses it closed. Or will: the two
+    # runs' finishes can come in either order, so a parent check
+    # still pending here is one whose step broke, and the parent's
+    # finish, a moment later, marks it "error" and leaves
+    # argo-ci/all alone. Sum it as CI broke now, or the commit
+    # would end "Not passed" with nothing for ci-rerun to retry.
+      failed=$(printf '%s' "$s" | jq '[.[] | select(.state == "failure")] | length')
+      if [ "$_run" = Succeeded ]; then
+        earlier=$(printf '%s' "$s" | jq -r 'first(.[] | select(.state == "error")
+            | .description | select(test("^(Did not finish\\. )?(CI broke|Stopped before)"))
+            | sub("^Did not finish\\. "; "")) // empty')
+        if [ -z "$earlier" ] && [ -n "$_parent" ]; then
+          left=$(printf '%s' "$s" | jq -r --arg p "$_parent" '[.[]
+              | select(.target_url == $p and .state == "pending")
+              | .context | ltrimstr("argo-ci/")] | join(", ")')
+          [ -z "$left" ] || earlier="CI broke in the plain checks' run: $left never reported"
+        fi
+        [ -z "$earlier" ] || broke_msg=$earlier
+      else
+        earlier=
+      fi
+      if { [ "$_run" != Succeeded ] || [ -n "$earlier" ]; } && [ "$failed" -eq 0 ]; then
+        printf 'error\n%s\n' "$(printf '%s' "$broke_msg" | cut -c1-140)"
+      elif [ -n "$bad" ]; then
+        printf 'failure\n%s\n' "$(printf 'Not passed: %s' "$bad" | cut -c1-140)"
+      elif [ "$n" -eq 0 ]; then
+        printf 'success\nNo checks needed for this change\n'
+      else
+        printf 'success\nAll %s checks passed\n' "$n"
+      fi
+    }
+
+    # timeout_minutes CHECK_FILE [DEFAULT]: how long a VM or sandbox Check
+    # may run, from its "# argo-ci timeout: <minutes>" header, else DEFAULT
+    # (35 if not given; the sandbox lane passes 40). At most 90, so with its
+    # retry and the pod's start a check stays inside ci-janitor's
+    # stop-after (100 minutes). Fails on anything but a whole number from 1 to 90.
+    timeout_minutes() {
+      grep -q '^# argo-ci timeout:' "$1" 2>/dev/null || { echo "${2:-35}"; return 0; }
+      _t=$(sed -n 's/^# argo-ci timeout: *//p' "$1" | head -n 1 | tr -d ' ')
+      case "$_t" in
+        "" | *[!0-9]* | 0*) echo "$1: argo-ci timeout must be minutes, 1 to 90: $_t" >&2; return 1 ;;
+      esac
+      [ "$_t" -le 90 ] || { echo "$1: argo-ci timeout must be minutes, 1 to 90: $_t" >&2; return 1; }
+      echo "$_t"
+    }
+
+    # Time budgets, in minutes, for the moments a Check can run at (#542):
+    # baseline 2, fast 5, gate (argo-ci/all) 15. After-merge work has none.
+    # moment_budget MOMENT prints the budget; an unknown moment fails.
+    moment_budget() {
+      case "$1" in
+        baseline) echo 2 ;;
+        fast) echo 5 ;;
+        gate) echo 15 ;;
+        *) return 1 ;;
+      esac
+    }
+
+    # check_moment CHECK_FILE: a Check says its moment with
+    # "# argo-ci moment: baseline|fast|gate" (no line means gate). A
+    # baseline or fast Check must also say "# argo-ci timeout: <minutes>"
+    # and that timeout may not pass the moment's budget, so it can't join
+    # the fast path by accident: the timeout is what stops it. A gate Check
+    # is not held to the budget (many run 30 to 90 minutes today; the
+    # budget there is the aim, not a rule). Fails with the reason on stderr.
+    check_moment() {
+      _m=$(sed -n 's/^# argo-ci moment: *//p' "$1" | head -n 1 | tr -d ' ')
+      case "$_m" in
+        "" | gate) return 0 ;;
+        baseline | fast) ;;
+        *) echo "$1: argo-ci moment must be baseline, fast or gate: $_m" >&2; return 1 ;;
+      esac
+      grep -q '^# argo-ci timeout:' "$1" || {
+        echo "$1: a $_m Check needs an argo-ci timeout within its $(moment_budget "$_m") minute budget" >&2
+        return 1
+      }
+      _t=$(timeout_minutes "$1") || return 1
+      _b=$(moment_budget "$_m")
+      [ "$_t" -le "$_b" ] || {
+        echo "$1: timeout $_t minutes is over the $_m budget of $_b minutes" >&2
+        return 1
+      }
+    }
+
+    # moment_of CHECK_FILE: the moment a Check says (baseline, fast or
+    # gate; no line means gate). check_moment has already vetted it.
+    moment_of() {
+      _m=$(sed -n 's/^# argo-ci moment: *//p' "$1" 2>/dev/null | head -n 1 | tr -d ' ')
+      echo "${_m:-gate}"
+    }
+
+    # fast_status REPO SHA LOGIN: posts argo-ci/fast, the answer for the
+    # Checks whose moment is baseline or fast (#544), once none of them is
+    # still pending: failure "Not passed: ..." if any did not pass, else
+    # success. Same wording as argo-ci/all, which stays the merge gate:
+    # fast is never required. The run's pending step names those Checks in
+    # the pending status ("Waiting for: a, b"), as the run selected them
+    # (a Check's name can come from several rings, so the files alone
+    # can't say which one ran). Posts nothing while one is pending, or
+    # when argo-ci/fast is not pending (none to wait for, or already
+    # answered). Needs $TOKEN and $TARGET_URL.
+    fast_status() {
+      _s=$(ci_statuses "$1" "$2" "$3") || return 0
+      _cur=$(printf '%s' "$_s" | jq -c '[.[] | select(.context == "argo-ci/fast")] | sort_by(-.id) | first // empty')
+      [ -n "$_cur" ] || return 0
+      [ "$(printf '%s' "$_cur" | jq -r .state)" = pending ] || return 0
+      _names=$(printf '%s' "$_cur" | jq -c '.description | select(startswith("Waiting for: "))
+        | ltrimstr("Waiting for: ") | split(", ") | map(select(length > 0) | "argo-ci/" + .)') || true
+      [ -n "$_names" ] || return 0
+      _fast=$(printf '%s' "$_s" | jq -c --argjson m "$_names" '[.[] | select(.context | IN($m[]))]
+        | sort_by(-.id) | unique_by(.context)')
+      [ "$(printf '%s' "$_fast" | jq length)" -eq "$(printf '%s' "$_names" | jq length)" ] || return 0
+      if printf '%s' "$_fast" | jq -e 'any(.[]; .state == "pending")' >/dev/null; then return 0; fi
+      _bad=$(printf '%s' "$_fast" | jq -r '[.[] | select(.state != "success") | .context | ltrimstr("argo-ci/")] | join(", ")')
+      if [ -n "$_bad" ]; then
+        set_status "$1" "$2" failure argo-ci/fast "$(printf 'Not passed: %s' "$_bad" | cut -c1-140)"
+      else
+        set_status "$1" "$2" success argo-ci/fast "All $(printf '%s' "$_fast" | jq length) fast checks passed"
+      fi
+    }
+
+    # ---- Flake quarantine (#546) ------------------------------------------
+    # A Check that fails and then passes on the same commit, over and over,
+    # is flaky: it says nothing about the change. It goes on the flaky list
+    # (ConfigMap ci-flaky, flaky.yaml), where it still runs and posts its
+    # result but a failure no longer fails argo-ci/all. The list has an exit
+    # as well as an entry, so a Check cannot hide there:
+    #   watch  flips seen: a flip is a failure then a pass on one commit.
+    #          FLAKY_FLIPS (3) flips inside FLAKY_WINDOW_DAYS (7) put the
+    #          Check in.
+    #   in     failures post as a success that says "Flaky (quarantined)".
+    #          Only results made since entry count; a commit's newer result
+    #          (a re-run) is read again, and it counts clean once.
+    #          It leaves after FLAKY_CLEAN (5) clean commits (passed with no
+    #          failure on them; a commit that ends failed resets the count),
+    #          or at FLAKY_DEADLINE_DAYS (14) whatever the count, which
+    #          makes the owner fix it.
+    #   out    it blocks again. After a deadline exit it cannot re-enter for
+    #          FLAKY_BLOCK_DAYS (7); after a clean exit the note stays a day.
+    # Keys are <owner>.<repo>.<check>. github-poller keeps the list
+    # (flaky_update, from the statuses it already reads); the report step
+    # reads it (flaky_in, flaky_note) from a mounted copy, FLAKY_DIR.
+    # Every status a quarantined Check posts carries the note, so entry,
+    # progress and exit are all visible on the PR.
+
+    # flaky_update LEDGER REPO SHA STATUSES NOW: LEDGER (a JSON object key ->
+    # entry) after reading STATUSES, ci_statuses' list for SHA, and expiring
+    # what is due at NOW (epoch seconds). With STATUSES [] it only expires.
+    # Checks still pending, or ended in error (CI broke), are not looked at.
+    flaky_update() {
+      jq -c --argjson L "$1" --arg repo "$2" --arg sha "$3" --argjson S "$4" --argjson now "$5" \
+        --argjson cfg "$(printf '{"flips":%s,"window":%s,"clean":%s,"deadline":%s,"block":%s}' \
+          "${FLAKY_FLIPS:-3}" "${FLAKY_WINDOW_DAYS:-7}" "${FLAKY_CLEAN:-5}" "${FLAKY_DEADLINE_DAYS:-14}" "${FLAKY_BLOCK_DAYS:-7}")" -n '
+        def key($c): ($repo | gsub("/"; ".")) + "." + ($c | ltrimstr("argo-ci/"));
+        def eff: if .state == "success" and ((.description // "") | startswith("Flaky (quarantined), failed"))
+                 then "failure" else .state end;
+        ($sha[0:7]) as $s7
+        | ([$S[] | select(.context | IN("argo-ci/all", "argo-ci/fast", "argo-ci/setup") | not)]
+            | group_by(.context)
+            | map(sort_by(.id)
+                | {ctx: .[0].context, last: .[-1], seq: [.[] | eff | select(. == "success" or . == "failure")]}
+                | select(.last.state != "pending" and (.last | eff) != "error" and (.seq | length) > 0)
+                | {ctx, id: .last.id, at: (.last.created_at | fromdateiso8601), final: .seq[-1], hadfail: (.seq | any(. == "failure"))})) as $obs
+        | reduce $obs[] as $o ($L;
+            key($o.ctx) as $k
+            | (.[$k] // {state: "watch", flips: []}) as $e
+            | if $e.state == "in" then
+                ($e.seen[$s7] // {id: 0, c: false}) as $p
+                | if $o.id <= $p.id or $o.at < $e.since then .
+                  else .[$k] = $e + {
+                    seen: ($e.seen + {($s7): {id: $o.id, c: ($p.c or ($o.final == "success" and ($o.hadfail | not)))}}
+                      | to_entries | sort_by(.value.id) | .[-50:] | from_entries),
+                    clean: (if $o.final == "failure" then 0 elif $o.hadfail or $p.c then $e.clean else $e.clean + 1 end)}
+                  end
+              elif $e.state == "out" then .
+              elif $o.final == "success" and $o.hadfail and (($e.flips | map(.sha) | index($s7)) == null) then
+                ($e.flips + [{sha: $s7, at: $o.at}] | map(select(.at > $now - $cfg.window * 86400))) as $f
+                | if ($f | length) >= $cfg.flips
+                  then .[$k] = {state: "in", flips: $f, since: $now, until: ($now + $cfg.deadline * 86400), clean: 0, seen: {($s7): {id: $o.id, c: false}}}
+                  else .[$k] = {state: "watch", flips: $f} end
+              else . end)
+        | with_entries(.value |= (
+            if .state == "in" then
+              if .clean >= $cfg.clean then {state: "out", why: "clean", clean: .clean, at: $now, drop_at: ($now + 86400)}
+              elif $now >= .until then {state: "out", why: "deadline", at: $now, drop_at: ($now + $cfg.block * 86400)}
+              else . end
+            elif .state == "out" then .
+            else .flips |= map(select(.at > $now - $cfg.window * 86400)) end))
+        | with_entries(select(((.value.state == "out" and $now >= .value.drop_at)
+            or (.value.state == "watch" and (.value.flips | length) == 0)) | not))'
+    }
+
+    # flaky_entry REPO CHECK: the entry for REPO's CHECK from the mounted
+    # copy of the list. Fails when there is none or it is not readable.
+    flaky_entry() {
+      _f="${FLAKY_DIR:-/ci-flaky}/$(printf '%s' "$1" | tr / .).$2"
+      [ -r "$_f" ] && jq -c . "$_f" 2>/dev/null
+    }
+
+    # flaky_in REPO CHECK [NOW]: true while CHECK is on the flaky list. An
+    # entry past its deadline is out even if the poller has not swept it.
+    flaky_in() {
+      flaky_entry "$1" "$2" | jq -e --argjson now "${3:-$(date +%s)}" '.state == "in" and $now < .until' >/dev/null 2>&1
+    }
+
+    # flaky_note REPO CHECK [NOW]: one line about CHECK's place on the list,
+    # for the end of its status. Fails (prints nothing) if it never was.
+    flaky_note() {
+      flaky_entry "$1" "$2" | jq -er --argjson now "${3:-$(date +%s)}" --argjson m "${FLAKY_CLEAN:-5}" '
+        if .state == "in" and $now < .until then
+          "flaky list: \(.clean)/\($m) clean runs, ends \(.until | todate | .[0:10])"
+        elif .state == "in" or (.state == "out" and .why == "deadline") then
+          "flaky deadline passed: fix it, it blocks again"
+        elif .state == "out" then "left the flaky list after \(.clean) clean runs"
+        else empty end' 2>/dev/null
+    }
+
+    # flaky_msg REPO CHECK TEXT: TEXT with the note after it, 140 characters
+    # at most, the note whole.
+    flaky_msg() {
+      _n=$(flaky_note "$1" "$2") || { printf '%s' "$3" | cut -c1-140; return 0; }
+      _room=$((136 - ${#_n}))
+      [ "$_room" -ge 20 ] || _room=20
+      printf '%s [%s]' "$(printf '%s' "$3" | cut -c1-"$_room")" "$_n" | cut -c1-140
+    }
+
+    # shard_join REPO SHA LOGIN GROUP: a check with `# argo-ci shards: N` runs
+    # as N checks, "<GROUP>-<i>of<N>", each with its own status. When all N
+    # have reported (none pending), this posts argo-ci/<GROUP> with the
+    # whole check's result: success if every shard passed, else a failure
+    # naming the shards that did not. Posts nothing while one is pending or
+    # missing, or if argo-ci/<GROUP> already says the same. Two shards that
+    # finish together both post the same thing. Needs $TOKEN and $TARGET_URL.
+    # It leaves the group's result in shard_state (success or failure) and
+    # shard_msg when every shard has reported, else both empty, so the caller
+    # can tell the Run Record, whether or not this call posted it.
+    shard_join() {
+      shard_state= shard_msg=
+      _s=$(ci_statuses "$1" "$2" "$3") || return 0
+      _sh=$(printf '%s' "$_s" | jq -c --arg g "$4" '
+        [.[] | select(.context | startswith("argo-ci/" + $g + "-"))
+          | .shard = (.context | ltrimstr("argo-ci/" + $g + "-"))
+          | select(.shard | test("^[0-9]+of[0-9]+$"))]
+        | sort_by(-.id)')
+      # The newest shard status says how many shards this run has; an earlier
+      # run of the commit with another count leaves contexts that aren't ours.
+      _n=$(printf '%s' "$_sh" | jq -r 'first(.[].shard | sub("^[0-9]+of"; "")) // empty')
+      [ -n "$_n" ] || return 0
+      _sh=$(printf '%s' "$_sh" | jq -c --arg n "$_n" '[.[] | select(.shard | endswith("of" + $n))] | unique_by(.context)')
+      [ "$(printf '%s' "$_sh" | jq length)" -eq "$_n" ] || return 0
+      if printf '%s' "$_sh" | jq -e 'any(.[]; .state == "pending")' >/dev/null; then return 0; fi
+      _bad=$(printf '%s' "$_sh" | jq -r '[.[] | select(.state != "success") | .shard] | join(", ")')
+      if [ -n "$_bad" ]; then
+        _state=failure
+        _msg=$(printf 'Not passed: %s' "$_bad" | cut -c1-140)
+      else
+        # The slowest shard's check time, from "Passed (pull host claim 3s, check 2m0s)".
+        _slow=$(printf '%s' "$_sh" | jq -r '[.[].description | capture("check (?:(?<m>[0-9]+)m)?(?<s>[0-9]+)s")? | ((.m // "0" | tonumber) * 60 + (.s | tonumber))] | max // empty') || _slow=
+        _state=success
+        _msg="Passed ($_n shards"
+        if [ -n "$_slow" ]; then
+          if [ "$_slow" -ge 60 ]; then _msg="$_msg, slowest check $((_slow / 60))m$((_slow % 60))s"; else _msg="$_msg, slowest check ${_slow}s"; fi
+        fi
+        _msg="$_msg)"
+      fi
+      shard_state=$_state shard_msg=$_msg
+      _cur=$(printf '%s' "$_s" | jq -c --arg c "argo-ci/$4" '[.[] | select(.context == $c)] | sort_by(-.id) | first // empty')
+      if [ -n "$_cur" ] && [ "$(printf '%s' "$_cur" | jq -r '.state + " " + (.description // "")')" = "$_state $_msg" ]; then
+        return 0
+      fi
+      set_status "$1" "$2" "$_state" "argo-ci/$4" "$_msg"
+    }
+
+    # Reusing a passing result (#545). A Check that says
+    # "# argo-ci reuse: tree" is not run again when a commit of the same PR
+    # already passed it with the same inputs: the files under its paths in
+    # the tested tree, the Check's script, and its image. Opt-in, because
+    # only a Check whose result depends on nothing else may be reused (not
+    # one that reads live state, the network, or another repo: a Check with
+    # a fetch line is never reused). clone posts a marker status
+    # "argo-ci-key/<name>" (the key in its description) on the commit for
+    # each opted-in Check it runs or reuses; a later run finds the key on
+    # an earlier commit whose argo-ci/<name> passed.
+
+    # paths_tree_hash DIR REV PATHS: a hash of the files of REV under PATHS
+    # (patterns as touches(): * crosses /), or of the whole tree for none.
+    paths_tree_hash() {
+      if [ -z "$3" ]; then
+        git -C "$1" rev-parse "$2^{tree}"
+        return
+      fi
+      set -f
+      _tab=$(printf '\t')
+      git -C "$1" ls-tree -r "$2" | while IFS= read -r _l; do
+        _f=${_l#*"$_tab"}
+        for _p in $3; do
+          _p=$(printf '%s' "$_p" | sed 's/\*\*/*/g')
+          # shellcheck disable=SC2254
+          case "$_f" in $_p) printf '%s\n' "$_l"; break ;; esac
+        done
+      done | sha256sum | cut -d' ' -f1
+      set +f
+    }
+
+    # merged_pr REPO SHA BRANCH: the number of the pull request whose merge
+    # into BRANCH made commit SHA (its merge_commit_sha), or nothing: a
+    # direct push, a PR merged elsewhere, or a failed call. A branch head
+    # reuses that PR's passes (repo-ci, "reuse: tree"). Needs $TOKEN.
+    merged_pr() {
+      gh_api GET "/repos/$1/commits/$2/pulls?per_page=100" 2>/dev/null |
+        jq -r --arg s "$2" --arg b "$3" '[.[]? | select(.merged_at != null and .merge_commit_sha == $s
+          and .base.ref == $b) | .number] | first // empty' 2>/dev/null || true
+    }
+
+    # reuse_key NAME SCRIPT_FILE IMAGE TREE_HASH: what must be unchanged for
+    # NAME's earlier pass to stand.
+    reuse_key() {
+      printf '%s\n%s\n%s\n%s\n' "$1" "$(sha256sum <"$2" | cut -d' ' -f1)" "$3" "$4" | sha256sum | cut -d' ' -f1
+    }
+
+    # reuse_lookup NAME KEY PRIOR: PRIOR is a JSON list of {sha, statuses}
+    # (CI's own argo-ci statuses and argo-ci-key markers, per earlier
+    # commit, newest commit first). Prints "<sha> <target_url>" of the first
+    # commit whose newest marker for NAME carries KEY and whose newest
+    # argo-ci/NAME was posted after that marker and passed for real (not a
+    # report-only pass; a reused pass stands for its source). A result
+    # older than the marker belongs to an earlier key (a rerun that posted a
+    # new marker and then died), so it is not taken. Prints nothing if none.
+    reuse_lookup() {
+      printf '%s' "$3" | jq -r --arg n "$1" --arg k "$2" '
+        [.[] | . as $c
+          | ($c.statuses | map(select(.context == "argo-ci-key/" + $n)) | sort_by(-.id) | first) as $m
+          | ($c.statuses | map(select(.context == "argo-ci/" + $n)) | sort_by(-.id) | first) as $r
+          | select($m != null and $m.description == $k and $r != null and $r.id > $m.id
+              and $r.state == "success"
+              and (($r.description // "") | startswith("Report only") | not))
+          | "\($c.sha) \($r.target_url // "")"] | first // empty'
+    }
+
+    # type_default_paths TYPE: the "# argo-ci paths" a _type-<TYPE> Check
+    # gets when it has none, so a type Check runs only when files of its
+    # type change. Patterns as in repo-ci's touches(): * crosses /. A type
+    # with no entry has no default (the Check runs on every change).
+    type_default_paths() {
+      case "$1" in
+        go) echo '*.go go.mod go.sum */go.mod */go.sum' ;;
+        python) echo '*.py pyproject.toml setup.py */pyproject.toml */setup.py *requirements*.txt' ;;
+        node) echo '*.js *.jsx *.ts *.tsx *.mjs *.cjs package.json package-lock.json */package.json */package-lock.json' ;;
+        docker) echo '*Dockerfile*' ;;
+        kubernetes) echo '*.yaml *.yml' ;;
+      esac
+    }
+
+  # Run by a Check's pod in the Sandbox and VM Lanes (#402), sourced:
+  # `. /ci-scripts/phases.sh`. phase_done NAME writes the seconds since the
+  # last mark (the sourcing, or the last phase_done) to /tmp/phase-NAME,
+  # phase_set NAME SECONDS writes one measured another way, and phase_summary
+  # NAME... writes /tmp/phases: "scheduled 2m10s, download 12s, check 9m40s",
+  # in that order, for the Status text. The run's step outputs read the
+  # /tmp/phase-* files (Prometheus ci_phase_seconds) and /tmp/phases. No
+  # quotes, backslashes or braces, so safe inside Argo's templating.
+  phases.sh: |
+    phase_t=$(date +%s)
+    phase_done() {
+      _now=$(date +%s)
+      echo $((_now - phase_t)) >"/tmp/phase-$1"
+      phase_t=$_now
+    }
+    phase_set() { echo "$2" >"/tmp/phase-$1"; }
+    phase_summary() {
+      _out=
+      for _p in "$@"; do
+        [ -s "/tmp/phase-$_p" ] || continue
+        _s=$(cat "/tmp/phase-$_p")
+        case "$_s" in "" | *[!0-9]*) continue ;; esac
+        if [ "$_s" -ge 60 ]; then _t="$((_s / 60))m$((_s % 60))s"; else _t="${_s}s"; fi
+        _out="${_out:+$_out, }$_p $_t"
+      done
+      printf '%s\n' "$_out" >/tmp/phases
+    }
+
+  # Sourced by the steps that tell the Run Record service (run-record/) what
+  # happened to a Check, from the same code that posts its Status (ADR 0018).
+  # Needs curl and jq. `record_event TYPE field=value ...` sends one event
+  # (run-record/README.md, "Event contract"): the fields are repo, pr, head,
+  # check, run, attempt and, optionally, at (default: now), seen, ring, lane,
+  # host, report_only, reason_code, reason_text, the Check's words (name,
+  # looks_for, plain, band) and the pull request's (title, blurb, git_title);
+  # an empty word is left out, so it never blanks what an earlier event sent. The key is built here from
+  # run, check, attempt and TYPE, so a retry sends the same key and body.
+  #
+  # It never fails the step: it always returns 0, and prints nothing to
+  # stdout. Settings, from the step's environment (the Overlay's
+  # record-send and record-url):
+  #   RECORD_SEND            1 sends; anything else (the default) makes no call
+  #   RECORD_URL             the service's base link
+  #   RECORD_ATTEMPTS        tries per event, default 3 (a 5xx, 408, 429 or no
+  #                          answer is tried again; any other 4xx is not)
+  #   RECORD_RETRY_DELAY     seconds between tries, default 2
+  #   RECORD_TIMEOUT         seconds one try may take, default 5
+  #   RECORD_FAILURES_FILE   where the count of lost events is kept, default
+  #                          /tmp/record-failures. A step exposes it as an
+  #                          output parameter for the counter
+  #                          ci_record_send_failures_total
+  #
+  # Two helpers give a Check its words (spec #673):
+  #   band_of RING        the Pane's word for a Ring: org is "every repo", type
+  #                       and shared "repos like this one", repo "this repo only".
+  #   check_word FILE KEY MAX   the Check script's `# argo-ci KEY:` lines joined
+  #                       with spaces, cut to MAX characters, with braces,
+  #                       quotes and backslashes taken out so the text is safe
+  #                       inside Argo's parameter templating.
+  #   pr_plain title|blurb   reads a pull request's body on stdin and prints its
+  #                       Plain Title (the first line after any attribution
+  #                       comment and requester line) or its Blurb (the first
+  #                       paragraph after that, on one line); empty if none.
+  record.sh: |
+    band_of() {
+      case "$1" in
+        org) echo 'every repo' ;;
+        type | shared) echo 'repos like this one' ;;
+        repo) echo 'this repo only' ;;
+      esac
+    }
+
+    pr_plain() {
+      tr -d '\r' | awk -v want="$1" '
+        function trim(x) { sub(/^[ \t]+/, "", x); sub(/[ \t]+$/, "", x); return x }
+        state == 0 {
+          if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*<!--.*-->[ \t]*$/ || $0 ~ /^[ \t]*_Requested by /) next
+          title = trim($0); state = 1; next
+        }
+        state == 1 { if ($0 ~ /^[ \t]*$/) next; state = 2 }
+        state == 2 { if ($0 ~ /^[ \t]*$/) exit; blurb = blurb (blurb == "" ? "" : " ") trim($0) }
+        END { print (want == "title" ? title : blurb) }'
+    }
+
+    # check_run_body PAGE_LINK NOW: reads the Run Record's answer for a head
+    # (GET /v1/entries) on stdin and prints the body of its `Argo CI` check
+    # run, or nothing when the head has no Entries. PAGE_LINK is the page's
+    # link for this pull request, or empty; NOW is the time in epoch seconds.
+    # The title counts what ran, what is queued and what was skipped; the
+    # summary names the pull request, says whether the Merge Gate would let it
+    # through, and gives each Check a row in words: what happened, where, how
+    # long. The check run never gates a merge: the Summary Status does.
+    check_run_body() {
+      jq -c --arg link "$1" --argjson now "$2" '
+        def dur: floor as $s | if $s < 60 then "\($s)s"
+          elif $s < 3600 then "\(($s / 60) | floor)m \($s % 60)s"
+          else "\(($s / 3600) | floor)h \((($s % 3600) / 60) | floor)m" end;
+        def at: sub("[.][0-9]+Z$"; "Z") | fromdateiso8601;
+        def where: if (.host // "") != "" then .host
+          else ({plain: "the cluster", vm: "the cluster VM Lane", sandbox: "the cluster Sandbox Lane"}[.lane // ""] // .lane // "the cluster") end;
+        def why: ({poller_pending: "CI has not picked it up yet", no_run_slot: "waiting for a free run slot",
+            no_vm_slot: "waiting for a free VM slot", agent_unclaimed: "the host agent has not claimed it yet",
+            no_changed_file: "no file changed under the paths it watches", lane_off_report_only: "its lane is off and the Check is report-only",
+            no_check_of_type: "this repo has no Check of that type", covered_by_repo_check: "a Check of the repo itself covers it on a pull request", fork_pr: "pull requests from forks are not run",
+            past_first_100: "CI only looks at the first 100 open pull requests", repo_not_watched: "this repo is not watched",
+            newer_commit: "a newer commit replaced this one", pr_closed: "the pull request was closed", hung: "it hung and was stopped",
+            preempted: "more urgent work took its place", quarantined: "the Check is quarantined",
+            pod_fault: "its pod failed, not the Check"}[.reason.code // ""] // .reason.text // "");
+        def icon: {Passed: "✅", Failed: "❌", Broke: "💥", Running: "🔵", Queued: "⏳", Skipped: "➖", "Not Offered": "🚫", Stopped: "⏹"}[.state] // "•";
+        def detail:
+          if .state == "Queued" and .queued_at then "Queued \(($now - (.queued_at | at)) | dur) on \(where): \(why)"
+          elif .state == "Running" and .started_at then "Running \(($now - (.started_at | at)) | dur) on \(where)"
+          elif (.state | IN("Skipped", "Not Offered", "Stopped", "Queued")) then "\(.state): \(why)"
+          else "\(.state)"
+            + (if .started_at and .finished_at then " in \(((.finished_at | at) - (.started_at | at)) | dur)" else "" end)
+            + " on \(where)"
+            + (if .time_to_start_seconds != null then ", started after \(.time_to_start_seconds | dur)" else "" end)
+            + (if .state == "Broke" and (.reason.text // "") != "" then ": \(.reason.text)" else "" end)
+            + (if .report_only then " (report only: GitHub shows success)" else "" end) end;
+        . as $a | ($a.entries // []) as $e
+        | if ($e | length) == 0 or $a.merge_gate == null then empty else
+          ([$e[] | select(.state | IN("Passed", "Failed", "Broke", "Running", "Stopped"))] | length) as $ran
+          | ([$e[] | select(.state == "Queued")] | length) as $q
+          | ([$e[] | select(.state == "Skipped")] | length) as $sk
+          | ([$e[] | select(.state | IN("Queued", "Running"))] | length > 0) as $open
+          | (["\($ran) of \($e | length) ran"] + (if $q > 0 then ["\($q) queued"] else [] end)
+              + (if $sk > 0 then ["\($sk) skipped"] else [] end) | join(" · ")) as $title
+          | (if $a.merge_gate.passed then "**Nothing is left counting.** The merge gate passes."
+              else "**Not mergeable yet.** Still counting: \([$a.merge_gate.counting[] | "\(.check) (\(.state | ascii_downcase))"] | join(", "))." end) as $verdict
+          | ({Failed: 0, Broke: 1, Running: 2, Queued: 3, "Not Offered": 4, Stopped: 5, Passed: 6, Skipped: 7}) as $order
+          | ($e | sort_by([$order[.state] // 9, .check])
+              | map("| \(icon) | \(if (.name // "") != "" then "\(.name) (`\(.check)`)" else "`\(.check)`" end) | \(detail) |")) as $rows
+          | {name: "Argo CI", head_sha: $a.head, external_id: "\($a.repo)#\($a.pr)",
+             output: {title: $title,
+               summary: ([(if ($a.title // "") != "" then "**\($a.title)**\n" else empty end), $verdict, "",
+                 "| | Check | What happened |", "|---|---|---|"] + $rows + ["",
+                 (if $a.time_to_feedback_seconds != null then "Time to feedback: \($a.time_to_feedback_seconds | dur)."
+                  else "Time to feedback: not known until every Check has finished." end)] | join("\n"))},
+             status: (if $open then "in_progress" else "completed" end)}
+            + (if $open then {} else {conclusion: (if $a.merge_gate.passed then "success" else "failure" end)} end)
+            + (if $link != "" then {details_url: $link} else {} end)
+          end'
+    }
+
+    # post_check_run REPO PR SHA: makes `Argo CI` on a head show what the Run
+    # Record knows (check_run_body), from a read of that head. It posts the
+    # check run once and updates it afterwards, and only when the text or the
+    # state changed. It posts nothing, and says why on stderr, when
+    # record-send is off, the Run Record cannot be read or has nothing for the
+    # head, the App's latest token for REPO has no Checks: write (github.sh
+    # gh_perms_file), or GitHub refuses. It always returns 0.
+    # RECORD_PAGE_LINK is the page's link with {repo} and {pr} swapped.
+    # Needs gh_api and TOKEN (github.sh).
+    post_check_run() {
+      [ "${RECORD_SEND:-}" = 1 ] && [ -n "${RECORD_URL:-}" ] || return 0
+      # An App known to lack Checks: write is not asked: GitHub would refuse
+      # with a 403 that reads as GitHub being down for the step (its
+      # github-api health, ArgoCIDependencyDown), though its Statuses post.
+      # Once the App is given the permission, its next token says so.
+      if command -v gh_perms_file >/dev/null 2>&1; then
+        _cr_perms=$(gh_perms_file "$1")
+        if [ -s "$_cr_perms" ] && [ "$(jq -r '.checks // ""' "$_cr_perms" 2>/dev/null)" != write ]; then
+          echo "check run: the CI App has no Checks: write on $1; Argo CI not posted on $1#$2" >&2
+          return 0
+        fi
+      fi
+      _cr_answer=$(curl -fsS -G --connect-timeout 3 --max-time "${RECORD_TIMEOUT:-5}" "${RECORD_URL%/}/v1/entries" \
+        --data-urlencode "repo=$1" --data-urlencode "pr=$2" --data-urlencode "head=$3" 2>/dev/null) \
+        || { echo "check run: can't read the Run Record; $1#$2 not updated" >&2; return 0; }
+      _cr_link=
+      case "${RECORD_PAGE_LINK:-}" in
+        "") ;;
+        *) _cr_link=$(printf '%s' "$RECORD_PAGE_LINK" | sed "s|{repo}|$1|g; s|{pr}|$2|g") ;;
+      esac
+      _cr_body=$(printf '%s' "$_cr_answer" | check_run_body "$_cr_link" "$(date +%s)" 2>/dev/null) || return 0
+      [ -n "$_cr_body" ] || return 0
+      _cr_old=$(gh_api GET "/repos/$1/commits/$3/check-runs?check_name=Argo%20CI&per_page=100" 2>/dev/null \
+        | jq -c '[.check_runs[]? | select(.name == "Argo CI")][0] // empty' 2>/dev/null) || _cr_old=
+      if [ -n "$_cr_old" ]; then
+        _cr_same=$(printf '%s' "$_cr_old" | jq --argjson n "$_cr_body" '
+          .output.title == $n.output.title and .output.summary == $n.output.summary and .status == $n.status
+          and (.conclusion // null) == ($n.conclusion // null)')
+        [ "$_cr_same" != true ] || return 0
+        gh_api PATCH "/repos/$1/check-runs/$(printf '%s' "$_cr_old" | jq -r .id)" "$_cr_body" >/dev/null \
+          && echo "check run: updated Argo CI on $1#$2" \
+          || echo "check run: couldn't update Argo CI on $1#$2 (the App needs Checks: write)" >&2
+      else
+        gh_api POST "/repos/$1/check-runs" "$_cr_body" >/dev/null \
+          && echo "check run: posted Argo CI on $1#$2" \
+          || echo "check run: couldn't post Argo CI on $1#$2 (the App needs Checks: write)" >&2
+      fi
+      return 0
+    }
+
+    check_word() {
+      sed -n "s/^# argo-ci $2: *//p" "$1" | tr '\n' ' ' | tr -d '{}"\\' | tr -s ' ' | sed 's/^ //; s/ $//' | cut -c1-"$3"
+    }
+
+    record_failed() {
+      _f=${RECORD_FAILURES_FILE:-/tmp/record-failures}
+      _n=$(cat "$_f" 2>/dev/null || echo 0)
+      case "$_n" in "" | *[!0-9]*) _n=0 ;; esac
+      echo $((_n + 1)) >"$_f" 2>/dev/null || true
+      echo "run-record: $1 ($2 not recorded)" >&2
+    }
+
+    record_event() {
+      [ "${RECORD_SEND:-}" = 1 ] || return 0
+      _type=$1
+      shift
+      _n=$#
+      _run= _check= _attempt= _at=
+      for _kv; do
+        _k=${_kv%%=*}
+        _v=${_kv#*=}
+        case "$_k" in
+          run) _run=$_v ;;
+          check) _check=$_v ;;
+          attempt) _attempt=$_v ;;
+          at) _at=$_v ;;
+        esac
+        case "$_k=$_v" in name= | looks_for= | plain= | band= | title= | blurb= | git_title=) continue ;; esac
+        case "$_k" in
+          pr | attempt | report_only | download_seconds | pull_seconds) set -- "$@" --argjson "$_k" "$_v" ;;
+          *) set -- "$@" --arg "$_k" "$_v" ;;
+        esac
+      done
+      shift "$_n"
+      [ -n "$_at" ] || set -- "$@" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      _key="$_run/$_check/$_attempt/$_type"
+      _body=$(jq -cn --arg key "$_key" --arg type "$_type" "$@" '$ARGS.named') ||
+        { record_failed "bad event" "$_key"; return 0; }
+      [ -n "${RECORD_URL:-}" ] || { record_failed "RECORD_URL is empty" "$_key"; return 0; }
+      _tries=${RECORD_ATTEMPTS:-3}
+      _i=1
+      while :; do
+        _code=$(printf '%s' "$_body" | curl -sS -o /dev/null -w '%{http_code}' \
+          --connect-timeout 3 --max-time "${RECORD_TIMEOUT:-5}" -X POST \
+          -H 'Content-Type: application/json' --data-binary @- "${RECORD_URL%/}/v1/events" 2>/dev/null) ||
+          _code=000
+        case "$_code" in
+          2??) return 0 ;;
+          408 | 429) ;;
+          4??) record_failed "refused with $_code" "$_key"; return 0 ;;
+        esac
+        [ "$_i" -lt "$_tries" ] || break
+        _i=$((_i + 1))
+        sleep "${RECORD_RETRY_DELAY:-2}"
+      done
+      record_failed "no good answer after $_tries tries, last $_code" "$_key"
+      return 0
+    }
+
+  # Run by a Check's pod in the Sandbox and VM Lanes after the Check, with
+  # its exit code: `sh /ci-scripts/check-result.sh RC`. Its output is in
+  # /tmp/check.log. For a failed Check it writes the line its Status shows
+  # (/tmp/why) and its last 60 lines (/tmp/log), kept in the run: the pod's
+  # log goes with the pod. A passing Check's /tmp/log holds only its
+  # `case-seconds NAME SECONDS` lines, if it printed any. POSIX sh, busybox or GNU tools.
+  #
+  # The Status line is the first of these that exists: the timeout line;
+  # Python unittest's first failing test (FAIL: or ERROR: test_x) and the
+  # last exception in its own traceback, since its FAILED (failures=1)
+  # summary names no test; the last line starting with FAIL, FAILED, ERROR,
+  # FATAL, Error:, error: or fatal:; the last line with an error word,
+  # leaving out WARN, INFO and DEBUG log lines (a level at the start, or in
+  # brackets after a timestamp); the last line. Printable only, no colour
+  # codes, and no quotes, backslashes or braces, so it is safe inside Argo's
+  # parameter templating.
+  check-result.sh: |
+    rc=$1
+    : >/tmp/why
+    : >/tmp/log
+    # A passing Check keeps only the lines it marks for the run (a `case-seconds`
+    # line, from a test runner): the pod and its log go with podGC,
+    # and these are what rebalances a sharded Check.
+    if [ "$rc" -eq 0 ]; then
+      # tr first: a log that reaches here with CRLF line ends (a host's
+      # container log) would otherwise match none.
+      # sed second: a VM's console log puts a `[ 422.98] ci-vm-run[1088]: ` prefix on the
+      # line it prints first (6 Nov 2026: three shards, header found, no line matched).
+      # grep -a: a NUL in the console log makes grep call it binary and print nothing. The line is taken from wherever it sits on its row (6 Nov 2026: shards 1 and 2 had
+      # something before the console prefix that a start-of-line match could not skip).
+      tr -d '\r' </tmp/check.log | grep -aoE 'case-seconds [A-Za-z0-9_.-]+ [0-9]+' | tail -n 60 >/tmp/log || true
+      exit 0
+    fi
+    sed 's/[^[:print:]]//g; s/\[[0-9;]*m//g; s/["\\{}]//g' /tmp/check.log | grep -v '^[[:space:]]*$' >/tmp/lines
+    grep -v -iE '^[[:space:]]*(warn|warning|info|debug)[]:[:space:]]|^([^[:space:]]+[[:space:]]+)?\[(warn|warning|info|debug)\]' /tmp/lines >/tmp/nowarn
+    { grep '^check timed out after' /tmp/lines ||
+      { t=$(grep -m 1 -E '^(FAIL|ERROR): [A-Za-z_][A-Za-z0-9_]* \([A-Za-z0-9_.]+\)$' /tmp/lines) &&
+        e=$(awk -v t="$t" '$0 == t { f = 1; next }
+          f && (/^=+$/ || /^(FAIL|ERROR): / || /^Ran [0-9]+ test/) { exit }
+          f && /^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception)(:|$)/ { e = $0 }
+          END { print e }' /tmp/lines) &&
+        echo "${t% (*}${e:+: $e}"; } ||
+      grep -E '^[[:space:]]*((FAIL|FAILED|ERROR|FATAL)([^A-Za-z0-9_]|$)|(Error|error|fatal):)' /tmp/lines ||
+      grep -iE 'fail|error|denied|not found|no such|cannot|unable|timed out|refused' /tmp/nowarn ||
+      cat /tmp/lines; } | tail -n 1 | cut -c1-200 >/tmp/why
+    tail -n 60 /tmp/lines | cut -c1-200 >/tmp/log
+  # The reason a dependency can't be reached, and how a short-lived step
+  # notes what its dependencies answered (health signals, spec #476). A copy
+  # of watch/dep-reason.sh, which ci-watch and the reconciler get from their
+  # own ConfigMaps: tests/test_ci_dep_reason.py fails if the two differ.
+  # The poller sources it before github.sh, so github.sh's calls are noted.
+  dep-reason.sh: |
+    # The reason a dependency can't be reached, from one fixed list, and the
+    # metric that says so (health signals, spec #476). Sourced by ci-watch.sh and
+    # reconciler.sh; every component that calls a dependency classifies the
+    # answer here, so the list is defined once.
+    #
+    #   dep_reason RC CODE BODY   RC is curl's exit status, CODE the HTTP status
+    #                             curl printed (000 for none), BODY the start of
+    #                             the answer. Prints one of:
+    #     ok                  the call worked (curl 0, HTTP 2xx or 3xx)
+    #     timeout             curl gave up waiting
+    #     dns                 the name did not resolve
+    #     tls                 the connection or its certificate failed
+    #     unauthorized_401    the credential is missing, expired or revoked
+    #     forbidden_403       the credential is known and may not do this (RBAC)
+    #     not_found_404       the object, route or namespace isn't there
+    #     admission_denied    an admission webhook or policy refused the write
+    #     server_5xx          the server answered with an error
+    #     other               anything else (refused connection, bad answer, ...)
+    #   dep_metric COMPONENT DEPENDENCY REASON
+    #                             prints argo_ci_dependency_up for the pair: 1
+    #                             with reason ok, else 0 with the reason. One
+    #                             series per pair, so a new reason replaces the
+    #                             old one rather than adding a second.
+    #
+    # A short-lived component (the poller and the janitor, ticket #483) can't
+    # serve a metric, so it records what each dependency answered during its run,
+    # and ci-watch publishes it for the finished run:
+    #   dep_note DEPENDENCY REASON   appends one result to $DEP_NOTES. A failure
+    #                             sticks: a dependency that failed once in the
+    #                             run reads as failed whatever the later calls
+    #                             did, with the first failure's reason.
+    #   dep_curl DEPENDENCY CURL_ARGS...
+    #                             curl -sS that prints the answer and returns 0
+    #                             on a 2xx or 3xx, else logs why and returns 22
+    #                             (as -f does), noting the result for DEPENDENCY.
+    #                             With DEP_OBJECT=1 (a call about one object, which
+    #                             may be gone or changed: a 404, a 409), an answer
+    #                             that proves the server is there and lets us in
+    #                             is noted ok; the call still returns 22.
+    #   dep_dump                  prints the notes as one JSON object,
+    #                             {"github-api": "ok", ...}: the run's `deps`
+    #                             output. Printed {} when nothing was noted.
+    DEP_NOTES=${DEP_NOTES:-/tmp/dep-notes}
+    dep_reason() {
+      _rc=$1
+      _code=${2:-000}
+      _body=${3:-}
+      case $_rc in
+        0 | 22) ;;
+        6) echo dns; return ;;
+        28) echo timeout; return ;;
+        35 | 51 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98) echo tls; return ;;
+        *) echo other; return ;;
+      esac
+      case $_code in
+        2?? | 3??) echo ok; return ;;
+      esac
+      # The API server says an admission refusal in the message of a 400, 403
+      # or 422 ("admission webhook \"...\" denied the request", a
+      # ValidatingAdmissionPolicy "... denied request"), so it is read before
+      # the status.
+      case $_code in
+        4??)
+          case $_body in
+            *"admission webhook"* | *"denied the request"* | *"denied request"* | *ValidatingAdmissionPolicy*) echo admission_denied; return ;;
+          esac ;;
+      esac
+      case $_code in
+        401) echo unauthorized_401 ;;
+        403) echo forbidden_403 ;;
+        404) echo not_found_404 ;;
+        5??) echo server_5xx ;;
+        *) echo other ;;
+      esac
+    }
+
+    dep_metric() {
+      echo "# HELP argo_ci_dependency_up Whether a component's last call to a dependency worked: 1 (reason ok), or 0 with why."
+      echo "# TYPE argo_ci_dependency_up gauge"
+      if [ "$3" = ok ]; then _up=1; else _up=0; fi
+      echo "argo_ci_dependency_up{component=\"$1\",dependency=\"$2\",reason=\"$3\"} $_up"
+    }
+
+    dep_note() {
+      printf '%s %s\n' "$1" "$2" >>"$DEP_NOTES" 2>/dev/null || true
+    }
+
+    dep_curl() {
+      _dd=$1
+      shift
+      _dt=$(mktemp) || return 1
+      _drc=0
+      _dc=$(curl -sS "$@" -o "$_dt" -w '%{http_code}') || _drc=$?
+      _dr=$(dep_reason "$_drc" "${_dc:-000}" "$(head -c 2000 "$_dt")")
+      _dn=$_dr
+      if [ "${DEP_OBJECT:-0}" = 1 ]; then
+        case "$_dr:$_dc" in not_found_404:* | other:4??) _dn=ok ;; esac
+      fi
+      dep_note "$_dd" "$_dn"
+      if [ "$_dr" = ok ]; then
+        cat "$_dt"
+        rm -f "$_dt"
+        return 0
+      fi
+      echo "$_dd: $_dr (curl exit $_drc, HTTP ${_dc:-000}): $(head -c 300 "$_dt")" >&2
+      rm -f "$_dt"
+      return 22
+    }
+
+    dep_dump() {
+      if [ -s "$DEP_NOTES" ]; then
+        awk '{ if (!($1 in r) || (r[$1] == "ok" && $2 != "ok")) { if (!($1 in r)) order[++n] = $1; r[$1] = $2 } }
+          END { printf "{"; for (i = 1; i <= n; i++) printf "%s\"%s\": \"%s\"", (i > 1 ? ", " : ""), order[i], r[order[i]]; printf "}\n" }' "$DEP_NOTES"
+      else
+        echo '{}'
+      fi
+    }
+  # The Nightly Scan's list (nightly-scan.yaml): one JSON item per Watched
+  # Repo and org Check marked `# argo-ci nightly: yes`, {repo, file, name,
+  # image}, into /tmp/scans.json. Run after github.sh is sourced, with
+  # /ci-checks and /github-app mounted. The image must be pinned
+  # (name:tag@sha256:...) and is mirrored as repo-ci mirrors a Check's
+  # ($IMAGE_MIRROR). A repo with Checks that CI can't see is named on
+  # stderr and left out; the poller fails on it already.
+  nightly-list.sh: |
+    set -eu
+    . /ci-scripts/github.sh
+    dir=${CI_CHECKS:-/ci-checks}
+    mirror() {
+      i=$1
+      case "${i%%/*}" in
+        "$i") i=docker.io/library/$i ;;
+        *.* | *:* | localhost) ;;
+        *) i=docker.io/$i ;;
+      esac
+      for m in ${IMAGE_MIRROR:-}; do
+        case "$i" in "${m%%=*}"*) i="${m#*=}${i#"${m%%=*}"}"; break ;; esac
+      done
+      printf '%s' "$i"
+    }
+    checks=''
+    for path in "$dir"/_org.*.sh; do
+      [ -e "$path" ] || continue
+      [ "$(sed -n 's/^# argo-ci nightly: *//p' "$path" | head -n 1 | tr -d ' ')" = yes ] || continue
+      file=${path##*/} name=${file#_org.}
+      name=${name%.sh}
+      case "$name" in "" | *[!a-z0-9-]*) continue ;; esac
+      image=$(sed -n 's/^# argo-ci image: *//p' "$path" | head -n 1 | tr -d ' ')
+      printf '%s' "$image" | grep -Eq '^[a-z0-9][a-z0-9./_-]*:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}$' \
+        || { echo "$file: a nightly Check needs a pinned image (name:tag@sha256:...)" >&2; exit 1; }
+      checks="$checks$file $name $(mirror "$image")
+    "
+    done
+    rc=0
+    repos=$(watched_repos) || rc=$?
+    case "$rc" in 0 | 2) ;; *) exit "$rc" ;; esac
+    printf '%s\n' "$checks" | while read -r file name image; do
+      [ -n "$file" ] || continue
+      for r in $repos; do
+        jq -cn --arg repo "$r" --arg file "$file" --arg name "$name" --arg image "$image" \
+          '{repo: $repo, file: $file, name: $name, image: $image}'
+      done
+    done | jq -sc . >"${SCANS_OUT:-/tmp/scans.json}"
+    echo "nightly: $(jq length "${SCANS_OUT:-/tmp/scans.json}") scans: $(printf '%s\n' "$repos" | grep -c .) repos, Checks: $(printf '%s' "$checks" | awk 'NF {printf "%s ", $2}')"
+
+  # A plain Check's clone (repo-ci.yaml run-plain's fetch init container,
+  # #969): $REPO with every branch, checked out at $TESTED (clone's Tested
+  # Commit: the PR merged into its base, or the commit itself) into
+  # /work/src, which the Check reads. The token goes in a header for these
+  # git commands only, never into .git/config, so the Check can't find it.
+  # When the fetch ended goes in /work/.clone-done (the Check's ready phase).
+  plain-fetch.sh: |
+    set -eu
+    case "$TESTED" in *[!0-9a-f]* | "") echo "not a commit: $TESTED" >&2; exit 1 ;; esac
+    [ "${#TESTED}" -eq 40 ] || { echo "not a full commit: $TESTED" >&2; exit 1; }
+    . /ci-scripts/github.sh
+    TOKEN=$(installation_token "$REPO")
+    header="http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+    w=${WORK:-/work}
+    # A PR's merge commit is fetched by its ref if GitHub won't hand it out
+    # by name; a base that moved since clone leaves it missing, and the
+    # checkout fails. The pod's failure is the Check's "broke" (run-plain
+    # retries only a pod that errored), so a GitHub hiccup gets 3 tries,
+    # PLAIN_FETCH_WAIT seconds apart (default 10).
+    fetch() {
+      rm -rf "$w/src"
+      git -c "$header" clone --quiet --no-checkout "${GITHUB_GIT:-https://github.com}/$REPO.git" "$w/src" || return 1
+      if ! git -C "$w/src" -c "$header" fetch --quiet origin "$TESTED"; then
+        case "$REF" in
+          pull/[0-9]*) n=${REF#pull/}; git -C "$w/src" -c "$header" fetch --quiet origin "refs/pull/${n%%/*}/merge" || return 1 ;;
+          *) return 1 ;;
+        esac
+      fi
+      git -C "$w/src" checkout --quiet --detach "$TESTED"
+    }
+    for try in 1 2 3; do
+      if fetch; then break; fi
+      [ "$try" -lt 3 ] || { echo "could not fetch $TESTED of $REPO" >&2; exit 1; }
+      echo "fetch of $TESTED failed on try $try; trying again" >&2
+      sleep "${PLAIN_FETCH_WAIT:-10}"
+    done
+    git -C "$w/src" log -1 --oneline
+    date +%s >"$w/.clone-done"
+
+  # The Nightly Scan's clone (nightly-scan.yaml's init container): the
+  # default branch of $REPO, full history, into /work/src, with a read-only
+  # token for that repo alone, sent in a header for these git commands only,
+  # never written to .git/config. A repo with no commits leaves /work/empty.
+  nightly-clone.sh: |
+    set -eu
+    . /ci-scripts/github.sh
+    # The token and the clone are each tried 3 times, NIGHTLY_RETRY_WAIT
+    # seconds apart (default 20): one GitHub call that hangs for curl's 60 s
+    # must not cost a repo its night (two repos lost theirs that way).
+    wait=${NIGHTLY_RETRY_WAIT:-20}
+    TOKEN=''
+    for try in 1 2 3; do
+      if TOKEN=$(repo_token "$REPO") && [ -n "$TOKEN" ]; then break; fi
+      TOKEN=''
+      [ "$try" -lt 3 ] || break
+      echo "no token for $REPO on try $try; trying again in ${wait}s" >&2
+      sleep "$wait"
+    done
+    [ -n "$TOKEN" ] || { echo "no token for $REPO" >&2; exit 1; }
+    header="http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+    w=${WORK:-/work}
+    # Only the default branch: gitleaks git reads every ref the clone has,
+    # and the Nightly Scan is of the default branch's history. Unmerged
+    # branches are read by their own PRs' scans.
+    for try in 1 2 3; do
+      rm -rf "$w/src" "$w/empty"
+      if git -c "$header" clone --quiet --single-branch "${GITHUB_GIT:-https://github.com}/$REPO.git" "$w/src"; then break; fi
+      [ "$try" -lt 3 ] || { echo "could not clone $REPO" >&2; exit 1; }
+      echo "clone of $REPO failed on try $try; trying again in ${wait}s" >&2
+      sleep "$wait"
+    done
+    if git -C "$w/src" rev-parse -q --verify HEAD >/dev/null; then
+      echo "$REPO: $(git -C "$w/src" rev-parse --abbrev-ref HEAD) at $(git -C "$w/src" rev-parse --short HEAD), $(git -C "$w/src" rev-list --count HEAD) commits"
+    else
+      touch "$w/empty"
+    fi

@@ -1,0 +1,276 @@
+# The Nightly Scan (GLOSSARY.md): once a night, every org Check marked
+# `# argo-ci nightly: yes` runs on the default branch of every Watched Repo,
+# with the repo's whole history, whether or not the repo has Checks of its
+# own. It is what keeps old history covered when pull requests read less of
+# it: a PR's secret scan may read only the commits the PR adds, and a ring
+# Check marked `pr-skip-when` is Skipped on a PR whose repo has its own
+# Check of that name. A repo nobody pushes to is still scanned each night.
+#
+# It is not a Run: it posts no Status, touches no pull request and takes no
+# Run slot. Each repo's scan is one pod. Its init container clones the
+# default branch, full history, with a read-only token for that repo alone;
+# the Check then runs in its own pinned image with the clone and the check
+# scripts only (no token, no App key), as a plain Check does. Only merged
+# code is read, and the Check must only read it. The image needs sh.
+#
+# Each pod clones only the default branch (--single-branch), so a branch
+# nobody merged is not read: its own PR's scans read it.
+#
+# A scan that fails fails its step and the night's run, which the Argo UI
+# shows (workflows named ci-nightly-scan-<number>) and the cron series
+# ci-watch exports count (cron="ci-nightly-scan"). Each scan also counts
+# in argo_workflows_ci_nightly_scans_total{repo, check, result}, so "did
+# every Watched Repo get scanned last night" is one query.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-nightly-scan
+  namespace: $(CI_NAMESPACE)
+---
+# It may only report its own step result to Argo (the ci-step Role in
+# rbac.yaml); no Kubernetes object is read or written.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-step-nightly-scan
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-step
+subjects:
+  - kind: ServiceAccount
+    name: ci-nightly-scan
+    namespace: $(CI_NAMESPACE)
+---
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ci-nightly-scan
+  namespace: $(CI_NAMESPACE)
+spec:
+  # 02:17 UTC: a quiet hour for pull requests. An Overlay can patch it.
+  schedules:
+    - "17 2 * * *"
+  concurrencyPolicy: Forbid
+  # A controller that was down at 02:17 still starts it that night.
+  startingDeadlineSeconds: 21600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 7
+  workflowSpec:
+    entrypoint: nightly
+    serviceAccountName: ci-nightly-scan
+    # Two scans at a time for about 55 repos; most take a minute or two, the
+    # biggest histories up to an hour.
+    activeDeadlineSeconds: 14400
+    ttlStrategy:
+      secondsAfterSuccess: 86400
+      # Failed and Error runs (Argo's secondsAfterFailure misses Error).
+      secondsAfterCompletion: 604800
+    podGC:
+      strategy: OnWorkflowSuccess
+    podMetadata:
+      labels:
+        app.kubernetes.io/part-of: argo-ci
+        argo-ci/role: nightly-scan
+    securityContext:
+      seccompProfile:
+        type: RuntimeDefault
+    volumes:
+      - name: github-app
+        secret:
+          secretName: ci-github-app
+          defaultMode: 0400
+      - name: ci-scripts
+        configMap:
+          name: ci-scripts
+      - name: ci-checks
+        configMap:
+          name: ci-checks
+      # Each pod gets its own: the repo's clone.
+      - name: work
+        emptyDir:
+          sizeLimit: 4Gi
+    templates:
+      # Two scans at a time (the nodes are shared with the Runs), and one
+      # repo's failure doesn't stop the rest.
+      - name: nightly
+        parallelism: 2
+        failFast: false
+        steps:
+          - - name: list
+              template: list
+          - - name: scan
+              template: scan
+              withParam: "{{steps.list.outputs.parameters.scans}}"
+              arguments:
+                parameters:
+                  - name: repo
+                    value: "{{item.repo}}"
+                  - name: file
+                    value: "{{item.file}}"
+                  - name: name
+                    value: "{{item.name}}"
+                  - name: image
+                    value: "{{item.image}}"
+
+      # One item per Watched Repo and nightly Check (nightly-list.sh in
+      # scripts.yaml).
+      - name: list
+        priorityClassName: $(CONTROL_PRIORITY_CLASS)
+        activeDeadlineSeconds: 600
+        retryStrategy:
+          limit: 2
+          retryPolicy: Always
+          backoff:
+            duration: 1m
+          affinity:
+            nodeAntiAffinity: {}
+        outputs:
+          parameters:
+            - name: scans
+              valueFrom:
+                path: /tmp/scans.json
+        script:
+          image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh]
+          env:
+            # The Overlay's image-mirror, as repo-ci applies it to a Check's image.
+            - name: IMAGE_MIRROR
+              value: "$(IMAGE_MIRROR)"
+          volumeMounts:
+            - name: github-app
+              mountPath: /github-app
+              readOnly: true
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+            - name: ci-checks
+              mountPath: /ci-checks
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          source: |
+            exec sh /ci-scripts/nightly-list.sh
+
+      # One repo's scan. The init container clones; the Check reads the
+      # clone. A Check's failure is the scan's result, never retried; a pod
+      # that broke runs once more. An hour each: the biggest histories ran past
+      # the first night's 20 minutes (29 Nov 2026).
+      - name: scan
+        priorityClassName: $(CONTROL_PRIORITY_CLASS)
+        activeDeadlineSeconds: 3600
+        retryStrategy:
+          limit: 1
+          retryPolicy: OnError
+        inputs:
+          parameters:
+            - name: repo
+            - name: file
+            - name: name
+            - name: image
+        metadata:
+          labels:
+            argo-ci/repo: "{{=sprig.trimAll('-_.', sprig.trunc(63, sprig.replace('/', '_', inputs.parameters.repo)))}}"
+            argo-ci/check: "{{=sprig.trimAll('-_.', sprig.trunc(63, inputs.parameters.name))}}"
+        metrics:
+          prometheus:
+            - name: ci_nightly_scans_total
+              help: "Nightly Scans, one per repo, Check and attempt that finished."
+              labels:
+                - {key: repo, value: "{{inputs.parameters.repo}}"}
+                - {key: check, value: "{{inputs.parameters.name}}"}
+                - {key: result, value: passed}
+              when: "'{{status}}' == 'Succeeded'"
+              counter:
+                value: "1"
+            - name: ci_nightly_scans_total
+              help: "Nightly Scans, one per repo, Check and attempt that finished."
+              labels:
+                - {key: repo, value: "{{inputs.parameters.repo}}"}
+                - {key: check, value: "{{inputs.parameters.name}}"}
+                - {key: result, value: failed}
+              when: "'{{status}}' == 'Failed'"
+              counter:
+                value: "1"
+        initContainers:
+          - name: clone
+            image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+            command: [sh, /ci-scripts/nightly-clone.sh]
+            env:
+              - name: REPO
+                value: "{{inputs.parameters.repo}}"
+              - name: GIT_HTTP_LOW_SPEED_LIMIT
+                value: "1000"
+              - name: GIT_HTTP_LOW_SPEED_TIME
+                value: "60"
+            volumeMounts:
+              - name: work
+                mountPath: /work
+              - name: github-app
+                mountPath: /github-app
+                readOnly: true
+              - name: ci-scripts
+                mountPath: /ci-scripts
+                readOnly: true
+            securityContext:
+              allowPrivilegeEscalation: false
+            resources:
+              requests:
+                cpu: 50m
+                memory: 128Mi
+              limits:
+                cpu: "1"
+                memory: 1Gi
+        script:
+          image: "{{inputs.parameters.image}}"
+          command: [sh]
+          env:
+            - name: FILE
+              value: "{{inputs.parameters.file}}"
+            - name: HOME
+              value: /tmp/home
+            # gitleaks is Go: by default it sizes its heap and threads to the
+            # node, not to this container. Unheld, the biggest history (405 MB
+            # of blobs) reached 2.8 GiB and the 2Gi limit OOMKilled it (30 Nov
+            # 2026). GOMEMLIMIT holds only the Go heap: the `git log -p` child
+            # that feeds gitleaks shares this container's memory, so the limit
+            # below leaves it 1 GiB. Held so, that history peaked at 2.05 GiB
+            # for gitleaks and git together (git 0.3 GiB of it).
+            - name: GOMAXPROCS
+              value: "1"
+            - name: GOMEMLIMIT
+              value: 2GiB
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: ci-checks
+              mountPath: /ci-checks
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 3Gi
+          source: |
+            set -eu
+            mkdir -p "$HOME"
+            if [ -e /work/empty ]; then
+              echo "the repo has no commits: nothing to scan"
+              exit 0
+            fi
+            cd /work/src
+            exec sh "/ci-checks/$FILE"

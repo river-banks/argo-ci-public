@@ -1,0 +1,12 @@
+# Breaks pods-inside-quota: route slots past what the quota's pods can hold,
+# so the quota, not the slots, would hold CI back.
+resources:
+  - ../../samples/pull-lane
+patches:
+  - target:
+      kind: ConfigMap
+      name: ci-limits
+    patch: |
+      - op: replace
+        path: /data/route
+        value: "40"

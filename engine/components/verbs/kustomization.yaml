@@ -1,0 +1,27 @@
+# The Verbs: named cluster commands an agent asks for in a GitHub comment
+# (`/argo-ci <verb> <args>`), run by the Engine under a service account of
+# the verb's own (ADR 0025 in the pilot repo). An Overlay turns
+# them on by listing this folder under `components:` and lists, in its own
+# ci-verbs-config patch, the apps that may be restarted and the namespaces
+# that may be read. It brings, together:
+#   - CronWorkflow ci-verbs (verbs.yaml): every 3 minutes, reads the comments
+#     of the Watched Repos from the last 2 hours, checks who wrote each and
+#     what it asks, and starts the verb's Workflow once per comment;
+#   - one WorkflowTemplate and one ServiceAccount per verb (templates.yaml,
+#     rbac.yaml): stop-run, restart, get, logs, diff and apply (apply is
+#     tier 3: it asks the owner's phone through the tap service first);
+#   - the guards (admission.yaml): stop-run may only set spec.shutdown to Stop
+#     on a CI run, restart may only change one annotation on the pod template.
+# The Roles in the apps' and read namespaces are the Overlay's: this folder
+# names no namespace but the Engine's own.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - config.yaml
+  - rbac.yaml
+  - admission.yaml
+  - helm-lib.yaml
+  - templates.yaml
+  - verbs.yaml
+configurations:
+  - kustomizeconfig.yaml

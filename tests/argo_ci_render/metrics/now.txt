@@ -1,0 +1,26 @@
+# Standard metrics the "Argo CI: Now" dashboard reads (dashboards/now.json)
+# that the other lists here don't have. One name per line.
+
+# Prometheus itself: the alerts firing now.
+ALERTS
+
+# The Argo Workflows controller (v3.7 docs, metrics.md), once the Install
+# scrapes it (#202). Move these to that ticket's list when it lands.
+argo_workflows_is_leader
+argo_workflows_queue_depth_gauge
+argo_workflows_queue_longest_running
+argo_workflows_error_count
+
+# kube-state-metrics: where VM Lane pods run (kube_pod_labels needs the pod
+# label argo-ci/vm in its --metric-labels-allowlist), and node-exporter
+# pods' nodes.
+kube_pod_info
+kube_pod_labels
+kube_pod_status_phase
+
+# node-exporter: the VM nodes' CPU, memory and load.
+node_cpu_seconds_total
+node_memory_MemAvailable_bytes
+node_memory_MemTotal_bytes
+node_load1
+node_load5

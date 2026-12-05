@@ -1,0 +1,15 @@
+# ci-flaky: the Checks on the flaky list (#546), written by github-poller and
+# read by the report step (mounted at /ci-flaky). One key per Check,
+# <owner>.<repo>.<check>, each a JSON entry: state (watch, in or out), the
+# flips seen, and for a Check that is in or out, since/until/clean/why and
+# drop_at (epoch seconds). The rules, thresholds and exit are in scripts.yaml
+# (flaky_update). An entry that is out is dropped after a day (clean exit) or
+# after the block (deadline exit).
+#
+# Shipped with no data: Argo CD applies it server-side and so leaves the
+# keys the poller adds alone.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-flaky
+  namespace: $(CI_NAMESPACE)

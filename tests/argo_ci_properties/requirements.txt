@@ -1,0 +1,6 @@
+# What the property tests need beyond PyYAML, every package pinned by hash
+# (pip install --user --require-hashes -r this file). Pure-Python wheels.
+hypothesis==6.122.3 --hash=sha256:f0f57036d3b95b979491602b32c95b6725c3af678cccb6165d8de330857f3c83
+attrs==24.3.0 --hash=sha256:ac96cd038792094f438ad1f6ff80837353805ac950cd2aa0e0625ef19850c308
+sortedcontainers==2.4.0 --hash=sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0
+exceptiongroup==1.2.2 ; python_version < "3.11" --hash=sha256:3111b9d131c238bec2f8f516e123e14ba243563fb135d3fe885990585aa7795b

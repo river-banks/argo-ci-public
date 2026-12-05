@@ -1,0 +1,9 @@
+# Breaks intake: /api/v1/write forwards a request that carries no push token.
+resources:
+  - ../../samples/intake
+configMapGenerator:
+  - name: ci-intake-nginx
+    namespace: $(INTAKE_NAMESPACE)
+    behavior: replace
+    files:
+      - nginx.conf

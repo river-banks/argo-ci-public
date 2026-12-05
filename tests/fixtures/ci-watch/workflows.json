@@ -1,0 +1,26 @@
+{
+  "comment": "The argo-ci namespace's Workflows at 2026-10-16T09:00:00Z, for tests/test_ci_watch_backlog.py. Three CI runs wait: one the poller started, one started by hand (no argo-ci/head) and the hand run's vm run (argo-ci/head empty). The rest aren't the CI's or have finished.",
+  "items": [
+    {"metadata": {"name": "ci-poller-run", "creationTimestamp": "2026-10-16T08:50:00Z",
+                  "labels": {"argo-ci/head": "octo-org.octo-repo.pull-7"}},
+     "spec": {"workflowTemplateRef": {"name": "repo-ci"}}},
+    {"metadata": {"name": "ci-by-hand", "creationTimestamp": "2026-10-16T08:00:00Z",
+                  "labels": {}},
+     "spec": {"workflowTemplateRef": {"name": "repo-ci"}}},
+    {"metadata": {"name": "ci-earlier-by-hand-vm", "creationTimestamp": "2026-10-16T08:30:00Z",
+                  "labels": {"argo-ci/head": "", "argo-ci/parent": "ci-earlier-by-hand"}},
+     "spec": {"workflowTemplateRef": {"name": "repo-ci-vm"}}},
+    {"metadata": {"name": "github-poller-1792140900", "creationTimestamp": "2026-10-16T08:55:00Z",
+                  "labels": {"workflows.argoproj.io/cron-workflow": "github-poller",
+                             "workflows.argoproj.io/phase": "Running"}},
+     "spec": {"entrypoint": "poll"},
+     "status": {"phase": "Running", "startedAt": "2026-10-16T08:55:00Z", "nodes": {}}},
+    {"metadata": {"name": "someones-debug-run", "creationTimestamp": "2026-10-16T07:00:00Z",
+                  "labels": {}},
+     "spec": {"entrypoint": "main"}},
+    {"metadata": {"name": "ci-done-by-hand", "creationTimestamp": "2026-10-16T06:00:00Z",
+                  "labels": {"workflows.argoproj.io/completed": "true",
+                             "workflows.argoproj.io/phase": "Succeeded"}},
+     "spec": {"workflowTemplateRef": {"name": "repo-ci"}}}
+  ]
+}

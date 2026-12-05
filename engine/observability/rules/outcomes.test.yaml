@@ -1,0 +1,80 @@
+# promtool tests for outcomes.yaml's alerts, against the Engine's own render
+# (namespace argo-ci). The render test's alerts rule runs them. Counters
+# start at 1, as Argo's do: a series is born with its first Outcome.
+rule_files: [outcomes.yaml]
+evaluation_interval: 1m
+tests:
+  # ArgoCIMainRed: latest default-branch Outcome failed, and two or more
+  # default-branch failures in 24 hours. broke doesn't count.
+  - name: two failures
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain",branch="default",result="failed"}'
+        values: '_x5 1x10 2x30'
+      - series: 'argo_workflows_ci_latest_default_outcome{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+        values: '_x5 1x40'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCIMainRed
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, pod: wc-1, repo: octo-org/octo-repo, check: lint, lane: plain}
+  - name: two failures, the first a day ago on an older series
+    interval: 10m
+    input_series:
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain",branch="default",result="failed"}'
+        values: '5x145 6x3 7x10'
+      - series: 'argo_workflows_ci_latest_default_outcome{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+        values: '1x160'
+    alert_rule_test:
+      - eval_time: 1580m
+        alertname: ArgoCIMainRed
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, pod: wc-1, repo: octo-org/octo-repo, check: lint, lane: plain}
+  - name: one failure then a pass
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain",branch="default",result="failed"}'
+        values: '_x5 1x40'
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain",branch="default",result="passed"}'
+        values: '_x15 1x30'
+      - series: 'argo_workflows_ci_latest_default_outcome{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+        values: '_x5 1x10 0x30'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCIMainRed
+        exp_alerts: []
+  - name: two broke
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain",branch="default",result="broke"}'
+        values: '_x5 1x10 2x30'
+      - series: 'argo_workflows_ci_latest_default_outcome{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+        values: '_x5 2x40'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCIMainRed
+        exp_alerts: []
+  - name: one failure today on an older series
+    interval: 10m
+    input_series:
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain",branch="default",result="failed"}'
+        values: '5x145 6x13'
+      - series: 'argo_workflows_ci_latest_default_outcome{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+        values: '1x160'
+    alert_rule_test:
+      - eval_time: 1580m
+        alertname: ArgoCIMainRed
+        exp_alerts: []
+  - name: failed twice, then passed
+    interval: 1m
+    input_series:
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain",branch="default",result="failed"}'
+        values: '_x5 1x5 2x30'
+      - series: 'argo_workflows_ci_outcomes_total{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain",branch="default",result="passed"}'
+        values: '_x20 1x30'
+      - series: 'argo_workflows_ci_latest_default_outcome{namespace="argo-ci",pod="wc-1",repo="octo-org/octo-repo",check="lint",lane="plain"}'
+        values: '_x5 1x15 0x30'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCIMainRed
+        exp_alerts: []

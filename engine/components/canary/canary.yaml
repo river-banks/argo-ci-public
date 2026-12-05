@@ -1,0 +1,281 @@
+# The Canary (GLOSSARY.md): every hour, a small Run of its own that tries the
+# path a real Run takes, so a broken CI shows within the hour even when no
+# pull request is open. It is built from the same parts as repo-ci: the
+# workflow controller starts it, a pod schedules on the control class, it
+# gets a volume, the GitHub App gives a token, it clones the Overlay's canary
+# branch (canary-repo, canary-branch), one trivial Check reads the clone, and
+# the Run posts a Status back. It does not use the repo-ci template itself,
+# so it cannot post `argo-ci/all`, touch a pull request, take a Run slot or
+# take the VM Slot, and a change to the Checks never changes what it does.
+#
+# It posts one Status, `argo-ci/canary`, on the branch's head commit: success
+# with how long it took, or failure with the step that broke and why. The
+# poller and ci-rerun never read it (ci_statuses leaves it out), so it cannot
+# make a commit look as if its real Run had already started.
+#
+# Its result is also in the cron series ci-watch exports
+# (argo_ci_cron_succeeded_total, argo_ci_cron_failed_total and
+# argo_ci_cron_last_scheduled_timestamp_seconds, cron="ci-canary"), which
+# observability/rules/canary.yaml and the outside check read. If GitHub is
+# unreachable the Status cannot be posted; the run then fails, and the cron
+# series say so.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-canary
+  namespace: $(CI_NAMESPACE)
+---
+# It may only report its own step result to Argo (the ci-step Role in
+# rbac.yaml); no Kubernetes object is read or written.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-step-canary
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-step
+subjects:
+  - kind: ServiceAccount
+    name: ci-canary
+    namespace: $(CI_NAMESPACE)
+---
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ci-canary
+  namespace: $(CI_NAMESPACE)
+spec:
+  schedules:
+    - "$(CANARY_SCHEDULE)"
+  # A slow Canary skips the next hour's rather than overlapping it.
+  concurrencyPolicy: Forbid
+  # A controller that was down at the scheduled minute still starts it
+  # within the hour.
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 10
+  workflowSpec:
+    entrypoint: canary
+    onExit: report
+    serviceAccountName: ci-canary
+    # Well under the hour: the clone has 4 minutes a try, the Check 2, the
+    # report 2 a try.
+    activeDeadlineSeconds: 900
+    ttlStrategy:
+      secondsAfterSuccess: 3600
+      # Failed and Error runs (Argo's secondsAfterFailure misses Error).
+      secondsAfterCompletion: 86400
+    podGC:
+      strategy: OnWorkflowCompletion
+    # A volume, as a Run's, so a storage fault shows here. Small: the clone
+    # is one commit deep.
+    volumeClaimGC:
+      strategy: OnWorkflowCompletion
+    volumeClaimTemplates:
+      - metadata:
+          name: work
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 256Mi
+    volumes:
+      - name: github-app
+        secret:
+          secretName: ci-github-app
+          defaultMode: 0400
+      - name: ci-scripts
+        configMap:
+          name: ci-scripts
+    podMetadata:
+      labels:
+        app.kubernetes.io/part-of: argo-ci
+        argo-ci/role: canary
+    securityContext:
+      seccompProfile:
+        type: RuntimeDefault
+    arguments:
+      parameters:
+        - name: repo
+          value: "$(CANARY_REPO)"
+        - name: branch
+          value: "$(CANARY_BRANCH)"
+    templates:
+      - name: canary
+        steps:
+          - - name: clone
+              template: clone
+          - - name: check
+              template: check
+
+      # Finds the branch's head and clones it, one commit deep. The token goes
+      # in a header for these git commands only, never into .git/config.
+      # Safe to repeat: it starts by removing /work/src. A retry runs on a
+      # node the earlier try did not.
+      - name: clone
+        priorityClassName: $(CONTROL_PRIORITY_CLASS)
+        activeDeadlineSeconds: 240
+        retryStrategy:
+          limit: 1
+          retryPolicy: Always
+          backoff:
+            duration: 10s
+          affinity:
+            nodeAntiAffinity: {}
+        outputs:
+          parameters:
+            # Global, for the report: the commit this Canary marks.
+            - name: sha
+              globalName: sha
+              valueFrom:
+                path: /tmp/sha
+        script:
+          image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh]
+          env:
+            - name: REPO
+              value: "{{workflow.parameters.repo}}"
+            - name: BRANCH
+              value: "{{workflow.parameters.branch}}"
+            - name: GIT_HTTP_LOW_SPEED_LIMIT
+              value: "1000"
+            - name: GIT_HTTP_LOW_SPEED_TIME
+              value: "60"
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: github-app
+              mountPath: /github-app
+              readOnly: true
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          source: |
+            set -eu
+            . /ci-scripts/github.sh
+            TOKEN=$(installation_token "$REPO")
+            sha=$(gh_api GET "/repos/$REPO/commits/$BRANCH" | jq -r '.sha // empty')
+            case "$sha" in *[!0-9a-f]* | "") echo "no commit for $REPO $BRANCH: $sha" >&2; exit 1 ;; esac
+            [ "${#sha}" -eq 40 ] || { echo "not a full commit: $sha" >&2; exit 1; }
+            header="http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+            rm -rf /work/src
+            git -c "$header" clone --quiet --no-checkout "https://github.com/$REPO.git" /work/src
+            git -C /work/src -c "$header" fetch --quiet origin "$sha"
+            git -C /work/src checkout --quiet --detach "$sha"
+            git -C /work/src log -1 --oneline
+            printf '%s' "$sha" >/tmp/sha
+
+      # The one trivial Check: reads the clone, as a plain Check does (no
+      # token, nothing from the clone is run), and says whether it is the
+      # commit the Canary means to mark and has files in it.
+      - name: check
+        priorityClassName: $(CONTROL_PRIORITY_CLASS)
+        activeDeadlineSeconds: 120
+        script:
+          image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh]
+          env:
+            - name: SHA
+              value: "{{workflow.outputs.parameters.sha}}"
+          volumeMounts:
+            - name: work
+              mountPath: /work
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          source: |
+            set -eu
+            head=$(git -c safe.directory='*' -C /work/src rev-parse HEAD)
+            [ "$head" = "$SHA" ] || { echo "the clone is at $head, not $SHA" >&2; exit 1; }
+            n=$(git -c safe.directory='*' -C /work/src ls-tree -r --name-only HEAD | wc -l)
+            [ "$n" -gt 0 ] || { echo "$SHA has no files" >&2; exit 1; }
+            echo "canary check: $n files at $SHA"
+
+      # Always runs: posts the one Status. Success only if every step did.
+      # Why a failure happened comes from Argo's list of failed steps, so the
+      # Status says which step broke. The commit is the one the clone found;
+      # a Canary that broke before it found one looks the head up again,
+      # which may fail too (GitHub unreachable): the run then fails and the
+      # cron series carry the news.
+      - name: report
+        priorityClassName: $(CONTROL_PRIORITY_CLASS)
+        activeDeadlineSeconds: 120
+        retryStrategy:
+          limit: 2
+          retryPolicy: Always
+          backoff:
+            duration: 10s
+            factor: 2
+        script:
+          image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh]
+          env:
+            - name: REPO
+              value: "{{workflow.parameters.repo}}"
+            - name: BRANCH
+              value: "{{workflow.parameters.branch}}"
+            - name: SHA
+              value: "{{workflow.outputs.parameters.sha}}"
+            - name: RUN
+              value: "{{workflow.status}}"
+            - name: FAILURES
+              value: "{{workflow.failures}}"
+            - name: SECONDS_TAKEN
+              value: "{{workflow.duration}}"
+            - name: TARGET_URL
+              value: "$(ARGO_UI)/workflows/$(CI_NAMESPACE)/{{workflow.name}}?uid={{workflow.uid}}"
+          volumeMounts:
+            - name: github-app
+              mountPath: /github-app
+              readOnly: true
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          source: |
+            set -eu
+            . /ci-scripts/github.sh
+            TOKEN=$(installation_token "$REPO")
+            # Argo leaves the placeholder as written when a value was never
+            # set, so anything that is not a commit counts as none.
+            case "$SHA" in *[!0-9a-f]*) SHA= ;; esac
+            if [ -z "$SHA" ]; then
+              SHA=$(gh_api GET "/repos/$REPO/commits/$BRANCH" | jq -r '.sha // empty')
+              [ -n "$SHA" ] || { echo "no commit to mark on $REPO $BRANCH" >&2; exit 1; }
+            fi
+            if [ "$RUN" = Succeeded ]; then
+              state=success
+              took=$(printf '%.0f' "${SECONDS_TAKEN:-0}" 2>/dev/null || echo 0)
+              msg="Canary passed: cloned and checked $(printf '%s' "$SHA" | cut -c1-7) in ${took}s"
+            else
+              [ "$RUN" = Error ] && state=error || state=failure
+              why=$(printf '%s' "$FAILURES" | jq -r 'try (map(select(.displayName != "report")) | first
+                | "\(.displayName // "a step")\(if (.message // "") != "" then ": " + .message else "" end)") catch empty' 2>/dev/null) || why=
+              msg="Canary failed at ${why:-an unknown step}"
+            fi
+            set_status "$REPO" "$SHA" "$state" argo-ci/canary "$(printf '%s' "$msg" | cut -c1-140)"

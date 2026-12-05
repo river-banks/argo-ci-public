@@ -1,0 +1,3 @@
+resources:
+  - ../../../../../engine
+  - mirror.yaml

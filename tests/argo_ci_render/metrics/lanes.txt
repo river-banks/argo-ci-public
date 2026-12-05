@@ -1,0 +1,16 @@
+# Metrics the Pull Lane alerts and the Overview board read
+# (engine/observability/rules/lanes.yaml) that the other lists here don't
+# have. One name per line.
+
+# The Pull Lane router's route counter (components/pull-lane/router.yaml),
+# served by the controller with its argo_workflows_ prefix. Not an Outcome,
+# so it is listed here and not in outcomes.txt.
+argo_workflows_ci_pull_routes_total
+
+# kube-apiserver (scraped by kube-prometheus-stack, job apiserver): each
+# ValidatingAdmissionPolicy check, by policy, binding, enforcement action
+# and error type. The Pull Lane's policies are components/pull-lane's.
+apiserver_validating_admission_policy_check_total
+
+# The Overview's verdict and map: lanes.yaml's recording rule.
+argo_ci:component_state

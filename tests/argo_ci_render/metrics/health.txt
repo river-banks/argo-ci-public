@@ -1,0 +1,6 @@
+# Served by the long-running components themselves (watch/dep-reason.sh,
+# dep_metric), not declared through ci-watch's m(...) in the scrape.
+argo_ci_dependency_up
+# Recorded by observability/rules/health.yaml.
+argo_ci:last_success_timestamp_seconds
+argo_ci:expected_interval_seconds

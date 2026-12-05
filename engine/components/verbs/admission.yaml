@@ -1,0 +1,102 @@
+# RBAC can't say which fields a patch may touch, so these do, for the verbs'
+# own service accounts only (other users and the Argo controller aren't matched).
+#
+# stop-run: UPDATE of a CI run (ci-<repo>-<sha12>, optionally -vm) may set
+# spec.shutdown to Stop and change nothing else.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: verb-stop-run-only-stops-ci-runs
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["argoproj.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["workflows"]
+  matchConditions:
+    - name: verb-stop-run
+      expression: request.userInfo.username == 'system:serviceaccount:$(CI_NAMESPACE):verb-stop-run'
+  validations:
+    - expression: object.metadata.name.matches('^ci-[a-z0-9-]+-[0-9a-f]{12}(-vm)?$')
+      message: verb-stop-run may only stop a CI run.
+    - expression: object.spec.?shutdown.orValue('') == 'Stop'
+      message: verb-stop-run may only set spec.shutdown to Stop.
+    - expression: >-
+        object.spec.all(k, k == 'shutdown' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+        oldObject.spec.all(k, k == 'shutdown' || k in object.spec)
+      message: verb-stop-run may change only spec.shutdown.
+    - expression: >-
+        has(object.status) == has(oldObject.status) &&
+        (!has(object.status) || object.status == oldObject.status)
+      message: verb-stop-run may not change a run's status.
+    - expression: >-
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+        object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({}) &&
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: verb-stop-run may not change a run's labels, annotations, finalizers or owners.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: verb-stop-run-only-stops-ci-runs
+spec:
+  policyName: verb-stop-run-only-stops-ci-runs
+  validationActions: [Deny]
+---
+# restart: UPDATE of a Deployment (in any namespace, but the Overlay's Role
+# names which) may change only the restartedAt annotation on the pod
+# template, the patch `kubectl rollout restart` sends.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: verb-restart-only-rolls-pods
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["deployments"]
+  matchConditions:
+    - name: verb-restart
+      expression: request.userInfo.username == 'system:serviceaccount:$(CI_NAMESPACE):verb-restart'
+  variables:
+    - name: newAnnotations
+      expression: object.spec.template.metadata.?annotations.orValue({})
+    - name: oldAnnotations
+      expression: oldObject.spec.template.metadata.?annotations.orValue({})
+  validations:
+    - expression: >-
+        object.spec.replicas == oldObject.spec.replicas &&
+        object.spec.selector == oldObject.spec.selector &&
+        object.spec.template.spec == oldObject.spec.template.spec &&
+        object.spec.template.metadata.?labels.orValue({}) == oldObject.spec.template.metadata.?labels.orValue({})
+      message: verb-restart may change only the pod template's restartedAt annotation.
+    - expression: >-
+        variables.newAnnotations.all(k, k == 'kubectl.kubernetes.io/restartedAt' ||
+          (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+        variables.oldAnnotations.all(k, k == 'kubectl.kubernetes.io/restartedAt' || k in variables.newAnnotations)
+      message: verb-restart may change only the pod template's restartedAt annotation.
+    - expression: >-
+        variables.newAnnotations[?'kubectl.kubernetes.io/restartedAt'].orValue('') != '' &&
+        variables.newAnnotations[?'kubectl.kubernetes.io/restartedAt'].orValue('') !=
+          variables.oldAnnotations[?'kubectl.kubernetes.io/restartedAt'].orValue('')
+      message: verb-restart must set a new restartedAt.
+    - expression: >-
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+        object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({}) &&
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: verb-restart may not change a Deployment's labels, annotations, finalizers or owners.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: verb-restart-only-rolls-pods
+spec:
+  policyName: verb-restart-only-rolls-pods
+  validationActions: [Deny]

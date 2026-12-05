@@ -1,0 +1,17 @@
+# Breaks pods-inside-quota: the route template has lost the podSpecPatch that
+# drops Argo's init and wait containers to 10m CPU, so every route pod asks
+# the executor's 100m each and the quota's pods no longer fit the nodes.
+resources:
+  - ../../samples/pull-lane
+patches:
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: pull-lane-router
+    patch: |-
+      - op: test
+        path: /spec/templates/0/name
+        value: route
+      - op: remove
+        path: /spec/templates/0/podSpecPatch

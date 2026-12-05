@@ -1,0 +1,23 @@
+# The weekly Performance Review's pod (performance.yaml) may reach
+# Prometheus (monitoring namespace) to read it; netpol-base lets it out to
+# GitHub, but not to the cluster's private addresses.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: performance-review-prometheus
+  namespace: $(CI_NAMESPACE)
+  annotations:
+    description: "Argo CI: the Performance Review may query Prometheus"
+spec:
+  endpointSelector:
+    matchLabels:
+      argo-ci/performance-review: "true"
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: prometheus
+      toPorts:
+        - ports:
+            - port: "9090"
+              protocol: TCP

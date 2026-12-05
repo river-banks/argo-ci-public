@@ -1,0 +1,8 @@
+# The fields that hold this component's $(SANDBOX_RUNTIME_CLASS):
+# run-sandbox's podSpecPatch and the guard's CEL and message. podSpecPatch
+# is also in components/vm-lane's; kustomize merges the two lists.
+varReference:
+  - kind: WorkflowTemplate
+    path: spec/templates/podSpecPatch
+  - kind: ValidatingAdmissionPolicy
+    path: spec/validations/expression

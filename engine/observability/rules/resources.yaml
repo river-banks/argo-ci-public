@@ -1,0 +1,69 @@
+# Per-Check resource use (spec #356, #367): what the kubelet's cAdvisor serves
+# for a Check's pods, joined to the Check through the pod labels argo-ci/repo,
+# argo-ci/check and argo-ci/lane (kube-state-metrics' kube_pod_labels, which
+# exports a pod label only once its --metric-labels-allowlist names it). A
+# pod without the labels is left out. The Engine labels each Check pod
+# (run-plain, run-sandbox, run-vm); the repo label has "/" as "_" (a label
+# value cannot hold "/"; an owner cannot hold "_"), put back here.
+#
+# Checks that run on a pull-agent host (pull-host-1) have no cluster pods to join, so
+# the host's Agent reports them itself (spec #788): ci_job_memory_peak_bytes
+# {repo,check,lane}, read from the finished job's own cgroup and pushed by the
+# host's Shipper with the rest of its metrics (metrics/hosts.txt). The last rule
+# renames it to argo_ci_check_memory_peak_bytes, so the Resources dashboard and the
+# Performance Review read both routes unchanged. Its lane is the host's own ("pull-host-1-sandbox",
+# "pull-host-1-vm"), never a cluster lane, so no series is counted twice. Which lanes
+# are a host's is the Overlay's pull-host-lanes, a regex (default: any lane ending
+# -sandbox or -vm, never the cluster's bare plain, sandbox or vm). Pushed series
+# carry no namespace, so it is set to the Install's. Its repo is already
+# "owner/name". The host's ci_job_cpu_throttled_seconds is NOT renamed: it is a
+# whole-job total, and the Performance Review integrates the in-cluster rate
+# (sum_over_time * 60), which would count one finished job once a minute.
+# Tests: resources.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-resources
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: resources
+spec:
+  groups:
+    - name: argo-ci-resources
+      # A minute apart, so the Performance Review turns the throttling rate into
+      # seconds with sum_over_time * 60 (performance/queries.json).
+      interval: 1m
+      rules:
+        # Seconds of CPU throttling per second, over 5 minutes, summed over
+        # the Check's pods.
+        - record: argo_ci_check_cpu_throttled_seconds
+          expr: >-
+            sum by (namespace, repo, check, lane) (label_replace(label_replace(label_replace(
+              sum by (namespace, label_argo_ci_repo, label_argo_ci_check, label_argo_ci_lane) (
+                sum by (namespace, pod) (rate(container_cpu_cfs_throttled_seconds_total{namespace="$(CI_NAMESPACE)",container!=""}[5m]))
+                * on (namespace, pod) group_left (label_argo_ci_repo, label_argo_ci_check, label_argo_ci_lane)
+                max by (namespace, pod, label_argo_ci_repo, label_argo_ci_check, label_argo_ci_lane) (kube_pod_labels{namespace="$(CI_NAMESPACE)",label_argo_ci_check!=""})
+              ),
+              "repo", "$1/$2", "label_argo_ci_repo", "([^_]+)_(.*)"),
+              "check", "$1", "label_argo_ci_check", "(.*)"),
+              "lane", "$1", "label_argo_ci_lane", "(.*)"))
+        # The most memory any container of the Check's pods held over 5 minutes
+        # (working set), the highest across the Check's pods.
+        - record: argo_ci_check_memory_peak_bytes
+          expr: >-
+            max by (namespace, repo, check, lane) (label_replace(label_replace(label_replace(
+              max by (namespace, label_argo_ci_repo, label_argo_ci_check, label_argo_ci_lane) (
+                max by (namespace, pod) (max_over_time(container_memory_working_set_bytes{namespace="$(CI_NAMESPACE)",container!=""}[5m]))
+                * on (namespace, pod) group_left (label_argo_ci_repo, label_argo_ci_check, label_argo_ci_lane)
+                max by (namespace, pod, label_argo_ci_repo, label_argo_ci_check, label_argo_ci_lane) (kube_pod_labels{namespace="$(CI_NAMESPACE)",label_argo_ci_check!=""})
+              ),
+              "repo", "$1/$2", "label_argo_ci_repo", "([^_]+)_(.*)"),
+              "check", "$1", "label_argo_ci_check", "(.*)"),
+              "lane", "$1", "label_argo_ci_lane", "(.*)"))
+        # The host-run Checks' memory peak (spec #788), under the same name. The last finished job per repo, Check and lane.
+        - record: argo_ci_check_memory_peak_bytes
+          expr: >-
+            max by (namespace, repo, check, lane) (label_replace(
+              ci_job_memory_peak_bytes{lane=~"$(PULL_HOST_LANES)"},
+              "namespace", "$(CI_NAMESPACE)", "", ""))

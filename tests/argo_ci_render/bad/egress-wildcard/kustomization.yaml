@@ -1,0 +1,15 @@
+# Breaks egress: the allowlist lets a VM pod reach every name.
+resources:
+  - ../../../../engine
+  - allowlist.yaml
+components:
+  - ../../../../engine/components/vm-lane
+  - ../../../../engine/components/cilium
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-runtime-class: microvm

@@ -1,0 +1,20 @@
+# Cilium's network policies for the Install. For a cluster that runs
+# Cilium; without it, the namespace has whatever network policy the cluster
+# gives it.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  # The Install's namespace: CI pods reach DNS, the API server and outbound
+  # HTTPS only, and only Prometheus may connect in, to scrape ci-watch.
+  # Sandbox and VM pods, which run a PR's code, are left out of it; a
+  # publishing vm check's pods may also reach its own throwaway registry.
+  - netpol.yaml
+  # Sandbox and VM pods reach DNS, the API server and the Overlay's
+  # allowlist only.
+  - sandbox-egress.yaml
+  # Prometheus may scrape the Argo Workflows controller (#202).
+  - controller-scrape.yaml
+  # The Performance Review may query Prometheus (#371).
+  - performance-egress.yaml
+configurations:
+  - kustomizeconfig.yaml

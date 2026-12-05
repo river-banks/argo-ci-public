@@ -1,0 +1,50 @@
+# promtool tests for backlog.yaml's weekly-cron cases of ArgoCICronNotRunning,
+# against the Engine's own render (namespace argo-ci). The render test's
+# alerts rule runs every <group>*.test.yaml for a group. These live apart
+# from backlog.test.yaml for the evaluation interval alone: each spans 9 to
+# 16 days, and promtool evaluates every rule in backlog.yaml once per
+# evaluation_interval, so at 1 minute these two took 111 of the render
+# test's 387 seconds (29 Nov 2026). 10 minutes still runs the alert's
+# `for: 5m` (pending at one evaluation, firing at the next), and every
+# eval_time below is a whole number of 10 minutes.
+rule_files: [backlog.yaml]
+evaluation_interval: 10m
+tests:
+  # 24 Nov 2026: the weekly ci-estate (Sundays 07:00) fired all week with a
+  # flat 30 minutes. Started at 0 and 7 days later; quiet 2 days after.
+  - name: a weekly cron is not judged by 30 minutes
+    interval: 1h
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-estate"}'
+        values: '3600x167 608400x60'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-estate"}'
+        values: '0x230'
+    alert_rule_test:
+      - eval_time: 216h
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+  # Codex on #935: with a 7-day window a weekly cron that missed a run had
+  # no start left in view when it was due, so it never fired. Starts at 1h
+  # and 169h (the first jump from 0 is not a gap), then misses 337h: due 8
+  # days after its last start (361h), still firing past the 9-day window.
+  # Samples every 2 minutes: promtool allows 10,000 samples per query, and
+  # 9 days of 1-minute samples is 12,960.
+  - name: a weekly cron that misses a run fires after 8 days
+    interval: 2m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-estate"}'
+        values: '0x29 3600x5039 608400x7000'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-estate"}'
+        values: '0x12100'
+    alert_rule_test:
+      - eval_time: 360h
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+      - eval_time: 362h
+        alertname: ArgoCICronNotRunning
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-estate}
+      - eval_time: 395h
+        alertname: ArgoCICronNotRunning
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-estate}

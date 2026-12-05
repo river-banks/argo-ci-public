@@ -1,0 +1,10 @@
+# Phase times of a Check's pod in the VM, Sandbox and Plain Lanes (#402, #665), declared
+# on run-vm and run-sandbox (repo-ci-vm.yaml) and run-plain (repo-ci.yaml), which the Workflows controller
+# serves with its argo_workflows_ prefix. The phase label comes from a fixed
+# list (VM: scheduled, vm, download, docker, check; Sandbox: startup, check; Plain: scheduled, ready, check),
+# so the outcome-labels rule allows it on this metric alone.
+# The pull lane router (pull-host-1) adds claim and check on its own lane, vm (the
+# Agent's VM boot, #836), and download and pull (the Agent's own times, #834).
+# The Sandbox Lane splits startup into download (the source) and pull (the
+# check's image and the Services' start) too (#834).
+argo_workflows_ci_phase_seconds

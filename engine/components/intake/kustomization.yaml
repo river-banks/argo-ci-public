@@ -1,0 +1,54 @@
+# The Intake: where remote pull-agent hosts push their metrics and logs
+# (docs/intake.md, ADR 0015). An Overlay turns it on by listing this folder
+# under `components:` and setting these values in argo-ci-overlay. The build
+# stops without any of them:
+#   intake-namespace: the namespace the Intake runs in. Its own, not the
+#     Install's, so the Install's network policies and quota don't reach it.
+#   intake-host: the name remote hosts push to, with no scheme or path.
+#   intake-gateway, intake-gateway-namespace: the Gateway API Gateway whose
+#     route carries that name.
+#   intake-metrics-url: the metrics store's remote-write receiver, e.g.
+#     http://<prometheus>.<ns>.svc:9090/api/v1/write
+#   intake-logs-url: the log store's push API, e.g.
+#     http://<loki>.<ns>.svc:3100/loki/api/v1/push
+#   intake-token-secret: the Secret, in intake-namespace, whose key push.map
+#     holds the push token's line for nginx: "Bearer <token>" 1;
+#     The Install makes it as it likes (a sync from a secret store, say), so the token
+#     is never in git. While it is missing every push is refused.
+# It brings, together: a push-only nginx (nginx.conf) that forwards two
+# POST paths to those two stores and refuses everything else, the Service,
+# a route for the two paths only, and a ServiceAccount that can do nothing.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - intake.yaml
+configurations:
+  - kustomizeconfig.yaml
+vars:
+  - name: INTAKE_NAMESPACE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.intake-namespace}
+  - name: INTAKE_HOST
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.intake-host}
+  - name: INTAKE_GATEWAY
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.intake-gateway}
+  - name: INTAKE_GATEWAY_NAMESPACE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.intake-gateway-namespace}
+  - name: INTAKE_METRICS_URL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.intake-metrics-url}
+  - name: INTAKE_LOGS_URL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.intake-logs-url}
+  - name: INTAKE_TOKEN_SECRET
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.intake-token-secret}
+configMapGenerator:
+  # nginx.conf. The name gets a hash of the file, so a change restarts the pod.
+  - name: ci-intake-nginx
+    namespace: $(INTAKE_NAMESPACE)
+    files:
+      - nginx.conf

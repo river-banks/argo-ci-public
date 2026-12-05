@@ -1,0 +1,24 @@
+# Breaks egress: any pod in the namespace may connect into Sandbox pods.
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/vm-lane
+  - ../../../../engine/components/cilium
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-runtime-class: microvm
+  - target:
+      group: cilium.io
+      kind: CiliumNetworkPolicy
+      name: sandbox-egress
+    patch: |-
+      - op: replace
+        path: /specs/0/ingress/0
+        value:
+          fromEndpoints:
+            - {}

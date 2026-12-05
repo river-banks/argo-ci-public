@@ -1,0 +1,15 @@
+# One more of the Engine's fields that holds a $(VAR), beside
+# ../kustomizeconfig.yaml: run-vm's args, which carry the Overlay's
+# vm-prepare, and its sidecars' args, which carry vm-registry-mirror. Each optional component lists the fields only it fills in its
+# own kustomizeconfig.yaml, so those are expanded only when it is on.
+#
+# kustomize can't pick a template by name here, so this reaches the
+# container and sidecar args of every WorkflowTemplate, not just run-vm's. Expansion
+# replaces $(NAME) for the vars kustomize knows and turns $$ into $: in
+# those args, write $$$$ for a shell's $$ (and $(( )) for arithmetic is
+# fine). Today run-vm's are the only args with either (its sidecar's `--registry-mirror`).
+varReference:
+  - kind: WorkflowTemplate
+    path: spec/templates/container/args
+  - kind: WorkflowTemplate
+    path: spec/templates/sidecars/args

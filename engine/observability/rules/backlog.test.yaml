@@ -1,0 +1,641 @@
+# promtool tests for backlog.yaml's alerts, against the Engine's own render
+# (namespace argo-ci). The render test's alerts rule runs them. Each alert
+# has a case where it fires and one where it stays quiet.
+rule_files: [backlog.yaml]
+evaluation_interval: 1m
+tests:
+  # ArgoCINothingRunning: runs waiting, none running with a pod, 45 minutes.
+  - name: nothing running while runs wait
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Pending"}'
+        values: '3x60'
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Running"}'
+        values: '2x60'
+      - series: 'argo_ci_idle_runs{namespace="argo-ci"}'
+        values: '2x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCINothingRunning
+        exp_alerts:
+          - exp_labels: {severity: critical, component: argo-ci, namespace: argo-ci}
+  - name: a run with a pod is running
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Pending"}'
+        values: '3x60'
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Running"}'
+        values: '2x60'
+      - series: 'argo_ci_idle_runs{namespace="argo-ci"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCINothingRunning
+        exp_alerts: []
+  # ArgoCIQueueBacklog: more than 15 Runs (not VM Runs) waiting for 30 minutes.
+  - name: backlog of runs waiting for a slot
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Pending"}'
+        values: '20x40'
+      - series: 'argo_ci_vm_runs{namespace="argo-ci",phase="Pending"}'
+        values: '2x40'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: ArgoCIQueueBacklog
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, phase: Pending}
+  - name: backlog mostly vm runs, which wait for a VM
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Pending"}'
+        values: '20x40'
+      - series: 'argo_ci_vm_runs{namespace="argo-ci",phase="Pending"}'
+        values: '10x40'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: ArgoCIQueueBacklog
+        exp_alerts: []
+  # ArgoCIQueueStale and ArgoCIVMQueueStale: the Wait passes 4 hours and 1 hour.
+  - name: waits past their limits
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_oldest_pending_seconds{namespace="argo-ci"}'
+        values: '15000x20'
+      - series: 'argo_ci_oldest_vm_pending_seconds{namespace="argo-ci"}'
+        values: '3700x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIQueueStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+      - eval_time: 15m
+        alertname: ArgoCIVMQueueStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+  - name: waits within their limits
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_oldest_pending_seconds{namespace="argo-ci"}'
+        values: '7200x20'
+      - series: 'argo_ci_oldest_vm_pending_seconds{namespace="argo-ci"}'
+        values: '3500x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIQueueStale
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: ArgoCIVMQueueStale
+        exp_alerts: []
+  # ArgoCIVMHolderStuck: a vm run waits 30+ minutes while the holder has made
+  # no progress for 20+ (29 Nov 2026 replayed: one hung VM held the only slot).
+  - name: a vm run waits behind a holder with no progress
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_oldest_vm_pending_seconds{namespace="argo-ci"}'
+        values: '1800+60x10'
+      - series: 'argo_ci_vm_holder_quiet_seconds{namespace="argo-ci"}'
+        values: '1500+60x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArgoCIVMHolderStuck
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+  - name: a vm run waits behind a busy holder
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_oldest_vm_pending_seconds{namespace="argo-ci"}'
+        values: '2400x10'
+      - series: 'argo_ci_vm_holder_quiet_seconds{namespace="argo-ci"}'
+        values: '120x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArgoCIVMHolderStuck
+        exp_alerts: []
+  - name: a holder with no progress and nobody waiting long
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_oldest_vm_pending_seconds{namespace="argo-ci"}'
+        values: '600x10'
+      - series: 'argo_ci_vm_holder_quiet_seconds{namespace="argo-ci"}'
+        values: '1500x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArgoCIVMHolderStuck
+        exp_alerts: []
+  # ArgoCILockWaitLong: a run has waited 30+ minutes for route, repo-ci or the
+  # pod quota. One alert per lock; its summary names the run and the holder.
+  - name: a run waits half an hour for the route lock
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_lock_wait_seconds{namespace="argo-ci",lock="route",run="ci-other-209-vm",holder="ci-busy-576419c68d83-vm"}'
+        values: '1500+60x10'
+      - series: 'argo_ci_lock_wait_seconds{namespace="argo-ci",lock="repo-ci",run="",holder=""}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArgoCILockWaitLong
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ArgoCILockWaitLong
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, lock: route}
+  - name: a run waits half an hour for the pod quota
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_lock_wait_seconds{namespace="argo-ci",lock="quota",run="ci-other-213",holder="ci-busy-576419c68d83-vm"}'
+        values: '1900x10'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArgoCILockWaitLong
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, lock: quota}
+  # Backup review on #32: two runs near the same share swap the holder from
+  # one scrape to the next (each series goes stale when the other shows);
+  # the alert must still fire, once.
+  - name: the holder changes every scrape while a run waits
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_lock_wait_seconds{namespace="argo-ci",lock="route",run="ci-other-209-vm",holder="ci-a-vm"}'
+        values: '1700 stale 1820 stale 1940 stale 2060 stale 2180 stale'
+      - series: 'argo_ci_lock_wait_seconds{namespace="argo-ci",lock="route",run="ci-other-209-vm",holder="ci-b-vm"}'
+        values: 'stale 1760 stale 1880 stale 2000 stale 2120 stale 2240'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ArgoCILockWaitLong
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, lock: route}
+  - name: waits under half an hour, and a long wait for a VM
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_lock_wait_seconds{namespace="argo-ci",lock="route",run="ci-a-vm",holder="ci-b-vm"}'
+        values: '1700x10'
+      - series: 'argo_ci_lock_wait_seconds{namespace="argo-ci",lock="repo-ci",run="ci-c",holder="ci-d"}'
+        values: '1200x10'
+      # The VM has ArgoCIVMQueueStale and ArgoCIVMHolderStuck of its own.
+      - series: 'argo_ci_lock_wait_seconds{namespace="argo-ci",lock="vm",run="ci-e-vm",holder="ci-f-vm"}'
+        values: '7200x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArgoCILockWaitLong
+        exp_alerts: []
+  # ArgoCISlotIdle (an hour with no pod) and ArgoCIRunLong (over 3 hours), and ArgoCIPodUnplaced.
+  - name: a slot idle and a run held too long
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_longest_idle_seconds{namespace="argo-ci"}'
+        values: '4000x10'
+      - series: 'argo_ci_longest_held_seconds{namespace="argo-ci"}'
+        values: '11000x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArgoCISlotIdle
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+      - eval_time: 6m
+        alertname: ArgoCIRunLong
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+  - name: slots busy and runs short
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_longest_idle_seconds{namespace="argo-ci"}'
+        values: '60x10'
+      - series: 'argo_ci_longest_held_seconds{namespace="argo-ci"}'
+        values: '1800x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArgoCISlotIdle
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ArgoCIRunLong
+        exp_alerts: []
+  # ArgoCIPodUnplaced: a lock held by a run whose pod has no node for 40 minutes.
+  - name: a pod holds a lock without a node
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_longest_unplaced_seconds{namespace="argo-ci"}'
+        values: '3000x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArgoCIPodUnplaced
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+  - name: a pod waits for a node briefly
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_longest_unplaced_seconds{namespace="argo-ci"}'
+        values: '600x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArgoCIPodUnplaced
+        exp_alerts: []
+  # ArgoCICronFailing: two failures in 30 minutes; the poller (every minute)
+  # two in 15.
+  - name: the poller fails twice
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="github-poller"}'
+        values: '0x10 1x5 2x5 3x10'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCICronFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: github-poller}
+  - name: the poller fails once
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="github-poller"}'
+        values: '0x10 1x20'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCICronFailing
+        exp_alerts: []
+  - name: the poller fails twice, 20 minutes apart
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="github-poller"}'
+        values: '0x10 1x20 2x10'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: ArgoCICronFailing
+        exp_alerts: []
+  - name: the janitor fails twice, 20 minutes apart
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_failed_total{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0x10 1x20 2x10'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: ArgoCICronFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-janitor}
+  # ArgoCICronNotRunning: no start for 3 of its usual gaps (at least 30
+  # minutes), not suspended. The poller here starts every 2 minutes (one overran
+  # each time), then stops.
+  - name: the poller stops being scheduled
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="github-poller",pod="ci-watch-a"}'
+        values: '60 60 180 180 300 300 420 420 540 540 660 660 780 780 900 900 1020 1020 1140 1140 1260 1260 1380 1380 1500 1500 1620 1620 1740 1740 1800x60'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="github-poller",pod="ci-watch-a"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: ArgoCICronNotRunning
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: github-poller}
+  - name: the poller is suspended, which has its own alert
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '60 60 180 180 300 300 420 420 540 540 660 660 780 780 900 900 1020 1020 1140 1140 1260 1260 1380 1380 1500 1500 1620 1620 1740 1740 1800x60'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="github-poller"}'
+        values: '0x29 1x60'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+  # Codex on #935: a new cron's series sits at 0 until its first start; that
+  # jump must not count as a gap. Zero for 5 hours, then every 10 minutes
+  # from 310m to 350m, then nothing: due 3 gaps (30 minutes) after 350m.
+  - name: a new cron that runs every 10 minutes then stops fires after 30 minutes
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-new"}'
+        values: '0x309 18600x9 19200x9 19800x9 20400x9 21000x100'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-new"}'
+        values: '0x460'
+    alert_rule_test:
+      - eval_time: 375m
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+      - eval_time: 395m
+        alertname: ArgoCICronNotRunning
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-new}
+  - name: a cron that never started has no gap and stays quiet
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="research-feed"}'
+        values: '0x90'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="research-feed"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+  # A new ci-watch pod is a new series; the gap still comes from both.
+  - name: the janitor stops after ci-watch moved to a new pod
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-janitor",pod="ci-watch-a"}'
+        values: '0x9 600x10 1200x10 1800x10 2400x10 _x120'
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-janitor",pod="ci-watch-b"}'
+        values: '_x50 3000x10 3600x120'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-janitor",pod="ci-watch-b"}'
+        values: '0x180'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: ArgoCICronNotRunning
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-janitor}
+  # Codex on argo-ci#14: a start that falls between two ci-watch pods is a
+  # change in neither pod's series, so counting per pod saw no start and
+  # the gap was clamped to 8 days. Hourly cron: pod a sees the 1h start,
+  # pod b (from 2h) the 2h start, then no more starts. Due at 5h.
+  - name: an hourly cron stops after a start that fell between two ci-watch pods
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-hourly",pod="ci-watch-a"}'
+        values: '_x60 3600x59'
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-hourly",pod="ci-watch-b"}'
+        values: '_x120 7200x240'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-hourly",pod="ci-watch-b"}'
+        values: '0x360'
+    alert_rule_test:
+      - eval_time: 290m
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+      - eval_time: 315m
+        alertname: ArgoCICronNotRunning
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-hourly}
+  - name: the weekly performance review is not scheduled for 40 minutes, which is normal
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '0x60'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-performance-review"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+  - name: the hourly canary is not scheduled for 40 minutes, which is normal
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_scheduled_timestamp_seconds{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x60'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-canary"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCICronNotRunning
+        exp_alerts: []
+  # ArgoCICronSuspended: suspended for 2 hours.
+  - name: the janitor suspended for 2 hours
+    interval: 5m
+    input_series:
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="ci-janitor"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 130m
+        alertname: ArgoCICronSuspended
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-janitor}
+      - eval_time: 60m
+        alertname: ArgoCICronSuspended
+        exp_alerts: []
+  # ArgoCIJobOOMKilled: a CronWorkflow's pod killed for memory; CI runs ("") don't count.
+  - name: the janitor runs out of memory
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_oomkilled_pods{namespace="argo-ci",cron="ci-janitor"}'
+        values: '1x5'
+      - series: 'argo_ci_oomkilled_pods{namespace="argo-ci",cron=""}'
+        values: '3x5'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ArgoCIJobOOMKilled
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, cron: ci-janitor}
+  - name: only a CI run runs out of memory
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_oomkilled_pods{namespace="argo-ci",cron=""}'
+        values: '3x5'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ArgoCIJobOOMKilled
+        exp_alerts: []
+  # ArgoCIQuotaNearlyFull: over 90% of a quota for 15 minutes.
+  - name: pod quota nearly full
+    interval: 1m
+    input_series:
+      - series: 'kube_resourcequota{namespace="argo-ci",resource="pods",type="used"}'
+        values: '19x20'
+      - series: 'kube_resourcequota{namespace="argo-ci",resource="pods",type="hard"}'
+        values: '20x20'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: ArgoCIQuotaNearlyFull
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, resource: pods}
+  - name: pod quota half used
+    interval: 1m
+    input_series:
+      - series: 'kube_resourcequota{namespace="argo-ci",resource="pods",type="used"}'
+        values: '10x20'
+      - series: 'kube_resourcequota{namespace="argo-ci",resource="pods",type="hard"}'
+        values: '20x20'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: ArgoCIQuotaNearlyFull
+        exp_alerts: []
+  # ArgoCIWatchDown: ci-watch silent or stale for over 10 minutes.
+  - name: ci-watch gone
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Pending"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIWatchDown
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+  - name: ci-watch fresh
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIWatchDown
+        exp_alerts: []
+
+  # ArgoCIPRStatusStale: ci-pr-status silent or stale for over 30 minutes.
+  - name: ci-pr-status gone
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Pending"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: ArgoCIPRStatusStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+  - name: ci-pr-status fresh
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_pr_status_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: ArgoCIPRStatusStale
+        exp_alerts: []
+
+  - name: ci-pr-status can't read a repo
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_pr_status_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x60'
+      - series: 'argo_ci_pr_status_repo_ok{namespace="argo-ci",repo="o/r"}'
+        values: '0x60'
+      - series: 'argo_ci_pr_status_repo_ok{namespace="argo-ci",repo="o/s"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: ArgoCIPRStatusStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci}
+
+  # ArgoCIReconcilerStale: no good sweep for over 3 minutes, while the
+  # Deployment is meant to run (replicas above 0).
+  - name: reconciler gone
+    interval: 1m
+    input_series:
+      - series: 'kube_deployment_spec_replicas{namespace="argo-ci",deployment="ci-reconciler"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArgoCIReconcilerStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+  - name: reconciler sweeping
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x20'
+      - series: 'kube_deployment_spec_replicas{namespace="argo-ci",deployment="ci-reconciler"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIReconcilerStale
+        exp_alerts: []
+  - name: reconciler held at zero replicas
+    interval: 1m
+    input_series:
+      - series: 'kube_deployment_spec_replicas{namespace="argo-ci",deployment="ci-reconciler"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIReconcilerStale
+        exp_alerts: []
+  - name: reconciler sweeps failing
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x5 300x20'
+      - series: 'kube_deployment_spec_replicas{namespace="argo-ci",deployment="ci-reconciler"}'
+        values: '1x25'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArgoCIReconcilerStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci}
+
+  # ArgoCIHeadroomLow: a node that runs the Install's pods has less than 300m
+  # (the Overlay's headroom-threshold; the render fills 300) of CPU left to
+  # request, for 30 minutes (headroom-duration). Allocatable 4 cores.
+  - name: headroom low on a node that runs CI pods
+    interval: 1m
+    input_series:
+      - series: 'kube_node_status_allocatable{node="wk-3",resource="cpu"}'
+        values: '4x60'
+      - series: 'kube_pod_info{namespace="argo-ci",pod="ci-x-1",node="wk-3"}'
+        values: '1x60'
+      - series: 'kube_pod_container_resource_requests{namespace="argo-ci",pod="ci-x-1",node="wk-3",resource="cpu"}'
+        values: '3.5x60'
+      - series: 'kube_pod_status_phase{namespace="argo-ci",pod="ci-x-1",phase="Running"}'
+        values: '1x60'
+      - series: 'kube_pod_container_resource_requests{namespace="other",pod="db-1",node="wk-3",resource="cpu"}'
+        values: '0.3x60'
+      - series: 'kube_pod_status_phase{namespace="other",pod="db-1",phase="Running"}'
+        values: '1x60'
+    alert_rule_test:
+      # 200m left from the start: pending for the 30 minutes, then firing.
+      - eval_time: 20m
+        alertname: ArgoCIHeadroomLow
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: ArgoCIHeadroomLow
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, node: wk-3}
+  - name: enough headroom does not fire
+    interval: 1m
+    input_series:
+      - series: 'kube_node_status_allocatable{node="wk-3",resource="cpu"}'
+        values: '4x60'
+      - series: 'kube_pod_info{namespace="argo-ci",pod="ci-x-1",node="wk-3"}'
+        values: '1x60'
+      - series: 'kube_pod_container_resource_requests{namespace="argo-ci",pod="ci-x-1",node="wk-3",resource="cpu"}'
+        values: '3.6x60'
+      - series: 'kube_pod_status_phase{namespace="argo-ci",pod="ci-x-1",phase="Running"}'
+        values: '1x60'
+    alert_rule_test:
+      # 400m left, above the 300m threshold.
+      - eval_time: 50m
+        alertname: ArgoCIHeadroomLow
+        exp_alerts: []
+  - name: headroom low for less than the duration does not fire
+    interval: 1m
+    input_series:
+      - series: 'kube_node_status_allocatable{node="wk-3",resource="cpu"}'
+        values: '4x60'
+      - series: 'kube_pod_info{namespace="argo-ci",pod="ci-x-1",node="wk-3"}'
+        values: '1x60'
+      - series: 'kube_pod_container_resource_requests{namespace="argo-ci",pod="ci-x-1",node="wk-3",resource="cpu"}'
+        values: '3.5x20 2x40'
+      - series: 'kube_pod_status_phase{namespace="argo-ci",pod="ci-x-1",phase="Running"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: ArgoCIHeadroomLow
+        exp_alerts: []
+  - name: a full node that runs none of the Install's pods does not fire
+    interval: 1m
+    input_series:
+      - series: 'kube_node_status_allocatable{node="wk-1",resource="cpu"}'
+        values: '4x60'
+      - series: 'kube_pod_info{namespace="other",pod="db-1",node="wk-1"}'
+        values: '1x60'
+      - series: 'kube_pod_container_resource_requests{namespace="other",pod="db-1",node="wk-1",resource="cpu"}'
+        values: '3.9x60'
+      - series: 'kube_pod_status_phase{namespace="other",pod="db-1",phase="Running"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCIHeadroomLow
+        exp_alerts: []
+  - name: requests of finished pods do not count
+    interval: 1m
+    input_series:
+      - series: 'kube_node_status_allocatable{node="wk-3",resource="cpu"}'
+        values: '4x60'
+      - series: 'kube_pod_info{namespace="argo-ci",pod="ci-x-1",node="wk-3"}'
+        values: '1x60'
+      - series: 'kube_pod_container_resource_requests{namespace="argo-ci",pod="ci-x-1",node="wk-3",resource="cpu"}'
+        values: '3.9x60'
+      - series: 'kube_pod_status_phase{namespace="argo-ci",pod="ci-x-1",phase="Succeeded"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgoCIHeadroomLow
+        exp_alerts: []

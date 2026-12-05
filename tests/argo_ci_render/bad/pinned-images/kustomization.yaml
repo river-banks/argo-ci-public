@@ -1,0 +1,6 @@
+# Breaks pinned-images: newTag replaces the tag and drops the digest.
+resources:
+  - ../../../../engine
+images:
+  - name: docker.io/library/alpine
+    newTag: "3.22"

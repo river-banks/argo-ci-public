@@ -1,0 +1,5 @@
+# The Canary's CronWorkflow takes its schedule from the Overlay
+# (canary-schedule); kustomize does not fill a $(VAR) there by itself.
+varReference:
+  - kind: CronWorkflow
+    path: spec/schedules

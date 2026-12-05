@@ -1,0 +1,18 @@
+# Another Install, another org: the Canary component with its three values.
+# It names a repo and branch of its own and an off-the-hour schedule.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/canary
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        canary-repo: octo-org/octo-config
+        canary-branch: trunk
+        canary-schedule: "41 * * * *"

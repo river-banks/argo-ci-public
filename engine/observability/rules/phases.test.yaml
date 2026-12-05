@@ -1,0 +1,31 @@
+# promtool tests for phases.yaml's recording rules, against the Engine's own
+# render (namespace argo-ci). The render test's alerts rule runs them.
+rule_files: [phases.yaml]
+evaluation_interval: 1m
+tests:
+  - name: the proposal is 1.5 times the check phase's p95, from 10 or more attempts
+    interval: 1h
+    input_series:
+      # lint's check phase: 24 attempts in a day, all between 60 and 120 seconds.
+      - series: 'argo_workflows_ci_phase_seconds_bucket{repo="octo-org/octo-repo",check="lint",lane="vm",phase="check",le="60"}'
+        values: '0x24'
+      - series: 'argo_workflows_ci_phase_seconds_bucket{repo="octo-org/octo-repo",check="lint",lane="vm",phase="check",le="120"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_phase_seconds_bucket{repo="octo-org/octo-repo",check="lint",lane="vm",phase="check",le="+Inf"}'
+        values: '0+1x24'
+      - series: 'argo_workflows_ci_phase_seconds_count{repo="octo-org/octo-repo",check="lint",lane="vm",phase="check"}'
+        values: '0+1x24'
+      # A Check with two attempts: too few for a proposal.
+      - series: 'argo_workflows_ci_phase_seconds_bucket{repo="octo-org/octo-repo",check="rare",lane="vm",phase="check",le="120"}'
+        values: '0 1 2x22'
+      - series: 'argo_workflows_ci_phase_seconds_bucket{repo="octo-org/octo-repo",check="rare",lane="vm",phase="check",le="+Inf"}'
+        values: '0 1 2x22'
+      - series: 'argo_workflows_ci_phase_seconds_count{repo="octo-org/octo-repo",check="rare",lane="vm",phase="check"}'
+        values: '0 1 2x22'
+    promql_expr_test:
+      # 60 + 0.95 * 60 = 117 seconds at the 95th percentile, times 1.5.
+      - expr: argo_ci_check_timeout_proposal_seconds
+        eval_time: 23h
+        exp_samples:
+          - labels: 'argo_ci_check_timeout_proposal_seconds{repo="octo-org/octo-repo",check="lint",lane="vm"}'
+            value: 175.5

@@ -1,0 +1,49 @@
+# Alerts on Outcomes of Checks (#204), from the Outcome metrics the CI
+# templates declare (repo-ci.yaml, repo-ci-vm.yaml), which the Workflows
+# controller serves. Tests: outcomes.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-outcomes
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: outcomes
+spec:
+  groups:
+    - name: argo-ci-outcomes
+      rules:
+        # A Check keeps failing on the default branch: its latest Outcome
+        # there failed, and it failed there at least twice in 24 hours.
+        # broke (CI itself) doesn't count. The failures are counted per
+        # series as the History dashboard does: a counter is born with its
+        # first Outcome, and a controller restart starts new series, so a
+        # series born in the window counts in full.
+        - alert: ArgoCIMainRed
+          expr: >-
+            argo_workflows_ci_latest_default_outcome{namespace="$(CI_NAMESPACE)"} == 1
+            and on (namespace, repo, check, lane)
+            (
+              sum by (namespace, repo, check, lane) (
+                (
+                  increase(argo_workflows_ci_outcomes_total{namespace="$(CI_NAMESPACE)",branch="default",result="failed"}[24h])
+                  and argo_workflows_ci_outcomes_total{namespace="$(CI_NAMESPACE)",branch="default",result="failed"} offset 24h
+                )
+                or
+                (
+                  max_over_time(argo_workflows_ci_outcomes_total{namespace="$(CI_NAMESPACE)",branch="default",result="failed"}[24h])
+                  unless argo_workflows_ci_outcomes_total{namespace="$(CI_NAMESPACE)",branch="default",result="failed"} offset 24h
+                )
+              ) >= 2
+            )
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            cause: "A change on the default branch broke the check, or the check or its environment is flaky; see the first failing run"
+            summary: "Argo CI: {{ $labels.check }} keeps failing on {{ $labels.repo }}'s default branch"
+            description: >-
+              Its latest default-branch run failed, and it failed there at least
+              twice in 24 hours. The Check's Status on the commit says why.
+            dashboard_url: "$(GRAFANA)/d/argo-ci-history?var-namespace={{ $labels.namespace }}&var-repo={{ $labels.repo | urlquery }}&var-check={{ $labels.check | urlquery }}"
+            runbook_url: "$(RUNBOOK)#argocimainred"

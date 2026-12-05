@@ -1,0 +1,29 @@
+# The Canary: once an hour, one small real Run of its own against the
+# Overlay's canary repo and branch (canary.yaml), so the whole path CI
+# depends on (the workflow controller, a cron start, a pod that schedules,
+# a volume, the GitHub App, a clone, a Check pod, a Status posted back) is
+# tried even when no pull request is open. It posts only the Status
+# `argo-ci/canary` on the branch's head commit, never `argo-ci/all`.
+# An Overlay turns it on by listing this folder under `components:` and
+# setting these values in argo-ci-overlay (the build stops without them):
+#   canary-repo: owner/name of the repo the Canary clones (a repo the CI
+#     App can read and write Statuses on).
+#   canary-branch: the branch whose head it clones and marks.
+#   canary-schedule: a cron line, for example "17 * * * *". Hourly: the
+#     alerts (observability/rules/canary.yaml) read it as one run an hour.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - canary.yaml
+configurations:
+  - kustomizeconfig.yaml
+vars:
+  - name: CANARY_REPO
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.canary-repo}
+  - name: CANARY_BRANCH
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.canary-branch}
+  - name: CANARY_SCHEDULE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.canary-schedule}

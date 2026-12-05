@@ -1,0 +1,296 @@
+# Every 3 minutes: read the comments of the Watched Repos from the last 2
+# hours, and for each one with a line that starts `/argo-ci <verb> ...`
+#
+#   /argo-ci stop-run <run>                      stop a CI run (ci-<repo>-<sha12>)
+#   /argo-ci restart <namespace>/<deployment>    roll an app the Overlay lists
+#   /argo-ci get <kind> <namespace> [<name>]     read pods, events, deployments,
+#                                                statefulsets, daemonsets,
+#                                                workflows or applications
+#   /argo-ci logs <namespace> <pod> [<container>] [<lines>]
+#   /argo-ci diff <release> [<sha>]              what a helm release would change
+#   /argo-ci apply <release> [<sha>]             helm upgrade it, after the owner's
+#                                                tap on the phone (tier 3)
+#
+# from anyone with write or admin permission on the repo
+# (looked up every time), start the verb's Workflow, named after the
+# comment: verb-c<comment id>. GitHub's comment ids are unique, so a comment
+# runs once, and a poll that dies half way is caught up by the next. The
+# comment gets an `eyes` reaction when the verb starts and, when it has
+# finished, a reply with the result and a `rocket` (or `confused`). The reply
+# carries a hidden marker so the comment is answered once. A comment older
+# than 2 hours is never run, so a stale ask can't wake up later.
+#
+# Only one run of a verb on a target at a time: a second ask waits for the
+# first. Anything an agent asks that the verb's service account or guard
+# refuses fails in Kubernetes, whatever this script allows (rbac.yaml,
+# admission.yaml). Nothing here is approval for a risky change: `apply` starts
+# only after this poller has checked the asker, and then its own pod waits for
+# the owner's tap on the phone (the tap service, ADR 0026); a comment, even
+# the owner's, is never the approval.
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ci-verbs
+  namespace: $(CI_NAMESPACE)
+spec:
+  schedules:
+    - "*/3 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  workflowSpec:
+    entrypoint: verbs
+    serviceAccountName: ci-verbs
+    activeDeadlineSeconds: 600
+    ttlStrategy:
+      secondsAfterSuccess: 600
+      secondsAfterCompletion: 86400
+    podGC:
+      strategy: OnWorkflowSuccess
+    arguments:
+      parameters:
+        # "true" logs what it would start and changes nothing.
+        - name: dry-run
+          value: "false"
+    volumes:
+      - name: github-app
+        secret:
+          secretName: ci-github-app
+          defaultMode: 0400
+      - name: ci-scripts
+        configMap:
+          name: ci-scripts
+      - name: ci-checks
+        configMap:
+          name: ci-checks
+      - name: verbs-config
+        configMap:
+          name: ci-verbs-config
+    podMetadata:
+      labels:
+        app.kubernetes.io/part-of: argo-ci
+    securityContext:
+      seccompProfile:
+        type: RuntimeDefault
+    templates:
+      - name: verbs
+        activeDeadlineSeconds: 240
+        retryStrategy:
+          limit: 1
+          retryPolicy: Always
+          backoff:
+            duration: 5s
+          affinity:
+            nodeAntiAffinity: {}
+        priorityClassName: $(CONTROL_PRIORITY_CLASS)
+        # Argo's init and wait helpers ask 10m CPU instead of the
+        # controller's 100m executor default, which Git can't reach
+        # (pods-inside-quota). The wait sidecar used about 1m CPU on
+        # 30 Nov 2026 (Prometheus, 5m rates), and these pods run every
+        # few minutes on a worker that needed CPU freed for the
+        # kubelet reserve (#1133). No wait container is deleted here:
+        # script templates have one.
+        podSpecPatch: '{"initContainers": [{"name": "init", "resources": {"requests": {"cpu": "10m", "memory": "64Mi"}}}], "containers": [{"name": "wait", "resources": {"requests": {"cpu": "10m", "memory": "64Mi"}}}]}'
+        script:
+          image: docker.io/library/alpine:3.22.4@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601
+          command: [sh]
+          env:
+            - name: DRY_RUN
+              value: "{{workflow.parameters.dry-run}}"
+          volumeMounts:
+            - name: github-app
+              mountPath: /github-app
+              readOnly: true
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+            - name: ci-checks
+              mountPath: /ci-checks
+              readOnly: true
+            - name: verbs-config
+              mountPath: /verbs-config
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          source: |
+            set -eu
+            apk add --no-cache -q curl jq openssl >/dev/null
+            . /ci-scripts/github.sh
+            sa=/var/run/secrets/kubernetes.io/serviceaccount
+            ns=$(cat "$sa/namespace")
+            url="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/$ns/workflows"
+            RUN_URL=$(ARGO_UI)/workflows/$(CI_NAMESPACE)
+            kube() { curl -fsS --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" "$@"; }
+
+            # parse LINE: sets verb and the template's arguments from a
+            # command line, or fails with the reason in $why. Every argument
+            # is checked against a fixed pattern, so nothing but a name or a
+            # number reaches a Workflow.
+            word='[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?'
+            parse() {
+              set -f
+              set -- $1
+              set +f
+              verb=$2; shift 2
+              args=""; target=""
+              case "$verb" in
+                stop-run)
+                  [ $# -eq 1 ] || { why="usage: /argo-ci stop-run <run>"; return 1; }
+                  printf '%s' "$1" | grep -Eq '^ci-[a-z0-9-]+-[0-9a-f]{12}(-vm)?$' \
+                    || { why="$1 is not a CI run name (ci-<repo>-<12 hex>)"; return 1; }
+                  args=$(jq -nc --arg a "$1" '[{name: "run", value: $a}]'); target="run-$1" ;;
+                restart)
+                  [ $# -eq 1 ] || { why="usage: /argo-ci restart <namespace>/<deployment>"; return 1; }
+                  grep -Fxq "$1" /verbs-config/restart-apps \
+                    || { why="$1 is not a restartable app"; return 1; }
+
+                  args=$(jq -nc --arg a "$1" '[{name: "app", value: $a}]'); target="app-$(printf '%s' "$1" | tr / -)" ;;
+                get)
+                  [ $# -ge 2 ] && [ $# -le 3 ] || { why="usage: /argo-ci get <kind> <namespace> [<name>]"; return 1; }
+                  printf '%s' "$1" | grep -Eq '^(pods|events|deployments|statefulsets|daemonsets|workflows|applications)$' \
+                    || { why="$1 is not a kind get can read"; return 1; }
+                  grep -Fxq "$2" /verbs-config/read-namespaces || { why="$2 may not be read"; return 1; }
+                  [ -z "${3:-}" ] || printf '%s' "$3" | grep -Eq "^$word\$" || { why="bad name"; return 1; }
+                  args=$(jq -nc --arg k "$1" --arg n "$2" --arg o "${3:-}" \
+                    '[{name: "kind", value: $k}, {name: "namespace", value: $n}, {name: "name", value: $o}]')
+                  target="" ;;
+                logs)
+                  [ $# -ge 2 ] && [ $# -le 4 ] || { why="usage: /argo-ci logs <namespace> <pod> [<container>] [<lines>]"; return 1; }
+                  grep -Fxq "$1" /verbs-config/read-namespaces || { why="$1 may not be read"; return 1; }
+                  printf '%s' "$2" | grep -Eq "^$word\$" || { why="bad pod name"; return 1; }
+                  c=""; n=100
+                  if [ $# -ge 3 ]; then
+                    if printf '%s' "$3" | grep -Eq '^[0-9]+$'; then n=$3
+                    else printf '%s' "$3" | grep -Eq '^[a-z0-9.-]{1,63}$' || { why="bad container name"; return 1; }; c=$3; fi
+                  fi
+                  [ $# -lt 4 ] || { printf '%s' "$4" | grep -Eq '^[0-9]+$' || { why="lines must be a number"; return 1; }; n=$4; }
+                  [ "$n" -ge 1 ] && [ "$n" -le 200 ] || { why="lines must be 1 to 200"; return 1; }
+                  args=$(jq -nc --arg ns "$1" --arg p "$2" --arg c "$c" --arg l "$n" \
+                    '[{name: "namespace", value: $ns}, {name: "pod", value: $p}, {name: "container", value: $c}, {name: "lines", value: $l}]')
+                  target="" ;;
+                diff|apply)
+                  [ $# -ge 1 ] && [ $# -le 2 ] || { why="usage: /argo-ci $verb <release> [<sha>]"; return 1; }
+                  printf '%s' "$1" | grep -Eq '^[a-z0-9-]{1,53}$' || { why="bad release name"; return 1; }
+                  awk -v r="$1" '$1 == r { f = 1 } END { exit !f }' /verbs-config/helm-releases \
+                    || { why="$1 is not a release helm may touch"; return 1; }
+                  [ -z "${2:-}" ] || printf '%s' "$2" | grep -Eq '^[0-9a-f]{40}$' || { why="the commit must be a full 40-character sha"; return 1; }
+                  args=$(jq -nc --arg r "$1" --arg f "${2:-}" '[{name: "release", value: $r}, {name: "ref", value: $f}]')
+                  target="helm-$1" ;;
+                *) why="unknown verb $verb"; return 1 ;;
+              esac
+            }
+
+            # reply REPO ISSUE CID TEXT: the reply, with the marker that
+            # says comment CID is answered.
+            reply() {
+              gh_api POST "/repos/$1/issues/$2/comments" "$(jq -nc --arg b "$(printf '%s\n\n<!-- argo-ci-verb:%s -->' "$4" "$3")" '{body: $b}')" >/dev/null
+            }
+            react() {
+              gh_api POST "/repos/$1/issues/comments/$2/reactions" "$(jq -nc --arg c "$3" '{content: $c}')" >/dev/null 2>&1 || true
+            }
+            # allowed REPO CID LOGIN ASSOC: the commenter has write or admin
+            # permission on the repo, looked up every time (a MEMBER or
+            # COLLABORATOR may only have Read or Triage, and these verbs
+            # touch the cluster). Bots never; each login once a poll (the
+            # answer is kept), at most 5 logins a poll.
+            allowed() {
+              case "$3" in *"[bot]"|"") return 1 ;; esac
+              case "$yes" in *" $3 "*) return 0 ;; esac
+              case "$no" in *" $3 "*) return 1 ;; esac
+              [ "$looked" -lt 5 ] || return 1
+              looked=$((looked + 1))
+              if gh_api GET "/repos/$1/collaborators/$3/permission" | jq -e '.permission | IN("admin", "write")' >/dev/null 2>&1; then
+                yes="$yes$3 "; return 0
+              fi
+              no="$no$3 "; return 1
+            }
+
+            found=0
+            repos=$(watched_repos) || found=$?
+            case "$found" in
+              0|2) ;;
+              *) echo "can't find the Watched Repos" >&2; exit 1 ;;
+            esac
+            since=$(date -u -d '@'"$(( $(date +%s) - 7200 ))" +%Y-%m-%dT%H:%M:%SZ)
+            for repo in $repos; do
+              TOKEN=$(installation_token "$repo") || { echo "skip $repo: no token" >&2; continue; }
+              me=$(ci_login)
+              [ -n "$me" ] || { echo "skip $repo: can't tell which account CI posts as" >&2; continue; }
+              yes=" "; no=" "; looked=0
+              # Up to 5 pages of 100, oldest first.
+              comments=""; page=1
+              while [ "$page" -le 5 ]; do
+                got=$(gh_api GET "/repos/$repo/issues/comments?since=$since&sort=created&direction=asc&per_page=100&page=$page" \
+                  | jq -c '.[]') || { comments="FAILED"; break; }
+                comments=$(printf '%s\n%s' "$comments" "$got")
+                [ "$(printf '%s\n' "$got" | grep -c .)" -ge 100 ] || break
+                page=$((page + 1))
+              done
+              [ "$comments" != FAILED ] || { echo "skip $repo: can't read its comments" >&2; continue; }
+              # Comment ids already answered.
+              done_ids=$(printf '%s\n' "$comments" | jq -r --arg me "$me" 'select(.user.login == $me) | .body | scan("<!-- argo-ci-verb:([0-9]+) -->") | .[0]' 2>/dev/null || true)
+              printf '%s\n' "$comments" | jq -c --arg me "$me" --arg since "$since" '
+                  select(.user.login != $me and .created_at > $since and (.body | test("(^|\n)[ \t]*/argo-ci (stop-run|restart|get|logs|diff|apply)( |\r?(\n|$))")))
+                  | {id, login: .user.login, assoc: .author_association,
+                     issue: (.issue_url | split("/") | last),
+                     line: (.body | split("\n") | map(select(test("^[ \t]*/argo-ci (stop-run|restart|get|logs|diff|apply)( |\r?$)"))) | first | gsub("\r"; "") | gsub("^[ \t]+|[ \t]+$"; ""))}' \
+                > /tmp/asks || true
+              while read -r ask; do
+                [ -n "$ask" ] || continue
+                cid=$(printf '%s' "$ask" | jq -r .id)
+                case " $(printf '%s' "$done_ids" | tr '\n' ' ') " in *" $cid "*) continue ;; esac
+                issue=$(printf '%s' "$ask" | jq -r .issue)
+                allowed "$repo" "$cid" "$(printf '%s' "$ask" | jq -r .login)" "$(printf '%s' "$ask" | jq -r .assoc)" \
+                  || { echo "skip comment $cid: not from someone who may ask" >&2; continue; }
+                name="verb-c$cid"
+                code=$(curl -sS -o /tmp/run.json -w '%{http_code}' --cacert "$sa/ca.crt" \
+                  -H "Authorization: Bearer $(cat "$sa/token")" "$url/$name") || continue
+                if [ "$code" = 404 ]; then
+                  why=""
+                  line=$(printf '%s' "$ask" | jq -r .line)
+                  if ! parse "$line"; then
+                    echo "refuse comment $cid: $why" >&2
+                    [ "$DRY_RUN" = true ] || { reply "$repo" "$issue" "$cid" "Refused: $why."; react "$repo" "$cid" confused; }
+                    continue
+                  fi
+                  # One run of a verb on a target at a time.
+                  if [ -n "$target" ]; then
+                    tl=$(printf '%s' "$target" | cut -c1-60 | tr -c 'a-zA-Z0-9_.-' '-')
+                    busy=$(kube "$url?labelSelector=argo-ci/verb-target%3D$tl" \
+                      | jq '[.items[]? | select(.metadata.labels["workflows.argoproj.io/completed"] != "true")] | length') || busy=1
+                    [ "${busy:-1}" -eq 0 ] || { echo "wait comment $cid: $target is busy" >&2; continue; }
+                  fi
+                  echo "start $name: $line" >&2
+                  [ "$DRY_RUN" = true ] && continue
+                  tlabel=$(printf '%s' "$target" | cut -c1-60 | tr -c 'a-zA-Z0-9_.-' '-')
+                  case "$verb" in stop-run) sa_name=verb-stop-run ;; restart) sa_name=verb-restart ;; diff) sa_name=verb-diff ;; apply) sa_name=verb-apply ;; *) sa_name=verb-read ;; esac
+                  kube -X POST -H "Content-Type: application/json" -d "$(jq -nc \
+                      --arg name "$name" --arg ns "$ns" --arg verb "$verb" --arg t "$tlabel" --arg sa "$sa_name" --argjson args "$args" '{
+                    apiVersion: "argoproj.io/v1alpha1", kind: "Workflow",
+                    metadata: {name: $name, namespace: $ns, labels: ({
+                      "app.kubernetes.io/part-of": "argo-ci", "argo-ci/verb": $verb} + (if $t != "" then {"argo-ci/verb-target": $t} else {} end))},
+                    spec: {serviceAccountName: $sa, workflowTemplateRef: {name: ("verb-" + $verb)}, arguments: {parameters: $args}}}')" "$url" >/dev/null \
+                    && react "$repo" "$cid" eyes \
+                    || { echo "couldn't start $name" >&2; reply "$repo" "$issue" "$cid" "Couldn't start $verb: try again with a new comment."; }
+                  continue
+                fi
+                [ "$code" = 200 ] || continue
+                jq -e '.metadata.labels["workflows.argoproj.io/completed"] == "true"' /tmp/run.json >/dev/null || continue
+                phase=$(jq -r '.status.phase' /tmp/run.json)
+                result=$(jq -r '[.status.nodes[]? | .outputs.parameters[]? | select(.name == "result") | .value] | first // ""' /tmp/run.json)
+                [ -n "$result" ] || result="No result; see $RUN_URL/$name"
+                if [ "$phase" = Succeeded ]; then mark=rocket; text=$(printf 'Done (%s).\n\n```\n%s\n```' "$RUN_URL/$name" "$result")
+                else mark=confused; text=$(printf 'Failed (%s).\n\n```\n%s\n```' "$RUN_URL/$name" "$result"); fi
+                echo "answer comment $cid: $phase" >&2
+                [ "$DRY_RUN" = true ] || { reply "$repo" "$issue" "$cid" "$text" && react "$repo" "$cid" "$mark"; }
+              done < /tmp/asks
+            done
+            [ "$found" = 0 ] || { echo "a repo with Checks is not watched: see \"not watched\" above" >&2; exit 1; }

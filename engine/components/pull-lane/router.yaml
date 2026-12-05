@@ -1,0 +1,1062 @@
+# Sends one Check to a Pull Lane host and brings its result back
+# (docs/pull-lane.md, "Checks on a host"). repo-ci-vm's sandbox checks that
+# carry `# argo-ci run-on: pull-host-1` call this first (templateRef), then fall back
+# to the Sandbox Lane here when it says `fallback`.
+#
+# One run of `route`:
+#  1. mints the Check's one-time download links (about five minutes, no
+#     reusable credential) and makes a Job: a pull-job Workflow labelled with
+#     the lane, whose annotation holds the check's image and a command that
+#     downloads the source, writes the Check's file as it is on main and runs
+#     it. Nothing secret is in the Job: the Agent has no cluster Secret and
+#     everyone who can sign in to the Argo UI can read an annotation;
+#  2. waits at most 3 minutes for an Agent to claim it. The links must not
+#     outlive that. Nobody claimed: the Job is deleted and `fallback` is
+#     no-claim;
+#  3. waits for the Agent's result (base64url JSON {exit_code, error, log})
+#     for the Check's time plus 10 minutes. The Agent's own failure (error, exit
+#     125 from Podman, 97 for a download that failed) or no result at all is
+#     also `fallback`: a host problem must not fail a PR's Check. Any other exit
+#     code is the Check's own result, as run-sandbox gives it (rc, why, log).
+#     A VM job's 125 is the Check's own too: a result with boot_seconds means
+#     the VM booted and the guest ran the script, so 125 is what the script
+#     exited with (a VM that never boots is the Agent's error, not a 125);
+#  4. deletes the Job.
+# `fallback` is empty when the host ran the Check, else a reason code from a
+# fixed list, which the callers only test for empty and the route counter
+# (ci_pull_routes_total) carries as its result: no-tools, bad-timeout,
+# no-link, no-seal-token, seal-failed, bad-services, refused (the API server would not make the Job), no-claim,
+# no-result, bad-result, no-exit-code, agent-error, download, podman, and
+# router-died (the script stopped before it decided). The log line beside
+# each says more. The counter also has router-failed (the pod failed) and
+# stopped (a newer push stopped the Run), which are not fallbacks.
+# `fallback-reason` groups the codes for the Fallback counter
+# (ci_fallbacks_total; docs/pull-lane.md, "Fallback reasons"): no-claim,
+# download, image-start (podman) or router (every other code).
+# The pod runs the Check's file only as it is on main (it reads ci-checks),
+# Tells the Run Record service (run-record/, ADR 0018) what happens to the
+# Check, from the lines that decide it, when the Overlay's record-send is "1"
+# and the run is for a pull request: `queued` once the Job is made (reason
+# agent_unclaimed: its host's Agent has not claimed it), `running` at the
+# claim, then `passed` or `failed` with the Check's own result. A fallback ends
+# this attempt as `broke`, with the reason code in its text; the Sandbox Lane's
+# run of the same Check is the next attempt. A Check that was never offered
+# (the Job was not made) has only the `broke`. The Agent and the host are not
+# changed: the claim and the result are read from the Job here, as before. A
+# send that fails is retried, counted and never fails or delays the Check's
+# outcome (record.sh in scripts.yaml).
+# The pod runs the Check's file only as it is on main (it reads ci-checks),
+# never a file from the PR. It holds the CI App key and may create and delete
+# a pull-job Workflow and nothing else (router-rbac.yaml, router-admission.yaml).
+# Never writes a double brace in the script: Argo would read it.
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: pull-lane-router
+  namespace: $(CI_NAMESPACE)
+  labels:
+    app.kubernetes.io/part-of: argo-ci
+spec:
+  templates:
+    - name: route
+      # The pod that hands a Check to pull-host-1 and waits for its result is CI's
+      # own: at the default class it sat Pending on a short-handed cluster and
+      # the Check never reached pull-host-1 (8 Nov 2026). Empty where an Overlay sets none.
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      serviceAccountName: ci-router
+      # The pod itself can fail before it writes a result (evicted, killed
+      # for memory, node lost); the script's trap covers everything else. A
+      # new try mints new links and a new Job, and a Job the old try left is
+      # deleted with the run or ends unclaimed at pull-job's deadline.
+      retryStrategy:
+        limit: 2
+        retryPolicy: Always
+        backoff:
+          duration: 10s
+          factor: 2
+      # The Check's time (90 minutes at most) plus the wait for a claim.
+      activeDeadlineSeconds: 6600
+      # One route pod waits in the cluster for each Check a host runs, for
+      # the whole Check. Without a cap, two big commits made one route pod
+      # per routed Check and filled the namespace's pod quota (23 Nov 2026:
+      # pods=20 of 20, and the controller retried each refused pod every
+      # 10 s). Waiting here makes no pod: the links are minted, and the
+      # 3-minute claim wait starts, only once the route has its slot. The
+      # slot ends with this template, so a Fallback's own run waits for a
+      # sandbox slot, not this one. Size it to the hosts' slots (limits.yaml).
+      synchronization:
+        semaphores:
+          - configMapKeyRef:
+              name: ci-limits
+              key: route
+      # Argo's own init and wait containers ask the controller's executor
+      # request (often 100m CPU each), so a route pod asked 120m CPU for a
+      # script that used at most 0.02 cores (median 0.005, measured over a
+      # week in Nov 2026). Here they ask 10m each, so the pod asks 30m: 20m
+      # main + 10m wait, and the init (10m) runs before them.
+      # Their limits stay the namespace LimitRange's (200m), so they still
+      # burst when the node has room. Argo adds both containers before it
+      # applies this patch, which merges by container name. The render
+      # test's pods-inside-quota rule checks that init and wait stay at 10m.
+      podSpecPatch: '{"initContainers": [{"name": "init", "resources": {"requests": {"cpu": "10m", "memory": "64Mi"}}}], "containers": [{"name": "wait", "resources": {"requests": {"cpu": "10m", "memory": "64Mi"}}}]}'
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: image
+          # The check's Services, as JSON: [{name, image, env: [{name, value}], command}].
+          - name: services
+            value: "[]"
+          # The lane a host's Agent listens on. No default: every caller
+          # passes it, and Argo refuses a call that leaves it out.
+          - name: lane
+          # A sharded check's turn (`# argo-ci shards:`): "2" and "3" for the
+          # second of three. The check sees CI_SHARD and CI_SHARDS.
+          - name: shard
+            value: ""
+          - name: shards
+            value: ""
+          # Which try of this Check on this commit is being offered, for the
+          # Run Record. A fallback ends this attempt, so the Sandbox Lane's run
+          # of the Check must be the next number.
+          - name: attempt
+            value: "1"
+          # Not empty: the caller runs the Check nowhere else if this offer
+          # falls back (the last VM re-offer), so a fallback is this
+          # attempt's Outcome, broke, rather than a Fallback.
+          - name: final
+            value: ""
+          # The PR's base commit (CI_BASE_SHA), passed on by repo-ci-vm. An
+          # input with a default, not workflow.parameters.base: a vm run
+          # started before base existed resolves this template live and has
+          # no such workflow parameter.
+          - name: base
+            value: ""
+          # The epoch second this Check's first offer started (the first
+          # route's offered-at), handed on by every re-offer. Empty: the
+          # caller never waits for a busy host, and wait-seconds is not read.
+          - name: since
+            value: ""
+          # How long from since a re-offer may go on while the lane's Agent
+          # is busy (the Overlay's vm-busy-wait-seconds, #1271).
+          - name: wait-seconds
+            value: "0"
+      outputs:
+        parameters:
+          # What the Kubernetes API answered this run, as JSON
+          # ({"kubernetes-api": "ok"}), from dep-reason.sh. ci-watch reads it
+          # from the finished run (health signals #486). {} when it made no
+          # call; absent when the pod died before it could write it.
+          - name: deps
+            valueFrom:
+              path: /tmp/deps
+              default: "{}"
+          # Not empty: the Check did not run there, for this reason code;
+          # run it in the Sandbox Lane.
+          - name: fallback
+            valueFrom:
+              path: /tmp/fallback
+              default: router-died
+          # The fallback's reason: no-claim, download, image-start or router.
+          - name: fallback-reason
+            valueFrom:
+              path: /tmp/fallback-reason
+              default: router
+          # "yes": the Check says `# argo-ci fallback: none` (it needs the
+          # host, such as its git history, and gives a wrong answer in the
+          # Sandbox Lane), so after a fallback the caller offers it to the
+          # host again instead (routed-check, repo-ci-vm.yaml; #1124). "stop":
+          # such a Check fell back for a reason another offer would only
+          # repeat (no-result, bad-timeout, bad-services, no-tools), so it is
+          # reported "Did not run" at once. Empty when the pod died before it
+          # read the header: the old fallback.
+          - name: reoffer
+            valueFrom:
+              path: /tmp/reoffer
+              default: ""
+          # The epoch second this offer started, before its slot's claim
+          # wait: the caller hands the first offer's on as since.
+          - name: offered-at
+            valueFrom:
+              path: /tmp/offered-at
+              default: ""
+          # After a no-claim on an offer given since (#1271): "busy" when an
+          # Agent on the lane holds a claimed Job (alive, just full) and
+          # since + wait-seconds is still ahead, so the caller offers the
+          # Check again even past vm-reoffer-cap; "busy-cap" when it is busy
+          # but the wait is used up; "gone" when the lane holds no claimed Job
+          # at all. Empty otherwise, or when the list failed (the old cap).
+          - name: host-state
+            valueFrom:
+              path: /tmp/host-state
+              default: ""
+          - name: rc
+            valueFrom:
+              path: /tmp/rc
+              default: ""
+          - name: why
+            valueFrom:
+              path: /tmp/why
+              default: ""
+          - name: log
+            valueFrom:
+              path: /tmp/log
+              default: ""
+          - name: phases
+            valueFrom:
+              path: /tmp/phases
+              default: ""
+          # Seconds from the commit's first Run's creation to the Agent's claim (the
+          # metrics' ci_time_to_start_seconds below); empty if none claimed.
+          - name: time-to-start
+            valueFrom:
+              path: /tmp/time-to-start
+              default: ""
+          # Seconds the Job waited for an Agent to claim it, and seconds the
+          # Agent took from claiming to its result (the metrics'
+          # ci_phase_seconds below); empty if the router never got there.
+          - name: phase_claim
+            valueFrom:
+              path: /tmp/phase-claim
+              default: ""
+          - name: phase_check
+            valueFrom:
+              path: /tmp/phase-check
+              default: ""
+          # Seconds the Agent's VM took to boot (its result's boot_seconds,
+          # rounded); empty for a Podman job or an Agent that sends none.
+          - name: phase_vm
+            valueFrom:
+              path: /tmp/phase-vm
+              default: ""
+          # Seconds the Agent took to download the source and to pull the
+          # Check's image (its result's download_seconds and pull_seconds,
+          # rounded, #834); empty from an Agent that sends none.
+          - name: phase_download
+            valueFrom:
+              path: /tmp/phase-download
+              default: ""
+          - name: phase_pull
+            valueFrom:
+              path: /tmp/phase-pull
+              default: ""
+          # The Check's moment (baseline, fast or gate) and the seconds from
+          # the commit's first Run's creation to this attempt's result (the metrics'
+          # ci_check_feedback_seconds below); empty if the pod never got there.
+          - name: moment
+            valueFrom:
+              path: /tmp/moment
+              default: ""
+          - name: feedback
+            valueFrom:
+              path: /tmp/feedback
+              default: ""
+          # Events the Run Record did not get (record.sh), for the counter
+          # ci_record_send_failures_total.
+          - name: record-failures
+            valueFrom:
+              path: /tmp/record-failures
+              default: "0"
+      # This offer's Outcome on the host's lane (as run-sandbox's) when the
+      # host ran it or the pod failed; an offer that fell back is a Fallback,
+      # not an Outcome (ADR 0022): the attempt's Outcome comes from where the
+      # Check runs next (run-sandbox, or the next VM offer). Only the last
+      # offer (final) falling back is the attempt's Outcome, broke.
+      metrics:
+        prometheus:
+          # Time to Start on this host's Lane: the commit's first Run's creation to the
+          # Agent's claim, the moment the Check is picked up.
+          - name: ci_time_to_start_seconds
+            help: "Seconds from an Argo CI Run being made to a Check attempt starting."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.time-to-start}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400]
+              value: "{{outputs.parameters.time-to-start}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: phase, value: claim}
+            when: "'{{outputs.parameters.phase_claim}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_claim}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: phase, value: check}
+            when: "'{{outputs.parameters.phase_check}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_check}}"
+          # VM boot (CI speed 3, #836): the seconds the Agent says its VM took
+          # to boot, for a pull-host-1-vm Check; the board's "VM boot" panel reads it
+          # beside repo-ci-vm's own. Empty when the Agent sends none.
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: phase, value: vm}
+            when: "'{{outputs.parameters.phase_vm}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_vm}}"
+          # Download and image pull on the host (CI speed 18, #834), from the
+          # Agent's result, beside the cluster Lanes' own download and pull.
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: phase, value: download}
+            when: "'{{outputs.parameters.phase_download}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_download}}"
+          - name: ci_phase_seconds
+            help: "How long each phase of an Argo CI Check's pod took, in seconds."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: phase, value: pull}
+            when: "'{{outputs.parameters.phase_pull}}' != ''"
+            histogram:
+              buckets: [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+              value: "{{outputs.parameters.phase_pull}}"
+          # Time to feedback of one Check attempt, by its moment (#548): the commit's
+          # first Run's creation to this attempt's result. Empty if the pod never got there.
+          - name: ci_check_feedback_seconds
+            help: "Seconds from an Argo CI Run being made to a Check attempt's result, by the Check's moment."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: moment, value: "{{outputs.parameters.moment}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{outputs.parameters.feedback}}' != ''"
+            histogram:
+              buckets: [30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 7200]
+              value: "{{outputs.parameters.feedback}}"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: passed}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.fallback}}' == '' && '{{outputs.parameters.rc}}' == '0'"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: failed}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.fallback}}' == '' && '{{outputs.parameters.rc}}' != '0'"
+            counter:
+              value: "1"
+          # broke: the pod failed, or the last offer fell back. The failed-pod
+          # arm names no output: a pod killed before its outputs were saved
+          # has none, not even the defaults, and Argo drops any metric that
+          # names a missing one (23 Nov 2026, #824: 11 of 44 such pods).
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: broke}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == ''"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: broke}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.fallback}}' != '' && (('{{inputs.parameters.final}}' != '' && '{{outputs.parameters.host-state}}' != 'busy') || '{{outputs.parameters.reoffer}}' == 'stop') && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == ''"
+            counter:
+              value: "1"
+          # The same, in a Run being stopped (the poller's supersede labels it
+          # argo-ci/stopped): ended on purpose, not CI broke.
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: stopped}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' != ''"
+            counter:
+              value: "1"
+          - name: ci_outcomes_total
+            help: "Outcomes of Argo CI Checks, one per attempt."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: branch, value: "{{=sprig.hasPrefix('pull/', workflow.parameters.ref) ? 'pr' : 'default'}}"}
+              - {key: result, value: stopped}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.fallback}}' != '' && (('{{inputs.parameters.final}}' != '' && '{{outputs.parameters.host-state}}' != 'busy') || '{{outputs.parameters.reoffer}}' == 'stop') && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' != ''"
+            counter:
+              value: "1"
+          - name: ci_fallbacks_total
+            help: "Offers to a Pull Lane host that it did not run, so the Check ran elsewhere or was offered again; not an Outcome."
+            labels:
+              - {key: repo, value: "{{workflow.parameters.repo}}"}
+              - {key: check, value: "{{inputs.parameters.name}}"}
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: reason, value: "{{outputs.parameters.fallback-reason}}"}
+              - {key: install, value: "$(INSTALL_NAME)"}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.fallback}}' != '' && ('{{inputs.parameters.final}}' == '' || '{{outputs.parameters.host-state}}' == 'busy') && '{{outputs.parameters.reoffer}}' != 'stop'"
+            counter:
+              value: "1"
+          # What happened to the Check offered to the lane, one per attempt:
+          # claimed (the host ran it), the fallback's reason code,
+          # router-failed (the pod itself failed), or stopped (the pod ended
+          # because a newer push stopped its Run: argo-ci/stopped, as for the
+          # stopped Outcome above). Offered is the sum. Read from the
+          # cluster's side, so it works whatever the host reports. stopped is
+          # not a fault of the lane: the board's lane rule leaves it out (24
+          # Nov 2026: stopped runs were most of router-failed and kept pull-host-1
+          # degraded on the board while it claimed every Check).
+          - name: ci_pull_routes_total
+            help: "Checks offered to a Pull Lane host, by what happened."
+            labels:
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: result, value: claimed}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.fallback}}' == ''"
+            counter:
+              value: "1"
+          - name: ci_pull_routes_total
+            help: "Checks offered to a Pull Lane host, by what happened."
+            labels:
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: result, value: "{{outputs.parameters.fallback}}"}
+            when: "'{{status}}' == 'Succeeded' && '{{outputs.parameters.fallback}}' != ''"
+            counter:
+              value: "1"
+          - name: ci_pull_routes_total
+            help: "Checks offered to a Pull Lane host, by what happened."
+            labels:
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: result, value: router-failed}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' == ''"
+            counter:
+              value: "1"
+          - name: ci_pull_routes_total
+            help: "Checks offered to a Pull Lane host, by what happened."
+            labels:
+              - {key: lane, value: "{{inputs.parameters.lane}}"}
+              - {key: result, value: stopped}
+            when: "'{{status}}' != 'Succeeded' && '{{=workflow.labels['argo-ci/stopped'] ?? ''}}' != ''"
+            counter:
+              value: "1"
+      script:
+        image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        command: [sh]
+        env:
+          # The commit's first Run's creation, in epoch seconds, for Time to
+          # Start and feedback (GLOSSARY.md): repo-ci's, handed over as
+          # parent-created, so its slot wait, clone and hand-off count; this
+          # Run's own for a VM Run made before parent-created existed.
+          - name: RUN_CREATED
+            value: "{{=workflow.parameters['parent-created'] != '' ? workflow.parameters['parent-created'] : workflow.creationTimestamp.s}}"
+          - name: REPO
+            value: "{{workflow.parameters.repo}}"
+          - name: TESTED
+            value: "{{workflow.parameters.tested}}"
+          # The PR's base commit, the Job's CI_BASE_SHA; empty on a branch.
+          - name: BASE
+            value: "{{inputs.parameters.base}}"
+          - name: FETCH
+            value: "{{inputs.parameters.fetch}}"
+          - name: FILE
+            value: "{{inputs.parameters.file}}"
+          - name: IMAGE
+            value: "{{inputs.parameters.image}}"
+          - name: SERVICES
+            value: "{{inputs.parameters.services}}"
+          - name: LANE
+            value: "{{inputs.parameters.lane}}"
+          - name: SHARD
+            value: "{{inputs.parameters.shard}}"
+          - name: SHARDS
+            value: "{{inputs.parameters.shards}}"
+          - name: SINCE
+            value: "{{inputs.parameters.since}}"
+          - name: WAIT_SECONDS
+            value: "{{inputs.parameters.wait-seconds}}"
+          - name: POD
+            value: "{{pod.name}}"
+          # Repos whose source the host fetches itself, with a read-only
+          # deploy key of its own (ci-limits pull-host-fetch-repos, space
+          # separated). The Job then names repo and ref, never a link.
+          - name: HOST_FETCH_REPOS
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: pull-host-fetch-repos
+                optional: true
+          # Repos the host fetches with a token made for the one job and
+          # sealed to the host's own public key (ci-limits
+          # pull-host-fetch-sealed-repos: "*" or space-separated owner/name;
+          # pull-host-fetch-sealed-pubkey: the host's RSA public key, PEM).
+          # The Job record is readable by everyone who can open the Argo UI,
+          # so it carries only ciphertext that the host alone can open.
+          - name: SEALED_REPOS
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: pull-host-fetch-sealed-repos
+                optional: true
+          - name: SEALED_PUBKEY
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: pull-host-fetch-sealed-pubkey
+                optional: true
+          - name: RUN
+            value: "{{workflow.name}}"
+          - name: NAME
+            value: "{{inputs.parameters.name}}"
+          # The commit the Status goes on, and the Run's ref (pull/<n>); the
+          # Run Record keys a pull request's Check by them.
+          - name: SHA
+            value: "{{workflow.parameters.sha}}"
+          - name: REF
+            value: "{{workflow.parameters.ref}}"
+          - name: ATTEMPT
+            value: "{{inputs.parameters.attempt}}"
+          - name: RECORD_SEND
+            value: "$(RECORD_SEND)"
+          - name: RECORD_URL
+            value: "$(RECORD_URL)"
+          - name: RUN_UID
+            value: "{{workflow.uid}}"
+        volumeMounts:
+          - name: github-app
+            mountPath: /github-app
+            readOnly: true
+          - name: ci-scripts
+            mountPath: /ci-scripts
+            readOnly: true
+          - name: ci-checks
+            mountPath: /ci-checks
+            readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 48Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        source: |
+          set -u
+          # job-name begin
+          # The Job is named for this pod. A Workflow name is at most 63
+          # characters, so a long repo or check name gets its first 40 characters
+          # and a hash of the whole pod name, which stays unique.
+          JOB="$POD-job"
+          if [ "${#JOB}" -gt 63 ]; then
+            JOB="$(printf %s "$POD" | cut -c1-40)-$(printf %s "$POD" | sha256sum | cut -c1-12)-job"
+          fi
+          # job-name end
+          : >/tmp/rc
+          : >/tmp/why
+          : >/tmp/log
+          : >/tmp/phases
+          : >/tmp/host-state
+          date +%s >/tmp/offered-at
+          echo router-died >/tmp/fallback
+          echo router >/tmp/fallback-reason
+          # Read before anything can fall back, so every fallback knows it.
+          # reoffer begin
+          if [ "$(sed -n 's/^# argo-ci fallback: *//p' "/ci-checks/$FILE" 2>/dev/null | head -n 1 | tr -d ' ')" = none ]; then
+            echo yes >/tmp/reoffer
+          else
+            : >/tmp/reoffer
+          fi
+          # reoffer end
+          # Every call to the Kubernetes API is noted by dep-reason.sh (health
+          # signals #486), whatever happens next; finish writes the notes.
+          . /ci-scripts/dep-reason.sh
+          echo '{}' >/tmp/deps
+          sa=/var/run/secrets/kubernetes.io/serviceaccount
+          ns=$(cat "$sa/namespace")
+          wf="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/$ns/workflows"
+          made=''
+          . /ci-scripts/record.sh
+          # Only a pull request's Check is in the Run Record.
+          pr=''
+          case "$REF" in pull/[0-9]*) pr=${REF#pull/}; pr=${pr%%/*} ;; esac
+          case "$pr" in *[!0-9]*) pr='' ;; esac
+          # TYPE [FIELD=VALUE ...]: the host's lane is its name, as in the metrics.
+          rec() {
+            [ -n "$pr" ] || return 0
+            record_event "$@" repo="$REPO" pr="$pr" head="$SHA" check="$NAME" run="$RUN" attempt="$ATTEMPT" lane="$LANE" host="$LANE"
+          }
+          # However this ends, the Job goes, and a run with no result falls
+          # back: a problem here must never fail the commit's Check.
+          finish() {
+            dep_dump >/tmp/deps 2>/dev/null || true
+            [ -z "${token_live:-}" ] || revoke
+            [ -z "$made" ] || kube -X DELETE "$wf/$JOB" >/dev/null 2>&1 || true
+            # No result and a reason code: this attempt broke on the host.
+            code=$(cat /tmp/fallback 2>/dev/null || true)
+            if [ -n "$code" ]; then
+              why=$(cat /tmp/why 2>/dev/null || true)
+              # A fallback: none Check never goes to the Sandbox Lane.
+              case "$(cat /tmp/reoffer 2>/dev/null || true)" in
+                yes) where="offered to the host again" ;;
+                stop) where="not run, and not offered again" ;;
+                *) where="fell back to the Sandbox Lane" ;;
+              esac
+              rec broke reason_text="$where ($code): ${why:-the router stopped before it decided}" ${ready:-}
+            fi
+            exit 0
+          }
+          kube() {
+            curl -sS --max-time 30 --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" \
+              -H "Content-Type: application/json" "$@"
+          }
+          # kget URL: reads the Job into /tmp/job.json and notes what the API
+          # answered. A Job that is gone (404) proves the API is there.
+          kget() {
+            _kc=$(kube -o /tmp/job.json -w '%{http_code}' "$@") && _kr=0 || { _kr=$?; _kc=000; }
+            _kn=$(dep_reason "$_kr" "$_kc" "$(head -c 2000 /tmp/job.json 2>/dev/null)")
+            case "$_kn:$_kc" in not_found_404:* | other:4??) _kn=ok ;; esac
+            dep_note kubernetes-api "$_kn"
+            case "$_kc" in 2??) return 0 ;; *) return 22 ;; esac
+          }
+          # lane_claimed: how many Jobs on this lane an Agent has claimed and
+          # not yet finished (label ci-pull-agent/claimed, set at the claim
+          # below; the Job goes when its router has the result). Names only
+          # (metadata), at most one. Prints nothing when the list failed.
+          lane_claimed() {
+            _lc=$(kube -o /tmp/lane.json -w '%{http_code}' \
+              -H 'Accept: application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1' \
+              "$wf?labelSelector=ci-pull-agent%2Flane%3D$LANE%2Cci-pull-agent%2Fclaimed%3Dtrue&limit=1") || _lc=000
+            [ "$_lc" = 200 ] || return 0
+            jq -r '.items | length' /tmp/lane.json 2>/dev/null || true
+          }
+          trap finish EXIT
+          # CODE MESSAGE: CODE is one of the reason codes in the header.
+          fallback() {
+            echo "falling back to the Sandbox Lane ($1): $2"
+            echo "$1" >/tmp/fallback
+            # fallback-reason begin
+            case "$1" in no-claim | download) reason=$1 ;; podman) reason=image-start ;; *) reason=router ;; esac
+            # fallback-reason end
+            echo "$reason" >/tmp/fallback-reason
+            # A fallback: none Check is offered again only for a reason a
+            # later offer may not hit (no claim, the image, the API server):
+            # a hung run (no-result, up to timeout + 10 min a try) or a bad
+            # header would hold its route slot for hours to the same end.
+            # "stop": reported "Did not run" now, never in the Sandbox Lane.
+            # reoffer-stop begin
+            if [ -s /tmp/reoffer ]; then
+              case "$1" in no-result | bad-timeout | bad-services | no-tools) echo stop >/tmp/reoffer ;; esac
+            fi
+            # reoffer-stop end
+            printf '%s' "$2" | cut -c1-300 >/tmp/why
+            exit 0
+          }
+          command -v curl >/dev/null && command -v jq >/dev/null || fallback no-tools "no tools"
+          . /ci-scripts/github.sh
+          minutes=$(timeout_minutes "/ci-checks/$FILE" 40) || fallback bad-timeout "bad timeout header"
+
+          # One-time download links, minted last so they are fresh when the
+          # Job is made; each token is revoked at once.
+          revoke() {
+            curl -sS -o /dev/null --max-time 30 -X DELETE -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/vnd.github+json" "$API/installation/token" || true
+          }
+          mint() { # DIR REPO REF
+            TOKEN=$(repo_token "$2") || return 1
+            if url=$(archive_url "$2" "$3"); then
+              revoke
+              printf '%s %s\n' "$1" "$url"
+            else
+              revoke
+              return 1
+            fi
+          }
+          hostfetch=''
+          for r in ${HOST_FETCH_REPOS:-}; do
+            [ "$r" != "$REPO" ] || hostfetch=1
+          done
+          sealed=''
+          if [ -n "${SEALED_PUBKEY:-}" ]; then
+            # No pathname expansion: "*" must stay a star, not become file names.
+            set -f
+            for r in ${SEALED_REPOS:-}; do
+              if [ "$r" = "*" ] || [ "$r" = "$REPO" ]; then sealed=1; fi
+            done
+            set +f
+          fi
+          # A sealed token makes the repo host-fetched; a deploy-key repo keeps its key.
+          [ -z "$sealed" ] || hostfetch=1
+          links() {
+            [ -n "$hostfetch" ] || mint src "$REPO" "$TESTED" || return 1
+            for f in $FETCH; do
+              repo=${f%%@*}
+              rest=${f#*@}
+              dir=${rest#*:}
+              case "$dir" in "" | src | *[!a-z0-9._-]* | .*) echo "bad fetch dir: $f" >&2; return 1 ;; esac
+              mint "$dir" "$repo" "${rest%%:*}" || return 1
+            done
+          }
+          links >/tmp/urls || fallback no-link "no download link"
+          # The sealed token is made last, so it is fresh. A claim does not mean
+          # the Agent has fetched yet, so it lives (one hour at most, and only
+          # in sealed form) until this step ends, then is revoked. Only its ciphertext leaves this step; the token is never
+          # printed, put in an argument or written to the Job.
+          sealed_b64=''
+          if [ -n "$sealed" ]; then
+            printf '%s\n' "$SEALED_PUBKEY" >/tmp/seal.pub
+            TOKEN=$(repo_token "$REPO" 2>/tmp/seal.err) || fallback no-seal-token "no token to seal: $(tr '\n' ' ' </tmp/seal.err)"
+            token_live=1
+            # Hybrid seal (a token is longer than one RSA-OAEP block): 80 random bytes = AES key 32, IV 16,
+            # MAC key 32. token_sealed = RSA(kiv).AES-256-CBC(token).HMAC-SHA256(IV||body), each base64.
+            seal_hybrid() {
+              openssl rand -out /tmp/kiv 80 || return 1
+              k=$(head -c 32 /tmp/kiv | od -An -v -tx1 | tr -d ' \n')
+              iv=$(head -c 48 /tmp/kiv | tail -c 16 | od -An -v -tx1 | tr -d ' \n')
+              mk=$(tail -c 32 /tmp/kiv | od -An -v -tx1 | tr -d ' \n')
+              printf '%s' "$TOKEN" | openssl enc -aes-256-cbc -K "$k" -iv "$iv" -out /tmp/body || return 1
+              { head -c 48 /tmp/kiv | tail -c 16; cat /tmp/body; } >/tmp/ivbody || return 1
+              openssl dgst -sha256 -mac HMAC -macopt "hexkey:$mk" -binary /tmp/ivbody >/tmp/tag || return 1
+              openssl pkeyutl -encrypt -pubin -inkey /tmp/seal.pub -in /tmp/kiv \
+                -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 -out /tmp/skey || return 1
+              printf '%s.%s.%s' "$(base64 </tmp/skey | tr -d '\n')" "$(base64 </tmp/body | tr -d '\n')" "$(base64 </tmp/tag | tr -d '\n')"
+            }
+            sealed_b64=$(seal_hybrid 2>/tmp/seal.err) &&
+              [ -n "$sealed_b64" ] || fallback seal-failed "could not seal the token: $(tr '\n' ' ' </tmp/seal.err)"
+            rm -f /tmp/kiv /tmp/body /tmp/ivbody /tmp/tag /tmp/skey
+            rm -f /tmp/seal.pub
+          fi
+
+          # The Job's command, run by the Agent in the check's image with
+          # only /scratch (writable) and the net. The Check's paths /ci and
+          # /ci-checks are moved under /scratch, where the image's user can
+          # write. exit 97: the download failed, which falls back.
+          cat >/tmp/job.sh <<'JOB_END'
+          S=/scratch
+          mkdir -p "$S/ci/home" "$S/ci/tmp" "$S/ci/bin" "$S/ci-checks"
+          # Every exit 97 leaves its reason in /scratch/job.err (the host reads it; the
+          # VM's console is not kept).
+          die() { echo "$1"; echo "$1" >>"$S/job.err"; exit 97; }
+          get() { # DIR URL
+            mkdir -p "$S/ci/$1"
+            if command -v curl >/dev/null 2>&1; then
+              curl -fsSL --retry 3 --retry-all-errors --retry-delay 3 --max-time 300 -o "$S/ci/tmp/source.tgz" "$2" 2>>"$S/job.err" || return 1
+            else
+              wget -q -O "$S/ci/tmp/source.tgz" "$2" 2>>"$S/job.err" || return 1
+            fi
+            # --no-same-owner: over the virtfs share the guest cannot chown (uid 0 to the host user), and tar failed on every file.
+            tar -xzf "$S/ci/tmp/source.tgz" --no-same-owner --no-same-permissions --strip-components=1 -C "$S/ci/$1" 2>>"$S/job.err" && rm -f "$S/ci/tmp/source.tgz"
+          }
+          printf '%s\n' "$URLS" | while read -r dir url; do
+            [ -n "$dir" ] || continue
+            get "$dir" "$url" || { echo "job: download of /ci/$dir failed" >>"$S/job.err"; exit 1; }
+            echo "downloaded /ci/$dir"
+          done || die "job: source download failed: $(tail -c 600 "$S/job.err" 2>/dev/null)"
+          # A source the host fetched is at /scratch/src; the Check expects /ci/src.
+          # Not moved when it is already there.
+          if [ -d "$S/src" ] && [ ! -e "$S/ci/src" ]; then
+            # The share may not allow a rename across it (guest root vs the host user);
+            # a copy then removing the original does the same job.
+            if ! err=$(mv "$S/src" "$S/ci/src" 2>&1); then
+              rm -rf "$S/ci/src"
+              err2=$(cp -a "$S/src" "$S/ci/src" 2>&1) || die "job: could not move the host-fetched source into /ci/src: $err; copy: $err2 ($(ls -ld "$S" "$S/src" "$S/ci" 2>&1 | tr '\n' ' '))"
+              rm -rf "$S/src" || true
+            fi
+          fi
+          # ledger: the Engine's ledger.py, sent only to a Check that runs it.
+          lib=''
+          if [ -s "$S/ci-checks/ledger.src" ] || [ -n "${ledger_B64:-}" ]; then lib=ledger; fi
+          for f in check tools $lib; do
+            # The router put the file in the script itself (ci-checks/$f.src); the
+            # base64 in the environment is the fallback when it did not fit.
+            if [ ! -s "$S/ci-checks/$f.src" ]; then
+              eval "v=\$${f}_B64"
+              if ! err=$(printf '%s' "$v" | base64 -d 2>&1 >"$S/ci-checks/$f.src") || [ ! -s "$S/ci-checks/$f.src" ]; then
+                msg="job: could not unpack $f.sh: $err (${#v} chars, starts $(printf '%.12s' "$v"))"
+                echo "$msg"
+                echo "$msg" >"$S/job.err"
+                exit 97
+              fi
+            fi
+            if [ "$f" = ledger ]; then
+              mv "$S/ci-checks/ledger.src" "$S/ci-checks/ledger.py" || { echo "job: could not place ledger.py"; exit 97; }
+              continue
+            fi
+            sed -E 's#(^|[ "=:(])/ci(-checks)?/#\1/scratch/ci\2/#g' "$S/ci-checks/$f.src" >"$S/ci-checks/$f.sh" ||
+              { echo "job: could not rewrite $f.sh"; exit 97; }
+          done
+          mv "$S/ci-checks/check.sh" "$S/ci-checks/$CHECK_FILE"
+          export HOME="$S/ci/home" TMPDIR="$S/ci/tmp" CI=true USER=nobody
+          cd "$S/ci/src" || { echo "job: no source at /ci/src ($(ls -ld "$S" "$S/src" "$S/ci/src" 2>&1 | tr '\n' ' '))"; exit 97; }
+          run=sh
+          if command -v bash >/dev/null 2>&1; then run=bash; fi
+          timeout -k 30 "$CHECK_TIMEOUT" "$run" "$S/ci-checks/$CHECK_FILE"
+          rc=$?
+          if [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ] || [ "$rc" -eq 137 ]; then
+            echo "check timed out after $((CHECK_TIMEOUT / 60)) minutes"
+          fi
+          exit "$rc"
+          JOB_END
+          # With a host-fetched source the Job names it; the Agent clones it
+          # before the container starts, with a key the container never sees.
+          source_json='null'
+          # `# argo-ci history: full` (a check that scans every commit) has the
+          # Agent fetch the whole history, not just the commit.
+          full=false
+          [ "$(sed -n 's/^# argo-ci history: *//p' "/ci-checks/$FILE" | head -n 1 | tr -d ' ')" != full ] || full=true
+          [ -z "$hostfetch" ] || source_json=$(jq -n --arg repo "$REPO" --arg ref "$TESTED" --argjson full "$full" --arg sealed "$sealed_b64" \
+            '{repo: $repo, ref: $ref} + (if $full then {full_history: true} else {} end) + (if $sealed != "" then {token_sealed: $sealed} else {} end)')
+          # The Check and tools.sh go inside the script (argv), the one route that is known
+          # to reach the container whole; the environment copy stays as the fallback.
+          # The Engine's ledger.py goes too, only to a Check that names /ci-checks/ledger.py.
+          lib=''
+          ! grep -q 'ci-checks/ledger\.py' "/ci-checks/$FILE" || lib=ledger
+          embed=$(openssl rand -hex 8)
+          {
+            echo 'mkdir -p /scratch/ci-checks'
+            for f in check tools $lib; do
+              case "$f" in
+                tools) src=/ci-checks/tools.sh ;;
+                ledger) src=/ci-checks/ledger.py ;;
+                *) src="/ci-checks/$FILE" ;;
+              esac
+              echo "cat >/scratch/ci-checks/$f.src <<'CI_EMBED_$embed'"
+              cat "$src"
+              echo
+              echo "CI_EMBED_$embed"
+            done
+            cat /tmp/job.sh
+          } >/tmp/job.full
+          [ "$(wc -c </tmp/job.full)" -lt 100000 ] || cp /tmp/job.sh /tmp/job.full
+          # The PR's base commit for the Check (CI_BASE_SHA), only when it is
+          # a full commit id; a branch push has none.
+          # base-sha begin
+          base_sha=''
+          case "${BASE:-}" in *[!0-9a-f]* | "") ;; *) [ "${#BASE}" -ne 40 ] || base_sha=$BASE ;; esac
+          # base-sha end
+          # The Agent runs each Service in the job's pod, so env is a map.
+          services_json=$(printf '%s' "${SERVICES:-[]}" | jq -c 'map({name, image, command, env: ((.env // []) | map({(.name): .value}) | add // {})})') ||
+            fallback bad-services "bad services"
+          job_json=$(jq -n --arg image "$IMAGE" --rawfile script /tmp/job.full --argjson services "$services_json" \
+            --arg urls "$(cat /tmp/urls)" --argjson source "$source_json" \
+            --arg check "$(base64 "/ci-checks/$FILE" | tr -d '\n')" --arg tools "$(base64 /ci-checks/tools.sh | tr -d '\n')" \
+            --arg file "$FILE" --arg timeout "$((minutes * 60))" --arg shard "$SHARD" --arg shards "$SHARDS" \
+            --arg repo "$REPO" --arg checkname "$NAME" --arg base "$base_sha" \
+            --arg ledger "$(if [ -n "$lib" ]; then base64 /ci-checks/ledger.py | tr -d '\n'; fi)" '{
+              image: $image, repo: $repo, check: $checkname, command: ["sh", "-c", $script], source: $source, services: $services,
+              env: ({URLS: $urls, check_B64: $check, tools_B64: $tools, CHECK_FILE: $file, CHECK_TIMEOUT: $timeout}
+                + (if $shards != "" then {CI_SHARD: $shard, CI_SHARDS: $shards} else {} end)
+                + (if $base != "" then {CI_BASE_SHA: $base} else {} end)
+                + (if $ledger != "" then {ledger_B64: $ledger} else {} end))}')
+          body=$(jq -n --arg n "$JOB" --arg lane "$LANE" --arg run "$RUN" --arg uid "$RUN_UID" --arg job "$job_json" '{
+            apiVersion: "argoproj.io/v1alpha1", kind: "Workflow",
+            metadata: {name: $n, labels: {"ci-pull-agent/lane": $lane, "app.kubernetes.io/part-of": "argo-ci"},
+              annotations: {"ci-pull-agent/job": $job},
+              ownerReferences: [{apiVersion: "argoproj.io/v1alpha1", kind: "Workflow", name: $run, uid: $uid}]},
+            spec: {workflowTemplateRef: {name: "pull-job"}}}')
+          rm -f /tmp/urls
+          made=1
+          code=$(printf '%s' "$body" | kube -o /tmp/made.json -w '%{http_code}' -X POST --data-binary @- "$wf") && krc=0 || { krc=$?; code=000; }
+          # The write is where an admission denial or a missing right shows.
+          dep_note kubernetes-api "$(dep_reason "$krc" "$code" "$(head -c 2000 /tmp/made.json 2>/dev/null)")"
+          [ "$code" = 201 ] || fallback refused "the Job was refused (HTTP $code): $(jq -r '.message // empty' /tmp/made.json 2>/dev/null | cut -c1-200)"
+          t0=$(date +%s)
+          rec queued reason_code=agent_unclaimed reason_text="its host's Agent has not claimed it"
+
+          # Waits for the Agent to claim, within the life of the links.
+          claimed=''
+          has_claim() {
+            [ "$(jq -r '[.status.nodes[]? | select(.displayName == "claim")] | first | .phase // empty' /tmp/job.json)" = Succeeded ]
+          }
+          while [ $(($(date +%s) - t0)) -lt 180 ]; do
+            if kget "$wf/$JOB" 2>/dev/null && has_claim; then
+              claimed=1
+              break
+            fi
+            sleep 3
+          done
+          # Nobody claimed in time, as of the last read. An Agent can still
+          # claim between that read and the delete, and deleting then threw
+          # the host's run away (docs/argo-ci-invariants, finding F4). So the
+          # Job goes only while it is unchanged since a read that found it
+          # unclaimed: the delete carries that read's resourceVersion. The API
+          # refuses it (409) when the Job changed; read again and go on as
+          # claimed if it is. A few tries, then the old delete in finish.
+          tries=0
+          while [ -z "$claimed" ] && [ "$tries" -lt 5 ]; do
+            tries=$((tries + 1))
+            rv=$(jq -r '.metadata.resourceVersion // empty' /tmp/job.json 2>/dev/null || true)
+            case "$rv" in '' | *[!0-9]*) break ;; esac
+            dc=$(kube -o /dev/null -w '%{http_code}' -X DELETE \
+              --data "{\"preconditions\": {\"resourceVersion\": \"$rv\"}}" "$wf/$JOB") || dc=000
+            case "$dc" in
+              200 | 202 | 404) made=''; break ;;
+              409) kget "$wf/$JOB" 2>/dev/null || break
+                if has_claim; then
+                  claimed=1
+                  echo "an Agent claimed the Job as the 3 minutes ran out; keeping it"
+                fi ;;
+              *) break ;;
+            esac
+          done
+          # host-state begin
+          # A no-claim on a re-offer that may wait (since given, #1271): an
+          # Agent that holds a claimed Job on the lane is alive and full, not
+          # gone, so the caller may offer the Check again past vm-reoffer-cap
+          # until since + wait-seconds. A dead Agent's claimed Jobs go when
+          # their routers give up (the Check's time + 10 min), so it is not
+          # mistaken for busy for longer than that.
+          if [ -z "$claimed" ] && [ -n "$SINCE" ]; then
+            n=$(lane_claimed)
+            case "$n" in
+              '' | *[!0-9]*) ;;
+              0) echo gone >/tmp/host-state ;;
+              *) left=0
+                case "$SINCE:$WAIT_SECONDS" in
+                  *[!0-9:]* | :* | *:) ;;
+                  *) left=$((SINCE + WAIT_SECONDS - $(date +%s))) ;;
+                esac
+                if [ "$left" -gt 0 ]; then echo busy; else echo busy-cap; fi >/tmp/host-state ;;
+            esac
+          fi
+          # host-state end
+          [ -n "$claimed" ] || fallback no-claim "no Agent on lane $LANE claimed the Job in 3 minutes"
+          t1=$(date +%s)
+          rec running
+          echo $((t1 - RUN_CREATED)) >/tmp/time-to-start
+          echo $((t1 - t0)) >/tmp/phase-claim
+          echo "claimed after $((t1 - t0))s by $(jq -r '[.status.nodes[]? | select(.displayName == "claim")] | first | .outputs.parameters[0].value // "?"' /tmp/job.json)"
+          # Marks the Job claimed, which takes it out of every Agent's poll (their
+          # selector has !ci-pull-agent/claimed): the Argo server then reads and
+          # sends only the Jobs still waiting, not every running one with its
+          # whole job annotation. A failed mark costs only a bigger list, since an
+          # Agent skips a Job that is past its claim anyway, so it never fails
+          # the Check.
+          mark=$(curl -sS --max-time 30 --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" \
+            -H "Content-Type: application/merge-patch+json" -o /tmp/mark.json -w '%{http_code}' -X PATCH \
+            --data '{"metadata": {"labels": {"ci-pull-agent/claimed": "true"} } }' "$wf/$JOB") || mark=000
+          [ "$mark" = 200 ] || echo "could not mark the Job claimed (HTTP $mark): $(jq -r '.message // empty' /tmp/mark.json 2>/dev/null | cut -c1-200)"
+
+          # Waits for the Agent's report.
+          limit=$((minutes * 60 + 600))
+          while [ $(($(date +%s) - t1)) -lt "$limit" ]; do
+            if kget "$wf/$JOB" 2>/dev/null; then
+              case "$(jq -r '.status.phase // empty' /tmp/job.json)" in
+                Succeeded | Failed | Error) break ;;
+              esac
+            fi
+            sleep 5
+          done
+          raw=$(jq -r '[.status.nodes[]? | select(.displayName == "report")] | first | .outputs.parameters[]? | select(.name == "result") | .value' /tmp/job.json 2>/dev/null || true)
+          [ -n "$raw" ] || fallback no-result "the Agent sent no result in $((limit / 60)) minutes"
+          pad=$(( (4 - ${#raw} % 4) % 4 ))
+          while [ "$pad" -gt 0 ]; do raw="$raw="; pad=$((pad - 1)); done
+          printf '%s' "$raw" | tr '_-' '/+' | base64 -d >/tmp/result.json 2>/dev/null || fallback bad-result "the result is not base64"
+          rc=$(jq -r '.exit_code // empty' /tmp/result.json 2>/dev/null) || rc=''
+          err=$(jq -r '.error // empty' /tmp/result.json 2>/dev/null) || err=''
+          # The Agent's own getting-ready times (download, image pull), in seconds.
+          # An older Agent sends none: then the event carries none. Read before any
+          # fallback below, so a Check that broke while getting ready keeps them.
+          ready=''
+          for k in download_seconds pull_seconds; do
+            v=$(jq -r ".$k // empty" /tmp/result.json 2>/dev/null) || v=''
+            case "$v" in
+              "" | *[!0-9.]* | *.*.* | .) ;;
+              # Also, rounded, for ci_phase_seconds phase download and pull (#834).
+              *) ready="$ready $k=$v"
+                 awk -v v="$v" 'BEGIN { printf "%d\n", v + 0.5 }' >"/tmp/phase-${k%_seconds}" ;;
+            esac
+          done
+          # The Agent's VM boot time (a pull-host-1-vm job), for ci_phase_seconds
+          # phase vm. A Podman job, or an Agent that does not measure it, sends none.
+          v=$(jq -r '.boot_seconds // empty' /tmp/result.json 2>/dev/null) || v=''
+          booted=''
+          case "$v" in "" | *[!0-9.]* | *.*.* | .) ;; *) booted=1; awk -v v="$v" 'BEGIN { printf "%d\n", v + 0.5 }' >/tmp/phase-vm ;; esac
+          case "$rc" in "" | *[!0-9]*) fallback no-exit-code "the result has no exit code" ;; esac
+          [ -z "$err" ] || fallback agent-error "the Agent could not run it: $err"
+          # The Job's own log says why; keep its tail in the run before falling back.
+          # A booted VM's 125 is the guest script's own exit code: the Check's result.
+          host125=''
+          [ "$rc" -ne 125 ] || [ -n "$booted" ] || host125=1
+          if [ "$rc" -eq 97 ] || [ -n "$host125" ]; then
+            echo "--- the Agent's log, last lines ---"
+            jq -r '.log // empty' /tmp/result.json | tail -n 20
+          fi
+          [ "$rc" -ne 97 ] || fallback download "the host could not download the source"
+          [ -z "$host125" ] || fallback podman "the host could not start the image"
+          jq -r '.log // empty' /tmp/result.json >/tmp/check.log
+          echo "$rc" >/tmp/rc
+          : >/tmp/fallback
+          : >/tmp/fallback-reason
+          sh /ci-scripts/check-result.sh "$rc" || true
+          if [ "$rc" -eq 0 ]; then
+            rec passed $ready
+          else
+            rec failed reason_text="$(cat /tmp/why)" $ready
+          fi
+          t2=$(date +%s)
+          echo $((t2 - t1)) >/tmp/phase-check
+          # Time to feedback and the Check's moment (no line means gate).
+          echo $((t2 - RUN_CREATED)) >/tmp/feedback
+          m=$(sed -n 's/^# argo-ci moment: *//p' "/ci-checks/$FILE" 2>/dev/null | head -n 1 | tr -d ' ')
+          echo "${m:-gate}" >/tmp/moment
+          fmt() { if [ "$1" -ge 60 ]; then printf '%sm%ss' $(($1 / 60)) $(($1 % 60)); else printf '%ss' "$1"; fi; }
+          printf 'pull host claim %s, check %s' "$(fmt $((t1 - t0)))" "$(fmt $((t2 - t1)))" >/tmp/phases
+          # A shard's status also says how much log came back from the Agent and how many
+          # case-seconds lines are in it, so an empty log can be told from a log in a
+          # format check-result.sh does not match, without a cluster read. The check time
+          # above stays first: the joined status reads it from there.
+          if [ -n "$SHARDS" ]; then
+            printf ', log %s bytes, %s case-seconds' "$(wc -c </tmp/check.log | tr -d ' ')" "$(tr -d '\r' </tmp/check.log | grep -acE 'case-seconds [A-Za-z0-9_.-]+ [0-9]+' || true)" >>/tmp/phases
+            # With no case-seconds line, also say whether the header run.sh prints before them
+            # came back and what the log ends with, to tell a tail that lost them from lines
+            # with another shape. Printable only, no quotes, backslashes or braces, 50 characters.
+            if ! tr -d '\r' </tmp/check.log | grep -aqE 'case-seconds [A-Za-z0-9_.-]+ [0-9]+'; then
+              hdr=$(grep -ac 'case seconds' /tmp/check.log || true)
+              # The status description is cut at 140 characters (flaky_msg), so the evidence goes
+              # first and the log's last line, known to be the VM's shutdown, is left out: the
+              # header count, how many lines hold `case-seconds` anywhere, and the first line
+              # holding it (6 characters before `case-seconds` and 34 from it; a byte that is not printable shows as a dot; no quotes, backslashes or braces).
+              anywhere=$(grep -ac 'case-seconds' /tmp/check.log || true)
+              line=$(tr -d '\r' </tmp/check.log | tr -c '[:print:]' '.' | tr -d '"\\{}' | grep -a -o -m 1 '.\{0,6\}case-seconds.\{0,34\}' | head -n 1)
+              printf ', anywhere %s, line: %s' "$anywhere" "$line" >>/tmp/phases
+            fi
+          fi
+          cat /tmp/check.log

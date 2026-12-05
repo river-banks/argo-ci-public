@@ -1,0 +1,660 @@
+# promtool tests for health.yaml's alerts, against the Engine's own render
+# (namespace argo-ci). The render test's alerts rule runs them.
+rule_files: [health.yaml]
+evaluation_interval: 1m
+tests:
+  # ArgoCIDependencyDown: a dependency down for 5 minutes, with its reason.
+  - name: ci-watch can't reach the Kubernetes API
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="forbidden_403"}'
+        values: '1 1 0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArgoCIDependencyDown
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: ci-watch, dependency: kubernetes-api, reason: forbidden_403}
+  - name: the reconciler can't reach the Kubernetes API
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="timeout"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArgoCIDependencyDown
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: reconciler, dependency: kubernetes-api, reason: timeout}
+  - name: a dependency that works
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIDependencyDown
+        exp_alerts: []
+  - name: a short blip is not down
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="timeout"}'
+        values: '1 1 0 0 _x10'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '_x4 1x10'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArgoCIDependencyDown
+        exp_alerts: []
+  # The reason changes in place: the old series ends, the new one carries
+  # the new reason, and the alert names it.
+  - name: the reason changes from 404 to 401
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="not_found_404"}'
+        values: '0x6 _x20'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="unauthorized_401"}'
+        values: '_x7 0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIDependencyDown
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: ci-watch, dependency: kubernetes-api, reason: unauthorized_401}
+
+  - name: the poller's expired CI App key
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-token-mint",reason="unauthorized_401"}'
+        values: '0x20'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x20'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="admission_denied"}'
+        values: '1x7 0x13'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArgoCIDependencyDown
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: poller, dependency: github-token-mint, reason: unauthorized_401}
+      - eval_time: 15m
+        alertname: ArgoCIDependencyDown
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: poller, dependency: github-token-mint, reason: unauthorized_401}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: janitor, dependency: kubernetes-api, reason: admission_denied}
+
+  # ArgoCISignalMissing: a component's dependency or last-success series
+  # absent for 15 minutes. The sources of the last-success series are the
+  # reconciler's last good sweep and ci-watch's last read; REC and WATCH
+  # below are fresh ones.
+  - name: both components stopped reporting
+    interval: 1m
+    input_series:
+      - series: 'up{job="argo-ci/ci-watch",namespace="argo-ci"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCISignalMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: reconciler, dependency: kubernetes-api}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: ci-watch, dependency: kubernetes-api}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: reconciler}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: ci-watch}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: poller, dependency: github-api}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: janitor, dependency: kubernetes-api}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: poller}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: janitor}
+  - name: both components report
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCISignalMissing
+        exp_alerts: []
+  - name: only the reconciler's dependency signal went quiet
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="ok"}'
+        values: '1x4 _x30'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCISignalMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: reconciler, dependency: kubernetes-api}
+  - name: only ci-watch's last success went missing
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCISignalMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: ci-watch}
+  - name: a gap shorter than 15 minutes
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="ok"}'
+        values: '1x4 _x8 1x20'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCISignalMissing
+        exp_alerts: []
+  - name: the poller's and the janitor's dependency signals went quiet
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCISignalMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: poller, dependency: github-api}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: janitor, dependency: kubernetes-api}
+  - name: the poller's and the janitor's last success went missing
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCISignalMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: poller}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: janitor}
+  - name: a reconciler held at zero replicas is meant to be quiet
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x30'
+      - series: 'kube_deployment_spec_replicas{namespace="argo-ci",deployment="ci-reconciler"}'
+        values: '0x30'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x30'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCISignalMissing
+        exp_alerts: []
+
+  # argo_ci:last_success_timestamp_seconds: one name for every component.
+  - name: last success from the series that already exist
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci",pod="a"}'
+        values: '100x10'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci",pod="w"}'
+        values: '200x10'
+      - series: 'argo_ci_pull_decision_timestamp_seconds{namespace="argo-ci",run="r1",lane="pull-host-1",result="claimed"}'
+        values: '300x10'
+      - series: 'argo_ci_pull_decision_timestamp_seconds{namespace="argo-ci",run="r2",lane="pull-host-1",result="claimed"}'
+        values: '350x10'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller",pod="w"}'
+        values: '400x10'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor",pod="w"}'
+        values: '500x10'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="weekly-review",pod="w"}'
+        values: '600x10'
+      - series: 'argo_ci_status_post_last_success_timestamp_seconds{namespace="argo-ci",pod="w"}'
+        values: '700x10'
+    promql_expr_test:
+      - expr: argo_ci:last_success_timestamp_seconds
+        eval_time: 5m
+        exp_samples:
+          - labels: 'argo_ci:last_success_timestamp_seconds{component="reconciler",namespace="argo-ci"}'
+            value: 100
+          - labels: 'argo_ci:last_success_timestamp_seconds{component="ci-watch",namespace="argo-ci"}'
+            value: 200
+          - labels: 'argo_ci:last_success_timestamp_seconds{component="router",namespace="argo-ci"}'
+            value: 350
+          - labels: 'argo_ci:last_success_timestamp_seconds{component="poller",namespace="argo-ci"}'
+            value: 400
+          - labels: 'argo_ci:last_success_timestamp_seconds{component="janitor",namespace="argo-ci"}'
+            value: 500
+          - labels: 'argo_ci:last_success_timestamp_seconds{component="status-reporting",namespace="argo-ci"}'
+            value: 700
+      - expr: argo_ci:expected_interval_seconds
+        eval_time: 5m
+        exp_samples:
+          - labels: 'argo_ci:expected_interval_seconds{component="reconciler",namespace="argo-ci"}'
+            value: 60
+          - labels: 'argo_ci:expected_interval_seconds{component="ci-watch",namespace="argo-ci"}'
+            value: 60
+          - labels: 'argo_ci:expected_interval_seconds{component="poller",namespace="argo-ci"}'
+            value: 120
+          - labels: 'argo_ci:expected_interval_seconds{component="janitor",namespace="argo-ci"}'
+            value: 600
+          - labels: 'argo_ci:expected_interval_seconds{component="pull-agent",namespace="argo-ci"}'
+            value: 60
+  - name: a missing source is no series, not zero
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x10'
+    promql_expr_test:
+      - expr: argo_ci:last_success_timestamp_seconds{component="reconciler"}
+        eval_time: 5m
+        exp_samples: []
+
+  # ArgoCIComponentStale: a last success older than 3 intervals (180s).
+  - name: the reconciler stopped finishing sweeps
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x5 300x30'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x35'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIComponentStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: reconciler}
+  - name: ci-watch stopped reading
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x35'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x5 300x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIComponentStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: ci-watch}
+  # The poller (every minute, up to 2 apart when one overruns: stale after 6) and the janitor (every 10:
+  # stale after 30) are stale from the last run of theirs that succeeded.
+  - name: a poller that fails every run reads as stale
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x5 300x30'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x35'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIComponentStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: poller}
+  - name: a janitor that stopped sweeping reads as stale only after three intervals
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x45'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x5 300x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIComponentStale
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: ArgoCIComponentStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: janitor}
+  - name: both components fresh
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x35'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x35'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIComponentStale
+        exp_alerts: []
+  - name: no last success at all is not stale, it is missing
+    interval: 1m
+    input_series:
+      - series: 'up{job="argo-ci/ci-watch",namespace="argo-ci"}'
+        values: '1x35'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIComponentStale
+        exp_alerts: []
+  - name: a quiet router is not a stale one
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_pull_decision_timestamp_seconds{namespace="argo-ci",run="r1",lane="pull-host-1",result="claimed"}'
+        values: '100x35'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgoCIComponentStale
+        exp_alerts: []
+
+  # ArgoCIComponentBlind: argo_ci:component_state held at 3 for 15 minutes.
+  - name: a part can't be seen for over 15 minutes
+    interval: 1m
+    input_series:
+      - series: 'argo_ci:component_state{namespace="argo-ci",component="poller"}'
+        values: '3x30'
+      - series: 'argo_ci:component_state{namespace="argo-ci",component="lane",lane="pull-host-1"}'
+        values: '3x30'
+      - series: 'argo_ci:component_state{namespace="argo-ci",component="reconciler"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIComponentBlind
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: poller}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: lane, lane: pull-host-1}
+  - name: blind for under 15 minutes
+    interval: 1m
+    input_series:
+      - series: 'argo_ci:component_state{namespace="argo-ci",component="poller"}'
+        values: '3x10 0x30'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArgoCIComponentBlind
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: ArgoCIComponentBlind
+        exp_alerts: []
+  - name: failing is not blind
+    interval: 1m
+    input_series:
+      - series: 'argo_ci:component_state{namespace="argo-ci",component="poller"}'
+        values: '2x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgoCIComponentBlind
+        exp_alerts: []
+
+  # The pull agent (#484): ci_agent_api_requests_total{lane, op, code} as the
+  # host pushes it. Counters start at 0 (the Agent's rule).
+  - name: a pull agent whose claims are refused by admission
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="list",code="200"}'
+        values: '0+1x30'
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="claim",code="400"}'
+        values: '0+1x30'
+    promql_expr_test:
+      - expr: argo_ci:pull_agent_failing_requests:increase5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci:pull_agent_failing_requests:increase5m{lane="pull-host-1",op="claim",code="400"}'
+            value: 5
+      - expr: argo_ci_dependency_up{component="pull-agent"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci_dependency_up{component="pull-agent",dependency="argo-server",lane="pull-host-1",namespace="argo-ci",reason="admission_denied"}'
+            value: 0
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIDependencyDown
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: pull-agent, dependency: argo-server, lane: pull-host-1, reason: admission_denied}
+  - name: the pull agent's 401, 403, 404, 5xx and error codes map to reasons
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_api_requests_total{lane="a",op="list",code="401"}'
+        values: '0+1x10'
+      - series: 'ci_agent_api_requests_total{lane="b",op="list",code="403"}'
+        values: '0+1x10'
+      - series: 'ci_agent_api_requests_total{lane="c",op="list",code="404"}'
+        values: '0+1x10'
+      - series: 'ci_agent_api_requests_total{lane="d",op="list",code="503"}'
+        values: '0+1x10'
+      - series: 'ci_agent_api_requests_total{lane="e",op="list",code="error"}'
+        values: '0+1x10'
+      - series: 'ci_agent_api_requests_total{lane="f",op="report",code="422"}'
+        values: '0+1x10'
+    promql_expr_test:
+      - expr: argo_ci_dependency_up{component="pull-agent"}
+        eval_time: 8m
+        exp_samples:
+          - labels: 'argo_ci_dependency_up{component="pull-agent",dependency="argo-server",lane="a",namespace="argo-ci",reason="unauthorized_401"}'
+            value: 0
+          - labels: 'argo_ci_dependency_up{component="pull-agent",dependency="argo-server",lane="b",namespace="argo-ci",reason="forbidden_403"}'
+            value: 0
+          - labels: 'argo_ci_dependency_up{component="pull-agent",dependency="argo-server",lane="c",namespace="argo-ci",reason="not_found_404"}'
+            value: 0
+          - labels: 'argo_ci_dependency_up{component="pull-agent",dependency="argo-server",lane="d",namespace="argo-ci",reason="server_5xx"}'
+            value: 0
+          - labels: 'argo_ci_dependency_up{component="pull-agent",dependency="argo-server",lane="e",namespace="argo-ci",reason="other"}'
+            value: 0
+          - labels: 'argo_ci_dependency_up{component="pull-agent",dependency="argo-server",lane="f",namespace="argo-ci",reason="admission_denied"}'
+            value: 0
+  - name: a pull agent that works, and lost a claim race, is up
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="list",code="200"}'
+        values: '0+1x30'
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="claim",code="200"}'
+        values: '0+1x30'
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="claim",code="409"}'
+        values: '0+1x30'
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="report",code="error"}'
+        values: '0+0x30'
+    promql_expr_test:
+      - expr: argo_ci:pull_agent_failing_requests:increase5m
+        eval_time: 10m
+        exp_samples: []
+      - expr: argo_ci_dependency_up{component="pull-agent"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci_dependency_up{component="pull-agent",dependency="argo-server",lane="pull-host-1",namespace="argo-ci",reason="ok"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIDependencyDown
+        exp_alerts: []
+  - name: a failing op that another op's 2xx does not hide
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="list",code="200"}'
+        values: '0+1x30'
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="report",code="403"}'
+        values: '0+1x30'
+    promql_expr_test:
+      - expr: argo_ci:pull_agent_failing_requests:increase5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'argo_ci:pull_agent_failing_requests:increase5m{lane="pull-host-1",op="report",code="403"}'
+            value: 5
+  - name: the pull agent's last success is its last 2xx, per lane
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="list",code="200"}'
+        values: '0+1x10 10x20'
+      - series: 'ci_agent_api_requests_total{lane="pull-host-1",op="claim",code="400"}'
+        values: '0+1x30'
+    promql_expr_test:
+      - expr: argo_ci:last_success_timestamp_seconds{component="pull-agent"}
+        eval_time: 25m
+        exp_samples:
+          - labels: 'argo_ci:last_success_timestamp_seconds{component="pull-agent",lane="pull-host-1",namespace="argo-ci"}'
+            value: 600
+  - name: a pull agent that stops getting 2xx reads as stale, one that works does not
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_api_requests_total{lane="stuck",op="list",code="200"}'
+        values: '0+1x5 5x30'
+      - series: 'ci_agent_api_requests_total{lane="ok",op="list",code="200"}'
+        values: '0+1x35'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x35'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x35'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgoCIComponentStale
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: pull-agent, lane: stuck}
+  # ArgoCISignalMissing for the pull agent: only a lane that polled in the
+  # last day and now reports nothing.
+  - name: a lane that polled and then went silent is missing
+    interval: 1m
+    input_series:
+      - series: 'ci_agent_polls_total{host="h",lane="pull-host-1"}'
+        values: '0+1x4 _x40'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x45'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x45'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x45'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCISignalMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: pull-agent, dependency: argo-server, lane: pull-host-1}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: pull-agent, lane: pull-host-1}
+
+  # The router and status reporting (#486).
+  - name: the router's admission denial and status reporting's 403 are named
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="router",dependency="kubernetes-api",reason="admission_denied"}'
+        values: '0x20'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="status-reporting",dependency="github-api",reason="forbidden_403"}'
+        values: '0x20'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="status-reporting",dependency="github-token-mint",reason="ok"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArgoCIDependencyDown
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: router, dependency: kubernetes-api, reason: admission_denied}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: status-reporting, dependency: github-api, reason: forbidden_403}
+  - name: runs ran but the router and status reporting say nothing
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Running"}'
+        values: '1x45'
+      - series: 'argo_ci_pull_decision_timestamp_seconds{namespace="argo-ci",run="r",lane="pull-host-1",check="c",result="claimed"}'
+        values: '0x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x45'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x45'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x45'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCISignalMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: router, dependency: kubernetes-api}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: status-reporting, dependency: github-api}
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, part: status-reporting}
+  - name: a quiet night is not a silent router or status reporter
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="ci-watch",dependency="kubernetes-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="reconciler",dependency="kubernetes-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x45'
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="poller",dependency="github-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_dependency_up{namespace="argo-ci",component="janitor",dependency="kubernetes-api",reason="ok"}'
+        values: '1x45'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x45'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="ci-janitor"}'
+        values: '0+60x45'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ArgoCISignalMissing
+        exp_alerts: []

@@ -1,0 +1,4 @@
+# Breaks alerts: an alert with no promtool tests.
+resources:
+  - ../../../../engine
+  - untested.yaml

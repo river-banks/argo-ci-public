@@ -1,0 +1,17 @@
+# Where the Engine's event sender and the check run poster reach the service:
+# http://run-record.<namespace>.svc:8080.
+apiVersion: v1
+kind: Service
+metadata:
+  name: run-record
+  namespace: $(RUN_RECORD_NAMESPACE)
+  labels:
+    app.kubernetes.io/name: run-record
+    app.kubernetes.io/part-of: argo-ci
+spec:
+  selector:
+    app.kubernetes.io/name: run-record
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

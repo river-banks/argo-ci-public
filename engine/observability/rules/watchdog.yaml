@@ -1,0 +1,136 @@
+# The watchdog (#1063): the few alerts that fire when Argo CI has stopped
+# posting checks, within 10 minutes, and say what broke in plain words. Each
+# carries page: "true". Since 29 Nov 2026 nobody is paged: the Overlay's
+# alert route sends them, like every Argo CI alert, to the healer
+# (heal/heal.sh, docs/self-heal.md), which fixes what it can and hands what
+# it can't to the agents that own CI (heal.yaml, ArgoCIHealGaveUp). The rest
+# of the Argo CI alerts (backlog.yaml, health.yaml) stay as they were.
+#
+#   ArgoCIPollerNotSucceeding  no github-poller run has succeeded for 10 min
+#   ArgoCIPollerFailingInARow  3 github-poller runs in a row did not succeed
+#   ArgoCIStatusesNotLanding   a PR head CI should check has waited 15 min
+#                              with no argo-ci/ Status from CI (end to end)
+#   ArgoCIWatchSilent          ci-watch, which feeds the first two, has not
+#                              read the cluster for 10 min (dead-man's switch)
+#
+# The poller alerts name the step that failed and the first error line of
+# its log (argo_ci_cron_last_failure_info, from ci-watch), when a run failed;
+# a run that never ends (a pod that can't be scheduled) has none, and the
+# alert says so. Tests: watchdog.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-watchdog
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: watchdog
+spec:
+  groups:
+    - name: argo-ci-watchdog
+      rules:
+        # Seconds since github-poller last succeeded, while ci-watch is
+        # reading (a silent ci-watch is ArgoCIWatchSilent's). ci-watch sees a
+        # succeeded run for 10 minutes before Argo deletes it, so a series
+        # that is missing while ci-watch reads means no success in that time:
+        # it reads as 601 s (just past the line), not as fine.
+        - record: argo_ci:poller_since_success_seconds
+          expr: >-
+            (
+              time() - max by (namespace) (argo_ci_cron_last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="github-poller"})
+              or on (namespace)
+              (601 * max by (namespace) (absent(argo_ci_cron_last_success_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="github-poller"})))
+            )
+            and on (namespace) (time() - max by (namespace) (argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) < 300)
+        - alert: ArgoCIPollerNotSucceeding
+          # Not while someone has suspended the poller on purpose
+          # (ArgoCICronSuspended says so after 2 hours).
+          expr: >-
+            (
+              (argo_ci:poller_since_success_seconds{namespace="$(CI_NAMESPACE)"} > 600)
+              * on (namespace) group_left (run, step, error)
+              max by (namespace, run, step, error) (argo_ci_cron_last_failure_info{namespace="$(CI_NAMESPACE)",cron="github-poller"})
+              or on (namespace)
+              (argo_ci:poller_since_success_seconds{namespace="$(CI_NAMESPACE)"} > 600)
+            )
+            unless on (namespace) (max by (namespace) (argo_ci_cron_suspended{namespace="$(CI_NAMESPACE)",cron="github-poller"}) == 1)
+          labels:
+            severity: critical
+            component: argo-ci
+            page: "true"
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocipollernotsucceeding
+            cause: "github-poller, which starts every Check and posts its Statuses, has not finished a good poll: new commits get no checks"
+            summary: "Argo CI: no github-poller run has succeeded for over 10 minutes{{ if $labels.step }}; step {{ $labels.step }} failed: {{ $labels.error }}{{ else }}; no run has failed, so a run is stuck (a pod that can't be scheduled?){{ end }}"
+            description: >-
+              New commits are not being checked. {{ if $labels.run }}The newest failed run is
+              {{ $labels.run }}, step {{ $labels.step }}: {{ $labels.error }}.{{ end }}
+              Check the poller's latest run in the Argo UI and the dependencies
+              ArgoCIDependencyDown names; the runbook lists the usual causes.
+        - alert: ArgoCIPollerFailingInARow
+          expr: >-
+            (
+              (max by (namespace) (argo_ci_cron_failures_in_a_row{namespace="$(CI_NAMESPACE)",cron="github-poller"}) >= 3)
+              * on (namespace) group_left (run, step, error)
+              max by (namespace, run, step, error) (argo_ci_cron_last_failure_info{namespace="$(CI_NAMESPACE)",cron="github-poller"})
+              or on (namespace)
+              (max by (namespace) (argo_ci_cron_failures_in_a_row{namespace="$(CI_NAMESPACE)",cron="github-poller"}) >= 3)
+            )
+          labels:
+            severity: critical
+            component: argo-ci
+            page: "true"
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocipollerfailinginarow
+            cause: "github-poller fails every run: its step's first error line says why"
+            summary: "Argo CI: github-poller failed {{ $value | humanize }} runs in a row{{ if $labels.step }}; step {{ $labels.step }}: {{ $labels.error }}{{ end }}"
+            description: >-
+              {{ $value | humanize }} polls in a row did not succeed, so checks are
+              late or missing. {{ if $labels.run }}Newest: {{ $labels.run }}, step
+              {{ $labels.step }}: {{ $labels.error }}.{{ end }}
+        # The end-to-end check: whatever broke (poller, run-record, a node,
+        # GitHub, the App), a head CI should check that waits 15 minutes with
+        # no argo-ci/ Status from CI is the outage people see. ci-pr-status
+        # reads every 5 minutes, so it pages 15 to 20 minutes after the push.
+        - alert: ArgoCIStatusesNotLanding
+          expr: max by (namespace, repo, pr) (argo_ci_pr_head_unchecked_seconds{namespace="$(CI_NAMESPACE)"}) > 900
+          labels:
+            severity: critical
+            component: argo-ci
+            page: "true"
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-overview
+            runbook_url: $(RUNBOOK)#argocistatusesnotlanding
+            cause: "CI has posted no argo-ci/ Status on an open PR's head for over 15 minutes: checks are not reaching GitHub"
+            summary: "Argo CI: {{ $labels.repo }}#{{ $labels.pr }} has waited {{ $value | humanizeDuration }} with no argo-ci/ check"
+            description: >-
+              The head of {{ $labels.repo }}#{{ $labels.pr }} has had no argo-ci/
+              Status from CI for {{ $value | humanizeDuration }}. The other
+              watchdog alerts usually say which part broke; if none fires, look
+              at the poller's latest run and the CI App's access to the repo.
+        # The dead-man's switch on ci-watch, from outside it: Prometheus pages
+        # when ci-watch's heartbeat (the time of its last good read) is over
+        # 5 minutes old, or gone, for 5 minutes: within 10 minutes of its
+        # last read. ArgoCIWatchDown (warning, 20 minutes) stays for the board.
+        - alert: ArgoCIWatchSilent
+          expr: >-
+            (time() - max by (namespace) (argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) > 300)
+            or on (namespace)
+            max by (namespace) (absent(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}))
+          for: 5m
+          labels:
+            severity: critical
+            component: argo-ci
+            page: "true"
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argociwatchsilent
+            cause: "ci-watch has stopped reading the cluster, so the poller alerts can't fire: its pod is down, stuck, OOMKilled or on a dead node"
+            summary: "Argo CI: ci-watch has not read the cluster for over 10 minutes, so CI is unwatched"
+            description: >-
+              ci-watch's heartbeat stopped. Until it is back, the poller alerts
+              are blind; ArgoCIStatusesNotLanding still works. kubectl -n
+              $(CI_NAMESPACE) get pods -l app.kubernetes.io/name=ci-watch -o wide
+              and its last termination reason.

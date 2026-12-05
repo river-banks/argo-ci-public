@@ -1,0 +1,60 @@
+{
+ "repo": "octo-org/octo-repo",
+ "bands": [
+  "every repo",
+  "repos like this one",
+  "this repo only"
+ ],
+ "pulls": [
+  {
+   "pr": 7,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "title": "Fix the retry loop so a slow server does not hang the build",
+   "git_title": "fix: bound retry loop (#7)",
+   "seen": "2026-11-08T12:00:00Z",
+   "active_at": "2026-11-08T12:07:19Z",
+   "bands": {
+    "every repo": {
+     "state": "Failed",
+     "count": 2,
+     "report_only": true
+    },
+    "repos like this one": {
+     "state": "Failed",
+     "count": 2,
+     "report_only": false
+    },
+    "this repo only": {
+     "state": "Queued",
+     "count": 3,
+     "report_only": false
+    }
+   }
+  },
+  {
+   "pr": 9,
+   "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "title": "Add a licence file",
+   "git_title": "docs: add licence",
+   "seen": "2026-11-08T10:00:00Z",
+   "active_at": "2026-11-08T10:02:00Z",
+   "bands": {
+    "every repo": {
+     "state": "Passed",
+     "count": 2,
+     "report_only": false
+    },
+    "repos like this one": {
+     "state": "none",
+     "count": 0,
+     "report_only": false
+    },
+    "this repo only": {
+     "state": "Running",
+     "count": 1,
+     "report_only": false
+    }
+   }
+  }
+ ]
+}

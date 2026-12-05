@@ -1,0 +1,3 @@
+# Breaks purity: its Engine (engine/) names the lab's registry.
+resources:
+  - engine

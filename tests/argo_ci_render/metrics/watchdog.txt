@@ -1,0 +1,2 @@
+# Recorded by engine/observability/rules/watchdog.yaml (#1063).
+argo_ci:poller_since_success_seconds

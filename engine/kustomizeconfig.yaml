@@ -1,0 +1,89 @@
+# kustomize knows where images and $(VARS) sit only in the built-in kinds.
+# These are the Engine's other fields that hold one.
+images:
+  - kind: WorkflowTemplate
+    path: spec/templates/script/image
+  - kind: WorkflowTemplate
+    path: spec/templates/container/image
+  - kind: WorkflowTemplate
+    path: spec/templates/sidecars/image
+  # A plain Check's fetch (repo-ci.yaml run-plain).
+  - kind: WorkflowTemplate
+    path: spec/templates/initContainers/image
+  - kind: CronWorkflow
+    path: spec/workflowSpec/templates/script/image
+  # The Nightly Scan's clone (nightly-scan.yaml).
+  - kind: CronWorkflow
+    path: spec/workflowSpec/templates/initContainers/image
+varReference:
+  - path: metadata/namespace
+  - kind: RoleBinding
+    path: subjects/namespace
+  - kind: Role
+    path: rules/resourceNames
+  - kind: CronWorkflow
+    path: spec/workflowSpec/arguments/parameters/value
+  - kind: CronWorkflow
+    path: spec/workflowSpec/templates/priorityClassName
+  - kind: Deployment
+    path: spec/template/spec/priorityClassName
+  - kind: WorkflowTemplate
+    path: spec/templates/priorityClassName
+  - kind: CronWorkflow
+    path: spec/workflowSpec/templates/script/source
+  - kind: CronWorkflow
+    path: spec/workflowSpec/templates/resource/manifest
+  - kind: WorkflowTemplate
+    path: spec/templates/script/env/value
+  # The poller and the janitor take record-send and record-url here.
+  - kind: CronWorkflow
+    path: spec/workflowSpec/templates/script/env/value
+  - kind: WorkflowTemplate
+    path: spec/templates/script/source
+  - kind: WorkflowTemplate
+    path: spec/templates/resource/manifest
+  - kind: WorkflowTemplate
+    path: spec/volumes/secret/secretName
+  # The install label of the Time to Start and Time to Feedback metrics.
+  - kind: WorkflowTemplate
+    path: spec/metrics/prometheus/labels/value
+  - kind: WorkflowTemplate
+    path: spec/templates/metrics/prometheus/labels/value
+  # And of the poller's Time to Notice.
+  - kind: CronWorkflow
+    path: spec/workflowSpec/templates/metrics/prometheus/labels/value
+  # ci-vm-start's delete guard names its ServiceAccount (rbac.yaml).
+  - kind: ValidatingAdmissionPolicy
+    path: spec/matchConditions/expression
+  - kind: ValidatingAdmissionPolicy
+    path: spec/validations/message
+  - kind: ValidatingAdmissionPolicyBinding
+    path: spec/matchResources/namespaceSelector/matchLabels
+  # The healer's guard reads github-poller from the CI namespace (rbac.yaml).
+  - kind: ValidatingAdmissionPolicyBinding
+    path: spec/paramRef/namespace
+  - kind: PolicyException
+    path: spec/match/any/resources/namespaces
+  - kind: CiliumNetworkPolicy
+    path: spec/ingress/fromEndpoints/matchLabels
+  - kind: CiliumNetworkPolicy
+    path: spec/egress/toEndpoints/matchLabels
+  - kind: PrometheusRule
+    path: spec/groups/rules/expr
+  - kind: PrometheusRule
+    path: spec/groups/rules/for
+  - kind: PrometheusRule
+    path: spec/groups/rules/annotations
+  - kind: PrometheusRule
+    path: spec/groups/rules/labels
+  - kind: PodMonitor
+    path: spec/namespaceSelector/matchNames
+  - kind: PodMonitor
+    path: spec/podMetricsEndpoints/relabelings/replacement
+# ConfigMap data takes the vars too, so a dashboard defaults its namespace
+# variable to $(CI_NAMESPACE) and can link to $(ARGO_UI) or $(GRAFANA)
+# (observability/dashboards/). This reaches every ConfigMap, Check scripts
+# included: a script that needs a literal $(NAME) for a declared var must
+# write it another way.
+  - kind: ConfigMap
+    path: data

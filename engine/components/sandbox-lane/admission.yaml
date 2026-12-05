@@ -1,0 +1,38 @@
+# The Sandbox Lane's guard. A Sandbox pod runs the pull request's code, so
+# it must never run on the node's own kernel: a pod in the namespace
+# labelled argo-ci/lane: sandbox (run-sandbox in repo-ci-vm.yaml) must use
+# the Sandbox Lane's RuntimeClass (the Overlay's sandbox-runtime-class). It
+# comes with the Sandbox Lane and can't be left out of it (the render
+# test's sandbox-lane rule).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: argo-ci-sandbox-runtime
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        # UPDATE too, so a label added later can't skip the check.
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        !has(object.metadata.labels) ||
+        !('argo-ci/lane' in object.metadata.labels) ||
+        object.metadata.labels['argo-ci/lane'] != 'sandbox' ||
+        object.spec.?runtimeClassName.orValue('') == '$(SANDBOX_RUNTIME_CLASS)'
+      message: In $(CI_NAMESPACE), a Sandbox Lane pod must run under RuntimeClass $(SANDBOX_RUNTIME_CLASS).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: argo-ci-sandbox-runtime
+spec:
+  policyName: argo-ci-sandbox-runtime
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: $(CI_NAMESPACE)

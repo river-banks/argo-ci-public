@@ -1,0 +1,862 @@
+# Every 3 minutes: start repo-ci again for a commit that CI already ran,
+# when either
+#
+#   - CI itself broke on it (argo-ci/all is "error" and starts "CI broke",
+#     from the exit handler of repo-ci or its vm run: the clone, a pod or
+#     the cluster failed before the checks could give a result). Once per
+#     commit, on its own.
+#   - someone asked on the PR: a comment with a line that starts
+#     `/argo-ci rerun`, from the repo's owner, a member, a collaborator
+#     or anyone else with write access to it,
+#     newer than CI's newest status on the PR's head. Once per comment.
+#     A pending status also needs its exact linked completed Failed/Error run,
+#     or a finished run whose finished vm run Failed, Errored or was
+#     preempted (a Terminate skips the exit handler that would close it),
+#     or a finished run whose vm run is gone (ci-janitor deleted it after
+#     a stop, #1123, or it has been pending 10 minutes).
+#     The PR gets a comment when the re-run starts (or can't), so a thread
+#     that asked is woken; ci-report comments the result.
+#   - ci-janitor stopped its run to make room for an Urgent run
+#     (argo-ci/preempted, janitor.yaml). Once per stop, on its own, also
+#     when its argo-ci/all was left pending by a Terminate.
+#   - ci-janitor cleared it as hung: its VM step made no progress
+#     (argo-ci/vm-stalled, rule 1c) or it ran past stop-after
+#     (argo-ci/janitor-stopped with no cause, or a "hung" one). Once per
+#     commit, on its own, sharing the one automatic re-run with "CI broke"
+#     (29 Nov 2026: a hung run was cleared and nothing ran the commit again).
+#   - a repo on the direct route (the Overlay's direct-route-repos): the
+#     pull host answers /argo-ci rerun itself. If it hasn't, rerun-takeover
+#     seconds (5 minutes) after a comment and the commit's run has ended,
+#     the cluster takes the commit over ("cluster: took over from <host>
+#     ..., rerun comment N") and runs it (29 Nov 2026: a
+#     PR's re-runs at 11:11 and 11:16 were never picked up,
+#     and nothing said so for 3 hours).
+#     Not on a pull-only repo (direct-route-pull-only-repos, #1331): there
+#     the comment waits for the pull host, and the PR is told so once.
+#
+# The two re-runs on its own keep to github-poller's start bound
+# (ci-limits run-starts-per-hour, #1069): while the repo has made that many
+# runs in the last hour, they wait for a later sweep with nothing posted. A
+# re-run asked in a comment is not held: a person asked for it. Nor is one
+# of a PR with the fast label (ci-priority), as with github-poller's bound.
+#
+# So an agent with no cluster login never needs a person to re-run CI for
+# it: it reads why from the commit's statuses and comments to re-run. A
+# check that ran and failed is not retried on its own: that is the PR's
+# to fix.
+#
+# A commit's run is named after the commit (github-poller), so the old,
+# finished run is deleted first and the new one takes the same name: the
+# poller then neither starts it twice nor stops it as superseded. Its vm run
+# (<name>-vm, repo-ci-vm.yaml) is deleted first, so the new run can make a
+# fresh one under that name. Their statuses on GitHub (and why it broke)
+# stay. Whether a commit was retried or a comment answered is read back
+# from CI's own statuses ("Re-run ..."), so nothing is kept in the cluster
+# and a poll that dies half way is caught up by the next one.
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ci-rerun
+  namespace: $(CI_NAMESPACE)
+spec:
+  schedules:
+    - "*/3 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  workflowSpec:
+    entrypoint: rerun
+    serviceAccountName: ci-rerun
+    activeDeadlineSeconds: 600
+    ttlStrategy:
+      secondsAfterSuccess: 600
+      # Failed and Error runs (Argo's secondsAfterFailure misses Error).
+      secondsAfterCompletion: 86400
+    podGC:
+      strategy: OnWorkflowSuccess
+    arguments:
+      parameters:
+        # The same Urgent paths as github-poller's: the Overlay's fast-paths.
+        - name: fast-paths
+          value: "$(FAST_PATHS)"
+        # One word: no spaces.
+        - name: fast-label
+          value: ci-priority
+        - name: tier-urgent
+          value: "$(TIER_URGENT)"
+        - name: tier-ci-main
+          value: "$(TIER_CI_MAIN)"
+        - name: tier-normal
+          value: "$(TIER_NORMAL)"
+        # "true" logs what it would re-run and changes nothing.
+        - name: dry-run
+          value: "false"
+    volumes:
+      - name: github-app
+        secret:
+          secretName: ci-github-app
+          defaultMode: 0400
+      - name: ci-scripts
+        configMap:
+          name: ci-scripts
+      # The Checks, for the same Watched Repos as github-poller's.
+      - name: ci-checks
+        configMap:
+          name: ci-checks
+      # run-starts-per-hour (limits.yaml): the start bound.
+      - name: ci-limits
+        configMap:
+          name: ci-limits
+    podMetadata:
+      labels:
+        app.kubernetes.io/part-of: argo-ci
+    securityContext:
+      seccompProfile:
+        type: RuntimeDefault
+
+    templates:
+      # A pod stuck on a node whose network isn't ready costs one try of 4
+      # minutes, not the whole run; the retry avoids that node. Interrupted
+      # requests are resumed from the statuses, so repeating is safe.
+      - name: rerun
+        activeDeadlineSeconds: 280
+        retryStrategy:
+          limit: 1
+          retryPolicy: Always
+          backoff:
+            duration: 5s
+          affinity:
+            nodeAntiAffinity: {}
+        # Empty: the cluster's default class. The Overlay's
+        # control-priority-class keeps this pod scheduled on a full node.
+        priorityClassName: $(CONTROL_PRIORITY_CLASS)
+        # Argo's init and wait helpers ask 10m CPU instead of the
+        # controller's 100m executor default, which Git can't reach
+        # (pods-inside-quota). The wait sidecar used about 1m CPU on
+        # 30 Nov 2026 (Prometheus, 5m rates), and these pods run every
+        # few minutes on a worker that needed CPU freed for the
+        # kubelet reserve (#1133). No wait container is deleted here:
+        # script templates have one.
+        podSpecPatch: '{"initContainers": [{"name": "init", "resources": {"requests": {"cpu": "10m", "memory": "64Mi"}}}], "containers": [{"name": "wait", "resources": {"requests": {"cpu": "10m", "memory": "64Mi"}}}]}'
+        script:
+          image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh]
+          env:
+            - name: DRY_RUN
+              value: "{{workflow.parameters.dry-run}}"
+            - name: FAST_PATHS
+              value: "{{workflow.parameters.fast-paths}}"
+            - name: FAST_LABEL
+              value: "{{workflow.parameters.fast-label}}"
+            - name: TIER_URGENT
+              value: "{{workflow.parameters.tier-urgent}}"
+            - name: TIER_CI_MAIN
+              value: "{{workflow.parameters.tier-ci-main}}"
+            - name: TIER_NORMAL
+              value: "{{workflow.parameters.tier-normal}}"
+            # The direct route (docs/direct-route.md): its login and the
+            # repos it claims, as github-poller has them. Empty: off.
+            - name: DIRECT_ROUTE_LOGIN
+              value: "$(DIRECT_ROUTE_LOGIN)"
+            - name: DIRECT_ROUTE_REPOS
+              value: "$(DIRECT_ROUTE_REPOS)"
+            # The repos whose required argo-ci/all only the pull host can
+            # post (direct-route-pull-only-repos): a comment the pull host
+            # left unanswered is never taken over. Empty: none.
+            - name: DIRECT_ROUTE_PULL_ONLY
+              value: "$(DIRECT_ROUTE_PULL_ONLY)"
+            # Seconds a /argo-ci rerun on a direct-route repo waits for the
+            # pull host to answer before the cluster takes it over.
+            - name: RERUN_TAKEOVER
+              value: "300"
+          volumeMounts:
+            - name: github-app
+              mountPath: /github-app
+              readOnly: true
+            - name: ci-scripts
+              mountPath: /ci-scripts
+              readOnly: true
+            - name: ci-checks
+              mountPath: /ci-checks
+              readOnly: true
+            - name: ci-limits
+              mountPath: /ci-limits
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: "1"
+              memory: 128Mi
+          source: |
+            set -eu
+            . /ci-scripts/github.sh
+            sa=/var/run/secrets/kubernetes.io/serviceaccount
+            # The Install's namespace, the pod's own. The re-run is created
+            # there, in the URL and in its metadata alike.
+            ns=$(cat "$sa/namespace")
+            url="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/$ns/workflows"
+            RUN_URL=$(ARGO_UI)/workflows/$(CI_NAMESPACE)
+            kube() { curl -fsS --connect-timeout 10 --max-time 60 --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat "$sa/token")" "$@"; }
+            # The start bound (#1069; github-poller's find counts the same
+            # way): the names of the runs made in the last hour. 0, empty or
+            # not a number: no bound. A list that fails holds every re-run on
+            # its own until a sweep can read it; nothing is posted, so none is
+            # lost.
+            START_CAP=$(cat /ci-limits/run-starts-per-hour 2>/dev/null || true)
+            case "$START_CAP" in "" | *[!0-9]*) START_CAP=0 ;; esac
+            recent_names=
+            if [ "$START_CAP" -gt 0 ]; then
+              if _l=$(kube -H 'Accept: application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1' \
+                    "$url?labelSelector=app.kubernetes.io/part-of%3Dargo-ci") \
+                  && printf '%s' "$_l" | jq -e '.items | type == "array"' >/dev/null \
+                  && recent_names=$(printf '%s' "$_l" | jq -r --argjson now "$(date +%s)" '.items[].metadata
+                    | .name as $n | (if (.creationTimestamp // "") != "" then [.creationTimestamp | fromdate] else [] end)
+                      + ((.annotations // {})["argo-ci/earlier-starts"] // "" | [split(" ")[] | tonumber?])
+                    | .[] | select($now - . < 3600) | $n'); then :
+              else
+                echo "can't list the runs: re-runs on their own wait for the next sweep" >&2
+                recent_names=unknown
+              fi
+            fi
+            # held REPO: 0 when REPO is at the start bound. Every start counts:
+            # a re-run deletes its old run and takes its name, so it carries the
+            # old run's start times in argo-ci/earlier-starts (below), and a run
+            # deleted this sweep stays in the list beside its re-run.
+            held() {
+              [ "$START_CAP" -gt 0 ] || return 1
+              [ "$recent_names" != unknown ] || return 0
+              _n=$(printf '%s\n' "$recent_names" \
+                | grep -c "^ci-$(printf '%s' "$1" | tr 'A-Z/_.' 'a-z---')-[0-9a-f]\{12\}\$" || true)
+              [ "$_n" -ge "$START_CAP" ]
+            }
+            # done_run NAME: 0 if no run NAME exists or it has finished.
+            done_run() {
+              code=$(curl -sS --connect-timeout 10 --max-time 60 -o /tmp/run.json -w '%{http_code}' --cacert "$sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$sa/token")" "$url/$1") || return 1
+              [ "$code" = 404 ] && return 0
+              [ "$code" = 200 ] || return 1
+              jq -e '.metadata.labels["workflows.argoproj.io/completed"] == "true"' /tmp/run.json >/dev/null
+            }
+            # A missed exit handler can leave a failed run's status pending:
+            # still "Queued" (linked to the run without its uid, as the
+            # poller left it) or "Running" (linked with the uid).
+            terminal_pending_run() {
+              code=$(curl -sS --connect-timeout 10 --max-time 60 -o /tmp/run.json -w '%{http_code}' --cacert "$sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$sa/token")" "$url/$name") || return 1
+              [ "$code" = 200 ] || return 1
+              target=$(printf '%s' "$all" | jq -r '.target_url // ""')
+              jq -e --arg repo "$repo" --arg sha "$sha" --arg ref "$ref" \
+                --arg target "$target" --arg base "$RUN_URL/$name?uid=" --arg bare "$RUN_URL/$name" '
+                  .metadata.labels["workflows.argoproj.io/completed"] == "true"
+                  and (.status.phase | IN("Failed", "Error"))
+                  and .metadata.annotations["argo-ci/janitor"] != "skip"
+                  and .spec.workflowTemplateRef.name == "repo-ci"
+                  and (.metadata.uid | type == "string" and length > 0)
+                  and ($target == ($base + .metadata.uid) or $target == $bare)
+                  and ([.spec.arguments.parameters[] | select(.name == "repo") | .value] == [$repo])
+                  and ([.spec.arguments.parameters[] | select(.name == "sha") | .value] == [$sha])
+                  and ([.spec.arguments.parameters[] | select(.name == "ref") | .value] == [$ref])
+                ' /tmp/run.json >/dev/null
+            }
+            # terminal_vm_run: 0 if run $name and its vm run $name-vm (the
+            # same commit's) have both finished, and the vm run Failed or
+            # Errored or was stopped for an Urgent run (argo-ci/preempted).
+            # ci-janitor's Terminate runs no exit handler, so a preempted vm
+            # run it terminates leaves argo-ci/all pending while its parent
+            # Succeeded and nothing runs for the commit (#1114: 12b637a on
+            # #1103 said "still going" to every /argo-ci rerun).
+            terminal_vm_run() {
+              code=$(curl -sS --connect-timeout 10 --max-time 60 -o /tmp/vm.json -w '%{http_code}' --cacert "$sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$sa/token")" "$url/$name-vm") || return 1
+              [ "$code" = 200 ] || return 1
+              jq -e --arg repo "$repo" --arg sha "$sha" --arg parent "$name" '
+                  .metadata.labels["workflows.argoproj.io/completed"] == "true"
+                  and .metadata.labels["argo-ci/parent"] == $parent
+                  and (.metadata.annotations // {})["argo-ci/janitor"] != "skip"
+                  and (((.status.phase // "") | IN("Failed", "Error"))
+                    or ((.metadata.annotations // {})["argo-ci/preempted"] // "") != "")
+                  and ([.spec.arguments.parameters[]? | select(.name == "repo") | .value] == [$repo])
+                  and ([.spec.arguments.parameters[]? | select(.name == "sha") | .value] == [$sha])
+                ' /tmp/vm.json >/dev/null || return 1
+              code=$(curl -sS --connect-timeout 10 --max-time 60 -o /tmp/vm-parent.json -w '%{http_code}' --cacert "$sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$sa/token")" "$url/$name") || return 1
+              [ "$code" = 200 ] || return 1
+              jq -e --arg repo "$repo" --arg sha "$sha" '
+                  .metadata.labels["workflows.argoproj.io/completed"] == "true"
+                  and (.metadata.annotations // {})["argo-ci/janitor"] != "skip"
+                  and ([.spec.arguments.parameters[]? | select(.name == "repo") | .value] == [$repo])
+                  and ([.spec.arguments.parameters[]? | select(.name == "sha") | .value] == [$sha])
+                ' /tmp/vm-parent.json >/dev/null
+            }
+            # lost_vm_run: 0 if run $name (the same commit's) has ended
+            # and its vm run $name-vm is gone, and either ci-janitor marked
+            # $name as it deleted a preempted vm run (argo-ci/vm-lost,
+            # janitor.sh hand_over), or $name ended (Succeeded, Failed or
+            # Errored: a hung vm run deleted on its age is not handed over)
+            # 10 minutes ago and
+            # argo-ci/all has been pending 10 minutes ($1: true or false).
+            # #1123: 8d5255f's vm run, stopped for an Urgent run, was
+            # deleted by ci-janitor before it ended, and every /argo-ci
+            # rerun was told "still running" until the parent's ttl, 2
+            # hours on. The 10 minutes keep out a parent that has only just
+            # ended (its vm run is made before it ends, and a re-run of the
+            # commit makes both anew); the vm run is read before and after
+            # the parent, so one made in between is seen.
+            lost_vm_run() {
+              gone "$name-vm" || return 1
+              code=$(curl -sS --connect-timeout 10 --max-time 60 -o /tmp/lost-parent.json -w '%{http_code}' --cacert "$sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$sa/token")" "$url/$name") || return 1
+              [ "$code" = 200 ] || return 1
+              jq -e --arg repo "$repo" --arg sha "$sha" --argjson old "$1" --argjson now "$(date +%s)" '
+                  .metadata.labels["workflows.argoproj.io/completed"] == "true"
+                  and (.metadata.annotations // {})["argo-ci/janitor"] != "skip"
+                  and ([.spec.arguments.parameters[]? | select(.name == "repo") | .value] == [$repo])
+                  and ([.spec.arguments.parameters[]? | select(.name == "sha") | .value] == [$sha])
+                  and (((.metadata.annotations // {})["argo-ci/vm-lost"] // "") != ""
+                    or ($old and ((.status.phase // "") | IN("Succeeded", "Failed", "Error"))
+                      and ((.status.finishedAt // "") | try (fromdate < $now - 600) catch false)))
+                ' /tmp/lost-parent.json >/dev/null || return 1
+              gone "$name-vm"
+            }
+            # run_state NAME: what run NAME is now: live (there, not ended),
+            # ended, gone (404), or unknown (the read failed).
+            run_state() {
+              code=$(curl -sS --connect-timeout 10 --max-time 60 -o /tmp/unfinished.json -w '%{http_code}' --cacert "$sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$sa/token")" "$url/$1") || { echo unknown; return 0; }
+              case "$code" in
+                404) echo gone ;;
+                200) _done=$(jq -r '.metadata.labels["workflows.argoproj.io/completed"] // ""' /tmp/unfinished.json 2>/dev/null) \
+                       || { echo unknown; return 0; }
+                     if [ "$_done" = true ]; then echo ended; else echo live; fi ;;
+                *) echo unknown ;;
+              esac
+            }
+            # preempted NAME: 0 if run NAME has finished and ci-janitor
+            # stopped it to make room for an Urgent run.
+            preempted() {
+              code=$(curl -sS --connect-timeout 10 --max-time 60 -o /tmp/preempted.json -w '%{http_code}' --cacert "$sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$sa/token")" "$url/$1") || return 1
+              [ "$code" = 200 ] || return 1
+              jq -e '.metadata.labels["workflows.argoproj.io/completed"] == "true"
+                and ((.metadata.annotations // {})["argo-ci/preempted"] // "") != ""' /tmp/preempted.json >/dev/null
+            }
+            gone() {
+              code=$(curl -sS --connect-timeout 10 --max-time 60 -o /dev/null -w '%{http_code}' --cacert "$sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$sa/token")" "$url/$1") || return 1
+              [ "$code" = 404 ]
+            }
+            # drop NAME: delete run NAME if it exists, and wait (30s at most)
+            # until it is gone.
+            drop() {
+              gone "$1" && return 0
+              kube -X DELETE "$url/$1" >/dev/null || { echo "skip $name: couldn't delete $1" >&2; return 1; }
+              i=0
+              until gone "$1"; do
+                i=$((i + 1))
+                [ "$i" -le 15 ] || break
+                sleep 2
+              done
+              gone "$1" || { echo "skip $name: $1 still there; next poll" >&2; return 1; }
+            }
+
+            # asked: the newest /argo-ci rerun comment on PR $pr by someone
+            # with write access, newer than $newest, or nothing. The PR's
+            # updated_at moves with each new comment, so its comments are
+            # read only when it might hold a new one. GitHub tells CI's App
+            # a private org member is only a CONTRIBUTOR (or NONE), so an
+            # author not shown as OWNER, MEMBER or COLLABORATOR is looked
+            # up: their permission on the repo must be write or admin. Bots
+            # are never looked up, each login at most once, and at most 5
+            # per poll, so comment spam can't spend CI's GitHub calls.
+            # asked AGE: only a comment at least AGE seconds old (default 0).
+            asked() {
+              [ -n "$pr" ] && printf '%s' "$h" | jq -e --arg t "$newest" '.updated > $t' >/dev/null || return 0
+              gh_api GET "/repos/$repo/issues/$pr/comments?per_page=100&since=$newest" \
+                | jq -r --arg t "$newest" --argjson age "${1:-0}" --argjson now "$(date +%s)" '[.[]
+                    | select(.created_at > $t
+                      and ($age == 0 or (.created_at | fromdate) <= $now - $age)
+                      and (.body | test("(^|\n)\\s*/argo-ci rerun\\b")))]
+                  | sort_by(-.id) | .[]
+                  | [.id, .user.login, .author_association] | @tsv' \
+                | { seen=" " looked=0
+                  while IFS="$(printf '\t')" read -r cid login assoc; do
+                    case "$assoc" in
+                      OWNER|MEMBER|COLLABORATOR) ;;
+                      *) case "$login" in *"[bot]"|"") continue ;; esac
+                         case "$seen" in *" $login "*) continue ;; esac
+                         [ "$looked" -lt 5 ] || continue
+                         seen="$seen$login " looked=$((looked + 1))
+                         gh_api GET "/repos/$repo/collaborators/$login/permission" \
+                           | jq -e '.permission | IN("admin", "write")' >/dev/null 2>&1 || continue ;;
+                    esac
+                    echo "$cid"
+                    break
+                  done; } || true
+            }
+            # ack REPO REF WHY TEXT: answers a /argo-ci rerun comment on the
+            # PR. A commit status wakes no one; a PR comment does, through
+            # the PR subscription (ci-report posts the result the same way).
+            # Only for a re-run someone asked for (WHY names the comment) on
+            # a PR head. Best effort, like ci-report's: it needs the App's
+            # Pull requests: write permission, and never fails the poll.
+            # The status "Re-run asked in comment N" was posted first, so
+            # a comment is answered once.
+            ack() {
+              case "$3" in
+                "Re-run asked in comment "*) _cid=${3#Re-run asked in comment } ;;
+                "cluster: took over from "*", rerun comment "*) _cid=${3##*, rerun comment } ;;
+                *) return 0 ;;
+              esac
+              _cid=${_cid%% *}
+              pr_comment "$1" "$2" "$_cid" "$4"
+            }
+            # route_repo REPO: 0 if the direct route claims REPO.
+            route_repo() {
+              [ -n "${DIRECT_ROUTE_LOGIN:-}" ] || return 1
+              printf ' %s ' "$DIRECT_ROUTE_REPOS" | tr 'A-Z' 'a-z' \
+                | grep -qF " $(printf '%s' "$1" | tr 'A-Z' 'a-z') "
+            }
+            # who_for REPO: whose statuses count for REPO: CI's own login,
+            # and the pull host's on a direct-route repo.
+            who_for() {
+              if route_repo "$1"; then printf '%s %s' "$me_cached" "$DIRECT_ROUTE_LOGIN"; else printf '%s' "$me_cached"; fi
+            }
+            # cleared_hung NAME: 0 if run NAME has finished and ci-janitor
+            # cleared it as hung: rule 1c's argo-ci/vm-stalled, or its own
+            # stop with no cause or a "hung" one. Not a pod that can't start
+            # or a quarantined Check (a re-run fails the same way), nor a
+            # pre-emption (preempted, above).
+            cleared_hung() {
+              code=$(curl -sS --connect-timeout 10 --max-time 60 -o /tmp/hung.json -w '%{http_code}' --cacert "$sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$sa/token")" "$url/$1") || return 1
+              [ "$code" = 200 ] || return 1
+              jq -e '.metadata.labels["workflows.argoproj.io/completed"] == "true"
+                and ((.metadata.annotations // {}) as $a
+                  | ($a["argo-ci/preempted"] // "") == ""
+                  and (($a["argo-ci/vm-stalled"] // "") != ""
+                    or (($a["argo-ci/janitor-stopped"] // "") != ""
+                      and (($a["argo-ci/cause"] // "") | . == "" or startswith("hung")))))' /tmp/hung.json >/dev/null
+            }
+            # pr_comment REPO REF CID TEXT: the comment that answers comment
+            # CID, marked <!-- argo-ci-rerun:CID --> so answered() finds it.
+            pr_comment() {
+              case "$2" in pull/[0-9]*) ;; *) return 0 ;; esac
+              gh_api POST "/repos/$1/issues/${2#pull/}/comments" "$(jq -nc \
+                --arg b "$(printf '<!-- argo-ci-rerun:%s -->\n%s' "$3" "$4")" '{body: $b}')" >/dev/null \
+                && echo "commented on $1 $2: $4" >&2 \
+                || echo "couldn't comment on $1 $2 (the App needs Pull requests: write); statuses are set" >&2
+            }
+            # answered CID: 0 if CI already answered comment CID on PR $pr
+            # (a comment marked <!-- argo-ci-rerun:CID -->, newer than
+            # $newest). Reads every page, at most 10; a PR with more than
+            # that counts as answered, so a miss can't post on every poll.
+            answered() {
+              _page=1
+              while [ "$_page" -le 10 ]; do
+                _c=$(gh_api GET "/repos/$repo/issues/$pr/comments?per_page=100&since=$newest&page=$_page") || return 0
+                printf '%s' "$_c" | jq -e --arg m "<!-- argo-ci-rerun:$1 -->" \
+                  'any(.[]?; (.body // "") | startswith($m))' >/dev/null 2>&1 && return 0
+                [ "$(printf '%s' "$_c" | jq 'length' 2>/dev/null || echo 0)" -ge 100 ] || return 1
+                _page=$((_page + 1))
+              done
+              return 0
+            }
+            # The same Watched Repos as github-poller (watched_repos in
+            # scripts.yaml). As there, a repo with Checks that CI can't see
+            # is named in the log, and the run fails once the rest are done.
+            poll_start=$(date +%s)
+            over() { [ $(( $(date +%s) - poll_start )) -ge "$1" ]; }
+            found=0
+            repos=$(watched_repos) || found=$?
+            case "$found" in
+              0|2) ;;
+              *) echo "can't find the Watched Repos" >&2; exit 1 ;;
+            esac
+            # Start at a different repo each poll, so a poll that runs out of
+            # time (below) doesn't always leave the same repos for last.
+            repos=$(printf '%s\n' $repos | awk -v k="$(( $(date +%s) / 180 ))" \
+              '{ r[NR] = $0 } END { for (i = 0; i < NR; i++) print r[(i + k) % NR + 1] }')
+            # Per repo the loop below makes four GitHub calls before it looks
+            # at a commit (a token, the default branch, the open PRs, the
+            # branch's head) and one more per commit for its statuses, one
+            # after another at about a second each. With 30 or more watched
+            # repos that used up the whole 4 minutes before the loop reached
+            # the later ones (6 Nov 2026: every poll failed at its deadline,
+            # so /argo-ci rerun on a PR in a later repo was never
+            # answered), the same cost github-poller met on 4 Nov. So these
+            # calls, which don't depend on another repo, are made 8 repos at
+            # a time first, into files, and the statuses of a repo's commits
+            # 8 at a time; the loop reads a file and makes the call itself
+            # only if there is none. A repo with no commit yet (GitHub
+            # answers 409 "Git Repository is empty") has no PR and no
+            # branch to re-run, so it is skipped.
+            pf=$(mktemp -d)
+            pf_dir() { printf '%s/%s' "$pf" "$(printf '%s' "$1" | tr / _)"; }
+            prefetch_repo() {
+              d=$(pf_dir "$1"); mkdir -p "$d"
+              TOKEN=$(installation_token "$1") || return 0
+              [ -n "$TOKEN" ] || return 0
+              printf '%s' "$TOKEN" >"$d/token"
+              b=$(gh_api GET "/repos/$1" | jq -r .default_branch) && [ -n "$b" ] || return 0
+              printf '%s' "$b" >"$d/branch"
+              gh_api GET "/repos/$1/pulls?state=open&per_page=100" >"$d/pulls.tmp" && mv "$d/pulls.tmp" "$d/pulls"
+              if gh_api GET "/repos/$1/commits/$b" >"$d/commit.tmp" 2>"$d/commit.err"; then
+                mv "$d/commit.tmp" "$d/commit"
+              elif grep -q 'HTTP 409' "$d/commit.err"; then
+                : >"$d/empty"
+              fi
+              return 0
+            }
+            # repo_heads REPO DIR BRANCH: one compact JSON object a line for
+            # each open PR head of REPO and for its default branch, from the
+            # files prefetch_repo left in DIR, else from GitHub. Needs $TOKEN.
+            repo_heads() {
+              { if [ -s "$2/pulls" ]; then cat "$2/pulls"; else gh_api GET "/repos/$1/pulls?state=open&per_page=100"; fi; } \
+                | jq -c --arg r "$1" --arg fl "$FAST_LABEL" '.[] | select((.head.repo.full_name | ascii_downcase) == ($r | ascii_downcase))
+                    | {sha: .head.sha, ref: ("pull/" + (.number | tostring)),
+                       pr: .number, updated: .updated_at, labels: [.labels[]?.name | select(. == $fl)]}'
+              { if [ -s "$2/commit" ]; then cat "$2/commit"; else gh_api GET "/repos/$1/commits/$3"; fi; } \
+                | jq -c --arg b "$3" '{sha: .sha, ref: $b, pr: null, updated: "", labels: []}'
+            }
+            n=0
+            for repo in $repos; do
+              # Past 90 s no more are started: the loop below reads the rest
+              # itself, one at a time, each followed by its re-run, so a slow
+              # or rate-limited repo can't leave the poll with no time to act.
+              over 90 && break
+              prefetch_repo "$repo" 2>"$(pf_dir "$repo").err" &
+              n=$((n + 1))
+              [ $((n % 8)) -ne 0 ] || wait
+            done
+            wait
+            echo "prefetched $n repos, $(( $(date +%s) - poll_start ))s in" >&2
+            # What the prefetch calls said (GitHub waits, errors) used to be
+            # thrown away, so a poll that stalled there left nothing to read.
+            cat "$pf"/*.err 2>/dev/null | head -c 3000 | sed 's/^/prefetch: /' >&2 || true
+            # The statuses of every head, 8 repos at a time. The loop below
+            # used to read them one repo after another, 24 to 40 s for a repo
+            # with many open PRs (6 Nov 2026: a poll got through 5 of 47 repos
+            # in 200 s). A repo's heads are read one after another here, and
+            # none after 150 s; the loop reads any that are missing itself.
+            me_cached=
+            for repo in $repos; do
+              [ -s "$(pf_dir "$repo")/token" ] || continue
+              TOKEN=$(cat "$(pf_dir "$repo")/token")
+              me_cached=$(ci_login) && [ -n "$me_cached" ] && break
+              me_cached=
+            done
+            statuses_repo() {
+              d=$(pf_dir "$1"); mkdir -p "$d/st"
+              [ -e "$d/empty" ] && return 0
+              [ -s "$d/token" ] && [ -s "$d/branch" ] || return 0
+              TOKEN=$(cat "$d/token")
+              for sha in $(repo_heads "$1" "$d" "$(cat "$d/branch")" | jq -r .sha); do
+                over 150 && break
+                ci_statuses "$1" "$sha" "$(who_for "$1")" >"$d/st/$sha.tmp" && mv "$d/st/$sha.tmp" "$d/st/$sha"
+              done
+              return 0
+            }
+            if [ -n "$me_cached" ]; then
+              n=0
+              for repo in $repos; do
+                over 150 && break
+                statuses_repo "$repo" 2>"$(pf_dir "$repo").st.log" &
+                n=$((n + 1))
+                [ $((n % 8)) -ne 0 ] || wait
+              done
+              wait
+            fi
+            echo "statuses read for $n repos, $(( $(date +%s) - poll_start ))s in" >&2
+            cat "$pf"/*.st.log 2>/dev/null | head -c 3000 | sed 's/^/statuses: /' >&2 || true
+            prev="" prev_t=0
+            for repo in $repos; do
+              # A repo that took long, with the time, so a slow poll shows
+              # where it went.
+              now=$(date +%s)
+              if [ -n "$prev" ] && [ $(( now - prev_t )) -ge 15 ]; then
+                echo "slow: $prev took $(( now - prev_t ))s, poll $(( now - poll_start ))s in" >&2
+              fi
+              prev=$repo prev_t=$now
+              if over 200; then echo "out of time: $repo and the repos after it wait for the next poll" >&2; break; fi
+              pfd=$(pf_dir "$repo")
+              if [ -e "$pfd/empty" ]; then echo "skip $repo: no commits yet" >&2; continue; fi
+              if [ -s "$pfd/token" ]; then TOKEN=$(cat "$pfd/token")
+              else TOKEN=$(installation_token "$repo") || { echo "skip $repo: no token" >&2; continue; }
+              fi
+              [ -n "$me_cached" ] || me_cached=$(ci_login)
+              me=$me_cached
+              [ -n "$me" ] || { echo "skip $repo: can't tell which account CI posts as" >&2; continue; }
+              if [ -s "$pfd/branch" ]; then branch=$(cat "$pfd/branch")
+              else branch=$(gh_api GET "/repos/$repo" | jq -r .default_branch) && [ -n "$branch" ] \
+                || { echo "skip $repo: can't read it" >&2; continue; }
+              fi
+              # One compact JSON object per line, split on whitespace below,
+              # so nothing in it may hold a space: of a PR's labels, only
+              # the Urgent label (no spaces in fast-label) is kept.
+              heads=$(repo_heads "$repo" "$pfd" "$branch")
+              # The statuses of the commits, 8 at a time (see above).
+              prefetch=$(mktemp -d)
+              cp "$pfd"/st/* "$prefetch"/ 2>/dev/null || true
+              n=0
+              for h in $heads; do
+                over 150 && break
+                sha=$(printf '%s' "$h" | jq -r .sha)
+                [ -s "$prefetch/$sha" ] && continue
+                { ci_statuses "$repo" "$sha" "$(who_for "$repo")" >"$prefetch/$sha.tmp" 2>"$prefetch/$sha.err" \
+                    && mv "$prefetch/$sha.tmp" "$prefetch/$sha"; } &
+                n=$((n + 1))
+                [ $((n % 8)) -ne 0 ] || wait
+              done
+              wait
+              cat "$prefetch"/*.err 2>/dev/null | head -c 1000 | sed "s|^|statuses $repo: |" >&2 || true
+              for h in $heads; do
+                if over 230; then echo "out of time: the rest of $repo's commits wait for the next poll" >&2; break; fi
+                sha=$(printf '%s' "$h" | jq -r .sha)
+                ref=$(printf '%s' "$h" | jq -r .ref)
+                pr=$(printf '%s' "$h" | jq -r '.pr // empty')
+                if [ -s "$prefetch/$sha" ]; then st=$(cat "$prefetch/$sha")
+                else st=$(ci_statuses "$repo" "$sha" "$(who_for "$repo")") || { echo "skip $repo $ref: can't read statuses" >&2; continue; }
+                fi
+                # Never run yet: that is github-poller's job.
+                [ "$(printf '%s' "$st" | jq length)" -gt 0 ] || continue
+                all=$(printf '%s' "$st" | jq -c '[.[] | select(.context == "argo-ci/all")] | max_by(.id) // {}')
+                name="ci-$(printf '%s' "$repo" | tr 'A-Z/_.' 'a-z---')-$(printf '%s' "$sha" | cut -c1-12)"
+                why=""
+                pending_uid=""
+                # A comment counts if it is newer than the start of CI's
+                # latest run on this commit (its newest pending argo-ci/all),
+                # so one written while a run was going still gets its run.
+                newest=$(printf '%s' "$st" | jq -r '
+                  ([.[] | select(.context == "argo-ci/all" and .state == "pending") | .created_at] | max)
+                  // (map(.created_at) | max)')
+                # A direct-route repo: the pull host answers a comment itself
+                # (a claim "<host>: claimed <time>, rerun <comment id>"). The
+                # cluster answers only one the host left alone for
+                # RERUN_TAKEOVER seconds, once the commit's run has ended (a
+                # live run gets its re-run from whoever runs it; a claim the
+                # host stopped renewing is github-poller's takeover). Nothing
+                # else here applies to these repos: CI broke, pre-empted and
+                # hung are the pull host's to retry.
+                takeover=
+                if route_repo "$repo"; then
+                  [ -n "$pr" ] || continue
+                  if printf '%s' "$all" | jq -e --argjson now "$(date +%s)" \
+                      '.state == "pending" and (.created_at | fromdate) > $now - 3600' >/dev/null; then
+                    continue
+                  fi
+                  c=$(asked "$RERUN_TAKEOVER")
+                  [ -n "$c" ] || continue
+                  if printf '%s' "$st" | jq -e --arg a "rerun $c" --arg b "comment $c" \
+                      'any(.[]; (.description // "") | contains($a) or contains($b))' >/dev/null; then
+                    continue
+                  fi
+                  # A pull-only repo (direct-route-pull-only-repos,
+                  # route_pull_only in scripts.yaml): only the pull host's
+                  # argo-ci/all counts there, and a takeover fences it off
+                  # the head for good (#1331). The comment waits for the
+                  # pull host; the PR is told so once (the argo-ci-rerun
+                  # marker), and nothing is posted on the commit.
+                  if route_pull_only "$repo"; then
+                    echo "direct route: not taking over comment $c on $repo $ref: $repo is pull-only (direct-route-pull-only-repos); the re-run waits for $DIRECT_ROUTE_LOGIN" >&2
+                    [ "$DRY_RUN" = true ] || answered "$c" || pr_comment "$repo" "$ref" "$c" "$(printf 'Argo CI did not re-run %s on the cluster: on %s only %s'"'"'s argo-ci/all counts, so the re-run waits for %s to pick it up.' \
+                      "$(printf '%s' "$sha" | cut -c1-7)" "$repo" "$DIRECT_ROUTE_LOGIN" "$DIRECT_ROUTE_LOGIN")"
+                    continue
+                  fi
+                  why="cluster: took over from $DIRECT_ROUTE_LOGIN $(date -u +%H:%M:%SZ), rerun comment $c"
+                  takeover=1
+                  echo "direct route: $DIRECT_ROUTE_LOGIN left comment $c on $repo $ref unanswered for ${RERUN_TAKEOVER}s; taking it over" >&2
+                fi
+                # Resume an interrupted request, or inspect a terminal run
+                # whose exit handler left a pending status. Live runs wait,
+                # but a /argo-ci rerun comment on one re-reads its priority
+                # (the Urgent label or paths, run_priority), so a run
+                # queued before the PR got ci-priority moves up.
+                if [ -z "$why" ] && [ "$(printf '%s' "$all" | jq -r '.state // ""')" = pending ]; then
+                  if printf '%s' "$all" | jq -e '.description | startswith("Re-run")' >/dev/null && gone "$name"; then
+                    why=$(printf '%s' "$all" | jq -r .description)
+                    echo "resume $name: its re-run never started" >&2
+                  elif printf '%s' "$all" | jq -e '.description == "Queued" and (.target_url // "") == ""' >/dev/null \
+                      && gone "$name" && gone "$name-vm"; then
+                    # github-poller's start bound held this commit: its
+                    # "Queued" has no run link and no run was made, so it
+                    # has never run and is not "still running". A /argo-ci
+                    # rerun comment starts it now (below), as a comment
+                    # does for any commit; with none, github-poller starts
+                    # it on a later poll.
+                    echo "$name: held by the start bound, never run" >&2
+                  elif terminal_pending_run; then
+                    pending_uid=$(jq -r .metadata.uid /tmp/run.json)
+                  elif terminal_vm_run; then
+                    # Nothing will end it: on to a comment, or the re-run
+                    # for a preempted run (below), as for a finished run.
+                    echo "$name: argo-ci/all is pending but its run and vm run have ended" >&2
+                  elif lost_vm_run "$(printf '%s' "$all" | jq --argjson now "$(date +%s)" \
+                      '(.created_at // "") != "" and (.created_at | fromdateiso8601) < $now - 600')"; then
+                    # Nothing will end it either: on to a comment, or the
+                    # made-way re-run when ci-janitor marked the parent.
+                    echo "$name: argo-ci/all is pending but its run has ended and its vm run is gone" >&2
+                  elif gone "$name" && gone "$name-vm" \
+                      && printf '%s' "$all" | jq -e --argjson now "$(date +%s)" \
+                        '(.created_at // "") != "" and (.created_at | fromdateiso8601) < $now - 600' >/dev/null; then
+                    # Pending for 10 minutes with no run behind it: the run
+                    # was deleted (a hung run cleared, a router that died)
+                    # without its status being closed, so no run will ever
+                    # finish it. Only a comment re-runs it (below); before
+                    # this, such a commit ignored every /argo-ci rerun.
+                    echo "$name: argo-ci/all is pending but no run exists" >&2
+                  else
+                    c=$(asked)
+                    # "Still running" only when a run of the commit really
+                    # has not ended (#1123); otherwise the comment waits for
+                    # a later sweep, which may find the commit's run lost.
+                    st_run=live st_vm=live
+                    [ -z "$c" ] || { st_run=$(run_state "$name"); st_vm=$(run_state "$name-vm"); }
+                    if [ -n "$c" ] && [ "$st_run" != live ] && [ "$st_vm" != live ]; then
+                      case "$st_run $st_vm" in
+                        *unknown*)
+                          echo "$name: comment $c waits: couldn't read its runs; next sweep" >&2 ;;
+                        "gone gone")
+                          # Not made yet (the poller posts Queued just
+                          # before), or lost: a later sweep tells which.
+                          echo "$name: comment $c waits: no run of it exists yet" >&2 ;;
+                        *)
+                          echo "$name: comment $c waits: argo-ci/all is pending but its runs have ended" >&2
+                          # Answered once too, so it is not silently dropped
+                          # (#725) while it waits.
+                          [ "$DRY_RUN" = true ] || answered "$c" || pr_comment "$repo" "$ref" "$c" "$(printf 'Argo CI'"'"'s run on %s has ended, but its status is still pending (%s), so it was not re-run yet. This comment re-runs it once nothing is left of that run: its vm run gone and 10 minutes passed, or the run cleared.\n\n%s' \
+                            "$(printf '%s' "$sha" | cut -c1-7)" "$(printf '%s' "$all" | jq -r '.description // "pending"')" "$RUN_URL/$name")" ;;
+                      esac
+                    elif [ -n "$c" ] && [ "$DRY_RUN" != true ]; then
+                      echo "$name is still going; comment $c re-reads its priority" >&2
+                      raise_runs "$(run_priority "$repo" "$ref" "$sha" "$(printf '%s' "$h" | jq -c '.labels // []')")" "its PR now ranks higher" || true
+                      # Answered once, so a comment on a live run isn't
+                      # silently dropped (#725).
+                      answered "$c" || pr_comment "$repo" "$ref" "$c" "$(printf 'Argo CI is still running on %s (%s), so it was not stopped; its priority was re-read. This comment re-runs it once that run ends (a hung run is ended by ci-janitor).\n\n%s' \
+                        "$(printf '%s' "$sha" | cut -c1-7)" "$(printf '%s' "$all" | jq -r '.description // "pending"')" "$RUN_URL/$name")"
+                    fi
+                    continue
+                  fi
+                fi
+                # Asked on the PR.
+                if [ -z "$why" ]; then
+                  c=$(asked)
+                  if [ -n "$c" ] && ! printf '%s' "$st" | jq -e --arg c "comment $c" \
+                      'any(.[]; .description | contains($c))' >/dev/null; then
+                    why="Re-run asked in comment $c"
+                  fi
+                fi
+                # CI itself broke: once per commit.
+                if [ -z "$why" ] \
+                    && printf '%s' "$all" | jq -e '.state == "error" and (.description | startswith("CI broke"))' >/dev/null \
+                    && ! printf '%s' "$st" | jq -e 'any(.[]; .description | startswith("Re-run (automatic)"))' >/dev/null; then
+                  why=$(printf 'Re-run (automatic) once. %s' "$(printf '%s' "$all" | jq -r .description)" | cut -c1-140)
+                fi
+                # ci-janitor stopped its run, or its vm run, to make room for
+                # an Urgent run (argo-ci/preempted). Once per stop: the
+                # re-run deletes the stopped runs, and their mark with them.
+                # A pending argo-ci/all counts too: only a run the block
+                # above found ended gets here with one (a terminated vm run
+                # whose Statuses were never closed, #1114).
+                if [ -z "$why" ] \
+                    && printf '%s' "$all" | jq -e '.state == "pending"
+                      or (.state == "error" and (.description | test("^(Did not finish\\. )?Stopped before")))' >/dev/null \
+                    && { preempted "$name" || preempted "$name-vm"; }; then
+                  why="Re-run: it made way for a priority run"
+                fi
+                # ci-janitor cleared it as hung: once per commit, sharing the
+                # one automatic re-run with "CI broke" above.
+                if [ -z "$why" ] \
+                    && printf '%s' "$all" | jq -e '.state == "error" and (.description | test("^(Did not finish\\. )?Stopped(:| before)"))' >/dev/null \
+                    && ! printf '%s' "$st" | jq -e 'any(.[]; .description | startswith("Re-run (automatic)"))' >/dev/null \
+                    && { cleared_hung "$name" || cleared_hung "$name-vm"; }; then
+                  why="Re-run (automatic) once: CI cleared a hung run"
+                fi
+                [ -n "$why" ] || continue
+                case "$why" in
+                  "Re-run (automatic)"* | "Re-run: it made way"*)
+                    # A PR with $FAST_LABEL is never held, as in
+                    # github-poller's start bound: CI's own fixes must not
+                    # wait an hour behind the churn they fix (30 Nov 2026:
+                    # #1109's one automatic re-run held 20+ minutes).
+                    if printf '%s' "$h" | jq -e --arg l "$FAST_LABEL" 'any(.labels // [] | .[]; . == $l)' >/dev/null 2>&1; then
+                      echo "re-run $name over the bound: its PR has $FAST_LABEL" >&2
+                    elif held "$repo"; then
+                      echo "hold $name: $repo is at run-starts-per-hour ($START_CAP); next sweep" >&2
+                      continue
+                    fi ;;
+                esac
+
+                # The run name, label key and priority must match
+                # github-poller.yaml's, or the poller would start the commit
+                # again or stop this run as superseded.
+                key=$(printf '%s %s' "$repo" "$ref" | sha1sum | cut -c1-40)
+                priority=$(run_priority "$repo" "$ref" "$sha" "$(printf '%s' "$h" | jq -c '.labels // []')")
+                echo "re-run $name for $repo $ref: $why" >&2
+                [ "$DRY_RUN" = true ] && continue
+                # Its vm run first: argo-ci/all is only final once that has
+                # finished, but one that broke may not have set it. Checked
+                # before the run itself, which leaves the run in /tmp/run.json.
+                done_run "$name-vm" || { echo "skip $name: its vm run hasn't finished" >&2; continue; }
+                drop "$name-vm" || continue
+                done_run "$name" || { echo "skip $name: its run hasn't finished" >&2; continue; }
+                # The old run's start, and those it carried, in the last hour:
+                # the start bound counts them on the re-run (held, above).
+                earlier=$(jq -r --argjson now "$(date +%s)" '[(.metadata.creationTimestamp // empty | fromdate),
+                    ((.metadata.annotations // {})["argo-ci/earlier-starts"] // "" | split(" ")[] | tonumber?)]
+                  | map(select($now - . < 3600) | tostring) | join(" ")' /tmp/run.json 2>/dev/null) || earlier=
+                if [ -n "$pending_uid" ]; then
+                  terminal_pending_run && [ "$(jq -r .metadata.uid /tmp/run.json)" = "$pending_uid" ] \
+                    || { echo "skip $name: its failed run changed" >&2; continue; }
+                fi
+                if ! gone "$name"; then
+                  deletion=$(jq -ce '
+                    .metadata | select((.uid | type == "string" and length > 0)
+                      and (.resourceVersion | type == "string" and length > 0))
+                    | {preconditions: {uid: .uid, resourceVersion: .resourceVersion}}
+                  ' /tmp/run.json) || { echo "skip $name: no verified deletion identity" >&2; continue; }
+                  kube -X DELETE -H "Content-Type: application/json" -d "$deletion" "$url/$name" >/dev/null \
+                    || { echo "skip $name: couldn't delete the old run" >&2; continue; }
+                  i=0
+                  until gone "$name"; do
+                    i=$((i + 1))
+                    [ "$i" -le 15 ] || break
+                    sleep 2
+                  done
+                  gone "$name" || { echo "skip $name: old run still there; next poll" >&2; continue; }
+                fi
+                # Marks the commit as handled before the run starts, so a
+                # comment is answered once. If the start then fails, the
+                # commit says so rather than waiting on a run that never
+                # comes; another comment or a push tries again.
+                TARGET_URL="$RUN_URL/$name" set_status "$repo" "$sha" pending argo-ci/all "$why" >&2 \
+                  || { echo "skip $name: couldn't post its status" >&2; continue; }
+                kube -X POST -H "Content-Type: application/json" -d "$(jq -nc \
+                    --arg name "$name" --arg key "$key" --arg repo "$repo" --arg sha "$sha" \
+                    --arg ref "$ref" --arg ns "$ns" --arg earlier "$earlier" --arg takeover "$takeover" --argjson spec "$(run_tier_spec "$priority")" '{
+                  apiVersion: "argoproj.io/v1alpha1", kind: "Workflow",
+                  metadata: {name: $name, namespace: $ns, labels: ({
+                    "app.kubernetes.io/part-of": "argo-ci", "argo-ci/head": $key,
+                    "argo-ci/sha": $sha, "argo-ci/rerun": "true"}
+                    + (if $takeover == "1" then {"argo-ci/takeover": "1"} else {} end)),
+                    annotations: {"argo-ci/earlier-starts": $earlier}},
+                  spec: ($spec + {
+                    workflowTemplateRef: {name: "repo-ci"},
+                    arguments: {parameters: [
+                      {name: "repo", value: $repo}, {name: "sha", value: $sha},
+                      {name: "ref", value: $ref}, {name: "head", value: $key}]}})}')" "$url" >/dev/null \
+                  || { echo "couldn't start $name" >&2
+                       TARGET_URL="$RUN_URL/$name" set_status "$repo" "$sha" error argo-ci/all \
+                         "Couldn't start the re-run: comment /argo-ci rerun to try again" >&2 || true
+                       ack "$repo" "$ref" "$why" "Argo CI couldn't start the re-run on $(printf '%s' "$sha" | cut -c1-7). Comment /argo-ci rerun to try again."
+                       continue; }
+                echo "started $name" >&2
+                [ "$recent_names" = unknown ] || recent_names=$(printf '%s\n%s' "$recent_names" "$name")
+                ack "$repo" "$ref" "$why" "$(printf 'Argo CI re-run started on %s. The result is posted here when it finishes.\n\n%s' "$(printf '%s' "$sha" | cut -c1-7)" "$RUN_URL/$name")"
+              done
+            done
+            [ "$found" = 0 ] || { echo "a repo with Checks is not watched: see \"not watched\" above" >&2; exit 1; }

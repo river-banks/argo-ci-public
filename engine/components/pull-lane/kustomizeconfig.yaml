@@ -1,0 +1,4 @@
+# The fields that hold this component's $(CI_NAMESPACE) in the guard's CEL.
+varReference:
+  - kind: ValidatingAdmissionPolicy
+    path: spec/matchConditions/expression

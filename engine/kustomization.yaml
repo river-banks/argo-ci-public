@@ -1,0 +1,313 @@
+# The Engine: Argo CI's Kustomize base. It names no repo, organisation or
+# cluster. An Overlay lists it as a resource and sets its own values
+# (README.md, "Overlay contract").
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - overlay-values.yaml
+  - rbac.yaml
+  - scripts.yaml
+  - limits.yaml
+  - quarantine.yaml
+  - flaky.yaml
+  - first-seen.yaml
+  - poller-cache.yaml
+  - priority-urgent.yaml
+  - ci-report.yaml
+  - repo-ci.yaml
+  - repo-ci-vm.yaml
+  - github-poller.yaml
+  - janitor.yaml
+  - rerun.yaml
+  - watch.yaml
+  - pr-status.yaml
+  - performance.yaml
+  - nightly-scan.yaml
+  - reconciler.yaml
+  # Alerts and Grafana dashboards (observability/kustomization.yaml).
+  - observability
+# Where images: and the vars below reach inside Argo's own kinds, and in
+# the optional components (components/kustomizeconfig.yaml).
+configurations:
+  - kustomizeconfig.yaml
+  - components/kustomizeconfig.yaml
+# Each $(NAME) in the Engine's files becomes the Overlay's value from
+# overlay-values.yaml. kustomize puts them in last, after the Overlay's own
+# patches, so an Overlay only patches that ConfigMap. Kept as vars, not
+# replacements, because most of them sit inside a longer string (a link,
+# a script line).
+vars:
+  - name: CI_NAMESPACE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.namespace}
+  - name: ARGO_UI
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.argo-ui}
+  - name: GRAFANA
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.grafana}
+  - name: WORKFLOWS_NAMESPACE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.workflows-namespace}
+  - name: WORKFLOWS_CONTROLLER
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.workflows-controller}
+  - name: INSTALL_NAME
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.install-name}
+  - name: RUNBOOK
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.runbook}
+  - name: CONFIG_PATH
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.config-path}
+  - name: ALERT_INTEGRATION
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.alert-integration}
+  - name: FAST_PATHS
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.fast-paths}
+  - name: RECONCILER_INTERVAL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.reconciler-interval-seconds}
+  - name: WATCH_INTERVAL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.watch-interval-seconds}
+  - name: POLLER_INTERVAL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.poller-interval-seconds}
+  - name: JANITOR_INTERVAL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.janitor-interval-seconds}
+  - name: PULL_AGENT_INTERVAL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.pull-agent-interval-seconds}
+  - name: TIER_URGENT
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.tier-urgent}
+  - name: TIER_CI_MAIN
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.tier-ci-main}
+  - name: TIER_NORMAL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.tier-normal}
+  - name: HEADROOM_THRESHOLD
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.headroom-threshold}
+  - name: HEADROOM_DURATION
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.headroom-duration}
+  - name: HOST_ALERTS_ENABLED
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.host-alerts-enabled}
+  - name: HOST_PRESSURE_LIMIT
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.host-pressure-limit}
+  - name: HOST_PRESSURE_DURATION
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.host-pressure-duration}
+  - name: HOST_SILENT_SECONDS
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.host-silent-seconds}
+  - name: HOST_BACKLOG_DURATION
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.host-backlog-duration}
+  - name: HOST_PBS_OVERRUN_SECONDS
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.host-pbs-overrun-seconds}
+  - name: HOST_SCRATCH_LIMIT
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.host-scratch-limit}
+  - name: HOST_SCRATCH_DURATION
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.host-scratch-duration}
+  - name: PULL_HOST_LANES
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.pull-host-lanes}
+  - name: NODE_POD_STARTS_LIMIT
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.node-pod-starts-limit}
+  - name: NODE_STEAL_LIMIT
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.node-steal-limit}
+  - name: NODE_CHURN_DURATION
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.node-churn-duration}
+  - name: CONTROL_PRIORITY_CLASS
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.control-priority-class}
+  - name: TARGET_PLAIN_P95
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.target-plain-p95-seconds}
+  - name: TARGET_VM_P95
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.target-vm-p95-seconds}
+  - name: TARGET_BROKEN_SHARE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.target-broken-share}
+  - name: TARGET_PUSH_P50
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.target-push-p50-seconds}
+  - name: TARGET_PUSH_P95
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.target-push-p95-seconds}
+  - name: TARGET_TRUST_DUE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.target-trust-due}
+  - name: TARGET_SPEED_DUE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.target-speed-due}
+  - name: TARGET_PORTABLE_DUE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.target-portable-due}
+  - name: TARGET_SECOND_INSTALL_DUE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.target-second-install-due}
+  - name: JUDGED_REPO_PUSHES
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.judged-repo-pushes}
+  - name: FLAKY_LIST_CAP
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.flaky-list-cap}
+  - name: FLAKY_AGE_LIMIT_DAYS
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.flaky-age-limit-days}
+  - name: BASELINE_FEEDBACK_P50
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.baseline-feedback-p50-seconds}
+  - name: BASELINE_FEEDBACK_P90
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.baseline-feedback-p90-seconds}
+  - name: BASELINE_START_P50
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.baseline-start-p50-seconds}
+  - name: BASELINE_START_P90
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.baseline-start-p90-seconds}
+  - name: CONFIG_REPO
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.config-repo}
+  - name: ROLLUP_PATH
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.rollup-path}
+  - name: VM_PREPARE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.vm-prepare}
+  - name: IMAGE_MIRROR
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.image-mirror}
+  - name: PUBLISH_REGISTRY
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.publish-registry}
+  - name: PUBLISH_SECRET
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.publish-secret}
+  - name: VM_REGISTRY_MIRROR
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.vm-registry-mirror}
+  - name: PROMETHEUS_URL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.prometheus-url}
+  - name: RECORD_SEND
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.record-send}
+  - name: RECORD_URL
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.record-url}
+  - name: RECORD_PAGE_LINK
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.record-page-link}
+  - name: DIRECT_ROUTE_LOGIN
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.direct-route-login}
+  - name: DIRECT_ROUTE_REPOS
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.direct-route-repos}
+  - name: DIRECT_ROUTE_GRACE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.direct-route-grace-seconds}
+  - name: DIRECT_ROUTE_PULL_ONLY
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.direct-route-pull-only-repos}
+  - name: VM_REOFFER_CAP
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.vm-reoffer-cap}
+  - name: VM_BUSY_WAIT
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.vm-busy-wait-seconds}
+  - name: STALE_PR_DAYS
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.stale-pr-days}
+# The VM Lane's values and their defaults (docs/vm-lane.md), added to
+# argo-ci-overlay here. vm-prepare: shell lines a VM Check's pod runs after
+# the download and before the Check (repo-ci-vm.yaml, run-vm); none by
+# default. vm-runtime-class has no default: components/vm-lane needs it.
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-prepare: ""
+configMapGenerator:
+  # ci-watch's script (watch.yaml). The name gets a hash of the script, so a
+  # change to it restarts the pod.
+  - name: ci-watch
+    namespace: $(CI_NAMESPACE)
+    files:
+      - ci-watch.sh=watch/ci-watch.sh
+      - dep-reason.sh=watch/dep-reason.sh
+  # ci-pr-status's script (pr-status.yaml). Hashed, so a change restarts it.
+  - name: ci-pr-status
+    namespace: $(CI_NAMESPACE)
+    files:
+      - ci-pr-status.sh=watch/ci-pr-status.sh
+  # ci-reconciler's loop (reconciler.yaml). Hashed, so a change restarts it.
+  - name: ci-reconciler
+    namespace: $(CI_NAMESPACE)
+    files:
+      - reconciler.sh=reconciler/reconciler.sh
+      - heal.sh=heal/heal.sh
+      - dep-reason.sh=watch/dep-reason.sh
+  # ci-janitor's script (janitor.yaml). Each sweep is a new pod, so a change
+  # needs no hash to take effect.
+  - name: ci-janitor-script
+    namespace: $(CI_NAMESPACE)
+    options:
+      disableNameSuffixHash: true
+    files:
+      - janitor.sh=janitor/janitor.sh
+  # The Performance Review's scripts and data (performance.yaml). Each
+  # weekly run is a new pod, so a change needs no hash to take effect.
+  - name: ci-performance
+    namespace: $(CI_NAMESPACE)
+    options:
+      disableNameSuffixHash: true
+    files:
+      - job.sh=performance/job.sh
+      - review.sh=performance/review.sh
+      - review.jq=performance/review.jq
+      - queries.json=performance/queries.json
+      - strategies.json=performance/strategies.json
+  # Its sections (performance/review.sh, "Sections"), mounted beside it.
+  - name: ci-performance-sections
+    namespace: $(CI_NAMESPACE)
+    options:
+      disableNameSuffixHash: true
+    files:
+      - speed.jq=performance/sections/speed.jq
+      - trust.jq=performance/sections/trust.jq
+      - doubles.jq=performance/sections/doubles.jq
+  # ci-checks: what each Watched Repo runs (repo-ci.yaml). The Engine adds
+  # only its check library: tools.sh, the shared helper, and ledger.py, the
+  # bug ledger (_org bug-ledger); the Overlay adds its Checks to it, one key
+  # per Check, named <owner>.<repo>.<check>.sh, with behavior: merge.
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    # Workflows name it directly, so no hash suffix.
+    options:
+      disableNameSuffixHash: true
+    files:
+      - tools.sh=checks-lib/tools.sh
+      - ledger.py=checks-lib/ledger.py

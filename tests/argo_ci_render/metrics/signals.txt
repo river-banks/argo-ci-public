@@ -1,0 +1,9 @@
+# Argo custom metrics the dashboards v2 streams read before the Engine's CI
+# templates declare them (spec #285, tickets #288 and #290). Their names are
+# fixed here so the Failures and Resolution panels can be built in parallel.
+# When the templates declare one, move it to outcomes.txt (whose rule then
+# checks it is declared) and delete this file once it is empty.
+
+# How many Runs broke, by repo, Lane, the step it broke at and a cause from
+# a fixed list (ADR 0013).
+argo_workflows_ci_broken_runs_total

@@ -1,0 +1,12 @@
+# Breaks pods-inside-quota: route-shares lists a repo with no route.<owner.name>
+# key, so that repo's routed checks would fail to take their share.
+resources:
+  - ../../samples/pull-lane
+patches:
+  - target:
+      kind: ConfigMap
+      name: ci-limits
+    patch: |
+      - op: replace
+        path: /data/route-shares
+        value: "octo-org/octo-repo"

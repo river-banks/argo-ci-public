@@ -1,0 +1,3356 @@
+{
+  "uid": "argo-ci-performance",
+  "title": "Argo CI: Performance",
+  "description": "Where does the time go? Time to start and time to run per Lane, how long each Check takes and whether it got slower, the slowest Checks, attempts per day and the VM Lane's busy hours (#290). From the push (spec #817): Time to Notice, Time to Feedback from the push, where the wait goes, VM boot, Summary Status lag and Fallbacks.",
+  "tags": [
+    "argo-ci"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "namespace",
+        "label": "Install namespace",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+          "refId": "namespace"
+        },
+        "definition": "label_values(argo_ci_watch_updated_timestamp_seconds, namespace)",
+        "refresh": 1,
+        "current": {
+          "text": "$(CI_NAMESPACE)",
+          "value": "$(CI_NAMESPACE)"
+        },
+        "hide": 0
+      },
+      {
+        "name": "repo",
+        "label": "Repo",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_time_to_feedback_seconds_count{namespace=\"$namespace\"}, repo)",
+          "refId": "repo"
+        },
+        "definition": "label_values(argo_workflows_ci_time_to_feedback_seconds_count{namespace=\"$namespace\"}, repo)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".+",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "hide": 0
+      },
+      {
+        "name": "lane",
+        "label": "Lane",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, lane)",
+          "refId": "lane"
+        },
+        "definition": "label_values(argo_workflows_ci_outcomes_total{namespace=\"$namespace\"}, lane)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".+",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "hide": 0
+      },
+      {
+        "name": "install",
+        "label": "Install",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(argo_workflows_ci_time_to_feedback_seconds_count{namespace=\"$namespace\"}, install)",
+          "refId": "install"
+        },
+        "definition": "label_values(argo_workflows_ci_time_to_feedback_seconds_count{namespace=\"$namespace\"}, install)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".+",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "hide": 0
+      },
+      {
+        "name": "target_push_p50_min",
+        "label": "Typical push target (min)",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "hide": 2,
+        "refresh": 1,
+        "query": {
+          "query": "query_result(vector($(TARGET_PUSH_P50) / 60))",
+          "refId": "target_push_p50_min"
+        },
+        "definition": "query_result(vector($(TARGET_PUSH_P50) / 60))",
+        "regex": "/ ([0-9.e+-]+) [0-9]+$/",
+        "current": {},
+        "options": []
+      },
+      {
+        "name": "target_push_p95_min",
+        "label": "Slowest 5% push target (min)",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "hide": 2,
+        "refresh": 1,
+        "query": {
+          "query": "query_result(vector($(TARGET_PUSH_P95) / 60))",
+          "refId": "target_push_p95_min"
+        },
+        "definition": "query_result(vector($(TARGET_PUSH_P95) / 60))",
+        "regex": "/ ([0-9.e+-]+) [0-9]+$/",
+        "current": {},
+        "options": []
+      },
+      {
+        "name": "target_broke_pct",
+        "label": "CI broke target (%)",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "hide": 2,
+        "refresh": 1,
+        "query": {
+          "query": "query_result(vector($(TARGET_BROKEN_SHARE) * 100))",
+          "refId": "target_broke_pct"
+        },
+        "definition": "query_result(vector($(TARGET_BROKEN_SHARE) * 100))",
+        "regex": "/ ([0-9.e+-]+) [0-9]+$/",
+        "current": {},
+        "options": []
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 21,
+      "type": "row",
+      "title": "Are we fast enough? Last 7 days, all repos (push clock since 23 Nov)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 40,
+      "type": "stat",
+      "title": "Are we fast enough?",
+      "description": "The worst of the three targets: each number on the right divided by its target (argo_ci:speed_target_ratio:7d). On target: every one at or under its target. Close: the worst is up to twice its target. Too slow: more than twice. Below it, which target is worst and by how many times.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 1,
+          "noValue": "no data yet",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1.0001
+              },
+              {
+                "color": "red",
+                "value": 2.0001
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "range",
+              "options": {
+                "from": 0,
+                "to": 1,
+                "result": {
+                  "text": "On target",
+                  "color": "green",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "range",
+              "options": {
+                "from": 1,
+                "to": 2,
+                "result": {
+                  "text": "Close",
+                  "color": "orange",
+                  "index": 1
+                }
+              }
+            },
+            {
+              "type": "range",
+              "options": {
+                "from": 2,
+                "to": 1000000000000.0,
+                "result": {
+                  "text": "Too slow",
+                  "color": "red",
+                  "index": 2
+                }
+              }
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": []
+              },
+              {
+                "id": "unit",
+                "value": "suffix:× target"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "center",
+        "orientation": "horizontal",
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:speed_target_ratio:7d{namespace=\"$namespace\",install=~\"$install|\"})",
+          "legendFormat": "Verdict",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(1, max by (target) (argo_ci:speed_target_ratio:7d{namespace=\"$namespace\",install=~\"$install|\"}))",
+          "legendFormat": "worst: {{target}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "stat",
+      "title": "Typical push to answer · target ${target_push_p50_min} min",
+      "description": "Median time from a push to its Summary Status (argo-ci/all) being set, over the last 7 days, all repos (recorded every 5 minutes as argo_ci:push_to_answer_seconds:p50_7d). The target is target-push-p50-seconds in the Overlay values (spec #817). Green: at or under the target. Amber: up to twice the target. Red: more than twice. The small percentage compares the newest value with the one at the left edge of the time range (a week ago on the default range); down is good. The push clock started on 23 Nov, so until 30 Nov the 7 days hold fewer days than 7.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 4,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "noValue": "no data yet",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "green"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "amber"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "red"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "value",
+        "justifyMode": "center",
+        "showPercentChange": true,
+        "percentChangeColorMode": "inverted"
+      },
+      "targets": [
+        {
+          "refId": "green",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:push_to_answer_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"}) and on() (max(argo_ci:push_to_answer_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"} @ end()) <= $(TARGET_PUSH_P50))",
+          "legendFormat": "Typical"
+        },
+        {
+          "refId": "amber",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:push_to_answer_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"}) and on() (max(argo_ci:push_to_answer_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"} @ end()) > $(TARGET_PUSH_P50) <= 2 * $(TARGET_PUSH_P50))",
+          "legendFormat": "Typical"
+        },
+        {
+          "refId": "red",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:push_to_answer_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"}) and on() (max(argo_ci:push_to_answer_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"} @ end()) > 2 * $(TARGET_PUSH_P50))",
+          "legendFormat": "Typical"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "stat",
+      "title": "Slowest 5% push to answer · target ${target_push_p95_min} min",
+      "description": "95th percentile of the time from a push to argo-ci/all being set, last 7 days, all repos (argo_ci:push_to_answer_seconds:p95_7d). The target is target-push-p95-seconds in the Overlay values. Green: at or under the target. Amber: up to twice the target. Red: more than twice. The small percentage compares the newest value with the one at the left edge of the time range (a week ago on the default range); down is good. The push clock started on 23 Nov, so until 30 Nov the 7 days hold fewer days than 7.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 9,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "noValue": "no data yet",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "green"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "amber"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "red"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "value",
+        "justifyMode": "center",
+        "showPercentChange": true,
+        "percentChangeColorMode": "inverted"
+      },
+      "targets": [
+        {
+          "refId": "green",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:push_to_answer_seconds:p95_7d{namespace=\"$namespace\",install=~\"$install\"}) and on() (max(argo_ci:push_to_answer_seconds:p95_7d{namespace=\"$namespace\",install=~\"$install\"} @ end()) <= $(TARGET_PUSH_P95))",
+          "legendFormat": "Slowest 5%"
+        },
+        {
+          "refId": "amber",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:push_to_answer_seconds:p95_7d{namespace=\"$namespace\",install=~\"$install\"}) and on() (max(argo_ci:push_to_answer_seconds:p95_7d{namespace=\"$namespace\",install=~\"$install\"} @ end()) > $(TARGET_PUSH_P95) <= 2 * $(TARGET_PUSH_P95))",
+          "legendFormat": "Slowest 5%"
+        },
+        {
+          "refId": "red",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:push_to_answer_seconds:p95_7d{namespace=\"$namespace\",install=~\"$install\"}) and on() (max(argo_ci:push_to_answer_seconds:p95_7d{namespace=\"$namespace\",install=~\"$install\"} @ end()) > 2 * $(TARGET_PUSH_P95))",
+          "legendFormat": "Slowest 5%"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "stat",
+      "title": "CI broke (not the code) · target ${target_broke_pct}%",
+      "description": "Share of finished Check attempts that ended broke (CI itself failed, not the code under test), last 7 days (argo_ci:broke_share:7d). The target is target-broken-share in the Overlay values. Green: at or under the target. Amber: up to twice the target. Red: more than twice. The small percentage compares the newest value with the one at the left edge of the time range (a week ago on the default range); down is good.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 14,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "noValue": "no data yet",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "green"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "amber"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "red"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "value",
+        "justifyMode": "center",
+        "showPercentChange": true,
+        "percentChangeColorMode": "inverted"
+      },
+      "targets": [
+        {
+          "refId": "green",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:broke_share:7d{namespace=\"$namespace\"}) and on() (max(argo_ci:broke_share:7d{namespace=\"$namespace\"} @ end()) <= $(TARGET_BROKEN_SHARE))",
+          "legendFormat": "CI broke"
+        },
+        {
+          "refId": "amber",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:broke_share:7d{namespace=\"$namespace\"}) and on() (max(argo_ci:broke_share:7d{namespace=\"$namespace\"} @ end()) > $(TARGET_BROKEN_SHARE) <= 2 * $(TARGET_BROKEN_SHARE))",
+          "legendFormat": "CI broke"
+        },
+        {
+          "refId": "red",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:broke_share:7d{namespace=\"$namespace\"}) and on() (max(argo_ci:broke_share:7d{namespace=\"$namespace\"} @ end()) > 2 * $(TARGET_BROKEN_SHARE))",
+          "legendFormat": "CI broke"
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "stat",
+      "title": "Waiting for a slot, typical · no target yet",
+      "description": "Median Time to Start (a Run being made to a Check attempt starting), last 7 days, all repos (argo_ci:time_to_start_seconds:p50_7d). Grey: there is no target for it yet. The percentage compares the newest value with the left edge of the time range; down is good.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 19,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "noValue": "no data yet",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "A"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8e8e8e"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "value",
+        "justifyMode": "center",
+        "showPercentChange": true,
+        "percentChangeColorMode": "inverted"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:time_to_start_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"})",
+          "legendFormat": "Waiting"
+        }
+      ]
+    },
+    {
+      "id": 41,
+      "type": "barchart",
+      "title": "Where the time goes, typical push (7d)",
+      "description": "Median of each part of the wait after a push, last 7 days, all repos: noticing the push, waiting for a slot (Time to Start), running the Check, and the rest of the typical push to answer (other Checks, writing the statuses). Medians of parts don't add up exactly to the median of the whole. The first bar is the typical push target from the Overlay values.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "xField": "part",
+        "showValue": "always",
+        "stacking": "none",
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "single"
+        },
+        "barWidth": 0.7,
+        "groupWidth": 0.7
+      },
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "T",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(vector($(TARGET_PUSH_P50)), \"part\", \"Target, typical push\", \"\", \"\")",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_notice_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d]) or increase(ci_agent_time_to_notice_seconds_bucket[7d]))), \"part\", \"1 Notice the push\", \"\", \"\")",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(max(argo_ci:time_to_start_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"}), \"part\", \"2 Wait for a slot\", \"\", \"\")",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",phase=\"check\"}[7d]))), \"part\", \"3 Run the Check\", \"\", \"\")",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(clamp_min(max(argo_ci:push_to_answer_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"}) - (histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_notice_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[7d]) or increase(ci_agent_time_to_notice_seconds_bucket[7d]))) + max(argo_ci:time_to_start_seconds:p50_7d{namespace=\"$namespace\",install=~\"$install\"}) + histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",phase=\"check\"}[7d])))), 0), \"part\", \"4 The rest\", \"\", \"\")",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 42,
+      "type": "bargauge",
+      "title": "Typical push to answer per repo, slowest first (7d)",
+      "description": "Median push to answer per repo, last 7 days: red more than twice the typical push target, amber up to twice it, green at or under it. Slowest first within each colour, red first.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "min": 0,
+          "noValue": "no data yet",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "red"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "amber"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "green"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "valueMode": "color",
+        "namePlacement": "left",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "red",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sort_desc(histogram_quantile(0.5, sum by (le, repo) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\",repo=~\"$repo\"}[7d]))) > 2 * $(TARGET_PUSH_P50))",
+          "legendFormat": "{{repo}}",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "amber",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sort_desc(histogram_quantile(0.5, sum by (le, repo) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\",repo=~\"$repo\"}[7d]))) > $(TARGET_PUSH_P50) <= 2 * $(TARGET_PUSH_P50))",
+          "legendFormat": "{{repo}}",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "green",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sort_desc(histogram_quantile(0.5, sum by (le, repo) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\",repo=~\"$repo\"}[7d]))) <= $(TARGET_PUSH_P50))",
+          "legendFormat": "{{repo}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 43,
+      "type": "status-history",
+      "title": "Each day against its target (14 days)",
+      "description": "One cell per day: that day's number divided by its target. Green at or under the target, amber up to twice it, red more than twice. Each day is judged on its own pushes only.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 14
+      },
+      "interval": "1d",
+      "timeFrom": "14d",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 1,
+          "unit": "suffix:×",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1.0001
+              },
+              {
+                "color": "red",
+                "value": 2.0001
+              }
+            ]
+          },
+          "custom": {
+            "fillOpacity": 80,
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showValue": "auto",
+        "rowHeight": 0.8,
+        "colWidth": 0.9,
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[1d]))) / $(TARGET_PUSH_P50)",
+          "legendFormat": "Typical push"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[1d]))) / $(TARGET_PUSH_P95)",
+          "legendFormat": "Slowest 5% push"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum(increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",result=\"broke\"}[1d])) or 0 * sum(increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",result=~\"passed|failed|broke\"}[1d]))) / sum(increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",result=~\"passed|failed|broke\"}[1d])) / $(TARGET_BROKEN_SHARE)",
+          "legendFormat": "CI broke"
+        }
+      ]
+    },
+    {
+      "id": 50,
+      "type": "row",
+      "title": "The goal's Targets, each due date, and each repo's speed (spec #1243)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 19
+      },
+      "panels": []
+    },
+    {
+      "id": 51,
+      "type": "stat",
+      "title": "Trust · due $(TARGET_TRUST_DUE)",
+      "description": "Trust Target (spec #1243): CI broke on at most target-broken-share of Check attempts over 7 days (argo_ci:speed_target_ratio:7d, target CI broke). Green at or under it, red over it. The Flaky list and the 7-days-running streak are judged in the weekly Performance Review. The due date is target-trust-due in the Overlay values.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 20
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "not on the board yet",
+          "mappings": [
+            {
+              "type": "range",
+              "options": {
+                "from": 0,
+                "to": 1,
+                "result": {
+                  "text": "green",
+                  "color": "green",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "range",
+              "options": {
+                "from": 1.000001,
+                "to": 1000000,
+                "result": {
+                  "text": "red",
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:speed_target_ratio:7d{namespace=\"$namespace\",target=\"CI broke\"})",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 52,
+      "type": "stat",
+      "title": "Speed · due $(TARGET_SPEED_DUE)",
+      "description": "Speed Target (spec #1243): every Judged Repo, and the Quiet Repos together, at or under push p50 and p95 for commits that needed no VM Run, and under the VM Target's p95 for commits that did, over 7 days (the worst of argo_ci:repo_speed_target_ratio:7d, the measurements the weekly Performance Review judges). Green when all are met, red when any is missed: the table below says which. The due date is target-speed-due in the Overlay values.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 20
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "not on the board yet",
+          "mappings": [
+            {
+              "type": "range",
+              "options": {
+                "from": 0,
+                "to": 1,
+                "result": {
+                  "text": "green",
+                  "color": "green",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "range",
+              "options": {
+                "from": 1.000001,
+                "to": 1000000,
+                "result": {
+                  "text": "red",
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(argo_ci:repo_speed_target_ratio:7d{install=~\"$install\"})",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 53,
+      "type": "stat",
+      "title": "Portable (this Install) · due $(TARGET_PORTABLE_DUE)",
+      "description": "Portable Target (spec #1243): this Install builds from a pinned Engine release with only its Overlay. Not measured on the board yet (tickets after #1252). The due date is target-portable-due in the Overlay values.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 20
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "not on the board yet",
+          "mappings": [
+            {
+              "type": "range",
+              "options": {
+                "from": 0,
+                "to": 1,
+                "result": {
+                  "text": "green",
+                  "color": "green",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "range",
+              "options": {
+                "from": 1.000001,
+                "to": 1000000,
+                "result": {
+                  "text": "red",
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": []
+    },
+    {
+      "id": 54,
+      "type": "stat",
+      "title": "Second Install · due $(TARGET_SECOND_INSTALL_DUE)",
+      "description": "Second Install Target (spec #1243): a separate Install on the shared hosts and cluster goes green within a day with no Engine changes. Not measured on the board yet. The due date is target-second-install-due in the Overlay values.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 20
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "noValue": "not on the board yet",
+          "mappings": [
+            {
+              "type": "range",
+              "options": {
+                "from": 0,
+                "to": 1,
+                "result": {
+                  "text": "green",
+                  "color": "green",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "range",
+              "options": {
+                "from": 1.000001,
+                "to": 1000000,
+                "result": {
+                  "text": "red",
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": []
+    },
+    {
+      "id": 55,
+      "type": "table",
+      "title": "Time to Feedback from the push, each Judged Repo and the Quiet Repos (7d)",
+      "description": "The weekly Performance Review's speed lines, every 5 minutes: Time to Feedback from the push over the last 7 days for each Judged Repo (at least judged-repo-pushes counted pushes, $(JUDGED_REPO_PUSHES) here) and for the Quiet Repos as one group, on both routes, Superseded commits left out. Needed a VM Run: true rows are judged against the VM Target's p95, false rows against push p50 and p95. Worst over Target over 1 is red. Recorded as argo_ci:repo_push_to_answer_seconds and argo_ci:repo_speed_target_ratio (observability/rules/performance.yaml).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "no data yet",
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p50"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p95"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Worst over Target"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 0,
+                      "to": 1,
+                      "result": {
+                        "text": "green",
+                        "color": "green",
+                        "index": 0
+                      }
+                    }
+                  },
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 1.000001,
+                      "to": 1000000,
+                      "result": {
+                        "text": "red",
+                        "color": "red",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Worst over Target",
+            "desc": true
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:repo_push_to_answer_seconds:p50_7d{install=~\"$install\"}",
+          "format": "table",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "argo_ci:repo_push_to_answer_seconds:p95_7d{install=~\"$install\"}",
+          "format": "table",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (install, repo, vm) (argo_ci:repo_speed_target_ratio:7d{install=~\"$install\"})",
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "install": true
+            },
+            "indexByName": {
+              "repo": 0,
+              "vm": 1,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Value #C": 4
+            },
+            "renameByName": {
+              "repo": "Repo",
+              "vm": "Needed a VM Run",
+              "Value #A": "p50",
+              "Value #B": "p95",
+              "Value #C": "Worst over Target"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 44,
+      "type": "row",
+      "title": "Time to Start and Time to Feedback, per Run",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 33
+      }
+    },
+    {
+      "id": 1,
+      "type": "text",
+      "title": "Time to Start and Time to Feedback",
+      "gridPos": {
+        "h": 3,
+        "w": 24,
+        "x": 0,
+        "y": 34
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "How long CI takes to start a Check (Time to Start) and to give a result (Time to Feedback), p50 and p95 over a rolling week, per Lane. Pick an Install, repo or Lane above. The weekly Performance Review reads the same numbers against the Targets."
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Time to Start, p50 and p95 (each day)",
+      "description": "From a Run being made to a Check attempt starting (GLOSSARY.md), each day's own Runs.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 37
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, lane) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",install=~\"$install\"}[1d])))",
+          "legendFormat": "p95 {{lane}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, lane) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",install=~\"$install\"}[1d])))",
+          "legendFormat": "p50 {{lane}}"
+        }
+      ],
+      "interval": "1d"
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Time to Feedback, p50 and p95 (7d)",
+      "description": "From a Run being made to its result.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 37
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "Target.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, lane) (increase(argo_workflows_ci_time_to_feedback_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",install=~\"$install\"}[7d])))",
+          "legendFormat": "p95 {{lane}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, lane) (increase(argo_workflows_ci_time_to_feedback_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",install=~\"$install\"}[7d])))",
+          "legendFormat": "p50 {{lane}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($(TARGET_PLAIN_P95))",
+          "legendFormat": "Target p95 plain"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($(TARGET_VM_P95))",
+          "legendFormat": "Target p95 vm"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Time to feedback per stage, p95 against budget (7d)",
+      "description": "From a Run being made to its result.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 45
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "Target.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, moment) (increase(argo_workflows_ci_check_feedback_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",install=~\"$install\"}[7d])))",
+          "legendFormat": "p95 {{moment}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector(120)",
+          "legendFormat": "budget baseline 2 min"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector(300)",
+          "legendFormat": "budget fast 5 min"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector(900)",
+          "legendFormat": "budget gate 15 min"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Where a job's time goes, p50 and p90 by phase (7d)",
+      "description": "Waiting (scheduled, claim), getting ready (ready) and running (check) for each Check pod, over a rolling week. Pick a Lane or repo above. Collected for two weeks before any slow-job flag (#665).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 53
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, phase) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\"}[7d])))",
+          "legendFormat": "p50 {{phase}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le, phase) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\"}[7d])))",
+          "legendFormat": "p90 {{phase}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "row",
+      "title": "From the push (CI speed, spec #817)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      },
+      "panels": []
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Time to Notice per repo, p95 (7d)",
+      "description": "From a push to the Install first recording the commit, per Watched Repo and by the path that saw it first: poller (the cluster's github-poller) or pull-host-1 (its direct route). Empty until the poller (CI speed 2) and pull-host-1 (CI speed 11) report it.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 63
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, repo, path) (increase(argo_workflows_ci_time_to_notice_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[7d])))",
+          "legendFormat": "{{repo}} ({{path}})"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, repo, path) (increase(ci_agent_time_to_notice_seconds_bucket{repo=~\"$repo\"}[7d])))",
+          "legendFormat": "{{repo}} ({{path}})"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Time to Feedback from the push per repo, p50 and p95 (7d)",
+      "description": "From a push to argo-ci/all (the Summary Status) being set, whatever its result, per Watched Repo. This is Time to Feedback as GLOSSARY.md defines it; the Time to Feedback panels above still use the older clock that starts at a Run (CI speed 1 moves them). Empty until the poller and ci-report report it (CI speed 2).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 63
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, repo) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[7d])))",
+          "legendFormat": "p95 {{repo}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, repo) (increase(argo_workflows_ci_time_to_feedback_from_push_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[7d])))",
+          "legendFormat": "p50 {{repo}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($(TARGET_PUSH_P95))",
+          "legendFormat": "Target p95 from the push"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Where the wait after a push goes, p50 of each part (7d)",
+      "description": "Each part's own p50 over the week. Stacked: Time to Notice (push to the Install seeing it), Time to Start (waiting for a slot or a host, up to the claim), and the Check running. The dashed line is pull-host-1's claim on its own; it is already inside Time to Start, so it is drawn unstacked. Fix the tallest part first. The parts' p50s don't add up exactly to Time to Feedback's. Pick a repo and Lane above.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 71
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "fillOpacity": 30
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Claim (pull-host-1, inside Start)"
+            },
+            "properties": [
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none",
+                  "group": "A"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_notice_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[7d]) or increase(ci_agent_time_to_notice_seconds_bucket{repo=~\"$repo\"}[7d])))",
+          "legendFormat": "Notice"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\",lane=~\"$lane\"}[7d])))",
+          "legendFormat": "Start"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"claim\"}[7d])))",
+          "legendFormat": "Claim (pull-host-1, inside Start)"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"check\"}[7d])))",
+          "legendFormat": "Run"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "VM boot, p50 and p95 (7d)",
+      "description": "How long a VM Check's VM takes to start, from the VM Lane's phase times (phase vm).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 79
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"vm\"}[7d])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"vm\"}[7d])))",
+          "legendFormat": "p95"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Summary Status lag, p50 and p95 (7d)",
+      "description": "From the last Check's Status being posted to argo-ci/all (the Summary Status) being set for that commit. Empty until ci-report reports it (CI speed 3).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 79
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_summary_status_lag_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[7d])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_summary_status_lag_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[7d])))",
+          "legendFormat": "p95"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Fallbacks by reason, per day",
+      "description": "Routed Checks a host didn't run, so they ran in the cluster instead (GLOSSARY.md, ADR 0022: a Fallback is not an Outcome). Reasons: no-claim, download, image-start, router (docs/pull-lane.md, \"Fallback reasons\"). Empty until the router reports it (CI speed 4).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 79
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (reason) (increase(argo_workflows_ci_fallbacks_total{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[1d]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "stat",
+      "title": "Settings",
+      "description": "The Install's CI speed settings (engine/overlay-values.yaml): how many times one attempt of a vm check is offered to a host, and how many days without a push before the poller skips a pull request.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 0,
+        "y": 87
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "none",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($(VM_REOFFER_CAP))",
+          "legendFormat": "VM re-offer cap"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($(STALE_PR_DAYS))",
+          "legendFormat": "Stale PR age (days)"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "row",
+      "title": "Baseline vs now",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 91
+      },
+      "panels": []
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Time to Feedback p50 vs Baseline",
+      "description": "Change against the Baseline p50, over the dashboard's time range, all Lanes. Negative is faster.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 92
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "noValue": "no baseline",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0
+              },
+              {
+                "color": "red",
+                "value": 0.1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_feedback_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[$__range]))) - $(BASELINE_FEEDBACK_P50)) / (vector($(BASELINE_FEEDBACK_P50)) > 0)",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Time to Feedback p90 vs Baseline",
+      "description": "Change against the Baseline p90. Negative is faster.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 92
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "noValue": "no baseline",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0
+              },
+              {
+                "color": "red",
+                "value": 0.1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(histogram_quantile(0.9, sum by (le) (increase(argo_workflows_ci_time_to_feedback_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[$__range]))) - $(BASELINE_FEEDBACK_P90)) / (vector($(BASELINE_FEEDBACK_P90)) > 0)",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Time to Start p50 vs Baseline",
+      "description": "Change against the Baseline p50. Negative is faster.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 92
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "noValue": "no baseline",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0
+              },
+              {
+                "color": "red",
+                "value": 0.1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(histogram_quantile(0.5, sum by (le) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[$__range]))) - $(BASELINE_START_P50)) / (vector($(BASELINE_START_P50)) > 0)",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Time to Start p90 vs Baseline",
+      "description": "Change against the Baseline p90. Negative is faster.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 92
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "noValue": "no baseline",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0
+              },
+              {
+                "color": "red",
+                "value": 0.1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(histogram_quantile(0.9, sum by (le) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\"}[$__range]))) - $(BASELINE_START_P90)) / (vector($(BASELINE_START_P90)) > 0)",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Time to Feedback vs Baseline, per Lane",
+      "description": "p50 and p90 per Lane over the dashboard's range against the Install's Baseline. Merge marks (purple) are perf-tweak PRs.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 96
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "Baseline.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le, lane) (increase(argo_workflows_ci_time_to_feedback_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\",lane=~\"$lane\"}[$__range])))",
+          "legendFormat": "p90 {{lane}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, lane) (increase(argo_workflows_ci_time_to_feedback_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\",lane=~\"$lane\"}[$__range])))",
+          "legendFormat": "p50 {{lane}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($(BASELINE_FEEDBACK_P50)) > 0",
+          "legendFormat": "Baseline p50"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($(BASELINE_FEEDBACK_P90)) > 0",
+          "legendFormat": "Baseline p90"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Time to Start vs Baseline, per Lane",
+      "description": "p50 and p90 per Lane, each day's own Runs, against the Install's Baseline (dashed).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 96
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "Baseline.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.9, sum by (le, lane) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\",lane=~\"$lane\"}[1d])))",
+          "legendFormat": "p90 {{lane}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, lane) (increase(argo_workflows_ci_time_to_start_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",install=~\"$install\",lane=~\"$lane\"}[1d])))",
+          "legendFormat": "p50 {{lane}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($(BASELINE_START_P50)) > 0",
+          "legendFormat": "Baseline p50"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($(BASELINE_START_P90)) > 0",
+          "legendFormat": "Baseline p90"
+        }
+      ],
+      "interval": "1d"
+    },
+    {
+      "id": 28,
+      "type": "row",
+      "title": "The poller, how Checks end, and the slowest Checks",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 104
+      },
+      "panels": []
+    },
+    {
+      "id": 27,
+      "type": "stat",
+      "title": "Poller loop, slowest 5%",
+      "description": "95th percentile of the cluster poller's repo loop (the part that walks every Watched Repo), last 24 hours. Each whole poll should finish inside a minute, its schedule (#975); one that runs over skips the next slot. Yellow from 45 s, red from 60 s, since the loop is most of a poll.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 105
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "noValue": "no data yet",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 45
+              },
+              {
+                "color": "red",
+                "value": 60
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(argo_workflows_ci_poller_phase_seconds_bucket{namespace=\"$namespace\",install=~\"$install\",phase=\"loop\"}[1d])))",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "Poller: each part of a poll, p95 (1h windows)",
+      "description": "How long each part of the cluster poller's pass takes, 95th percentile over each hour: setup, prefetch (cached GitHub reads), statuses, loop (every Watched Repo), not_offered, cleanup, write_back. Stacked, so the top line is roughly a whole slow poll. Each poll should finish inside a minute, its schedule (#975); one that runs over skips the next slot.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 109
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 30,
+            "stacking": {
+              "mode": "normal"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, phase) (increase(argo_workflows_ci_poller_phase_seconds_bucket{namespace=\"$namespace\",install=~\"$install\"}[1h])))",
+          "legendFormat": "{{phase}}"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "How Checks ended, per Lane, per day",
+      "description": "Finished Check attempts per day by Lane and Outcome: passed, failed (the code under test failed), broke (CI itself failed) and stopped (a newer commit, or cleared as hung). pull-host-1 and pull-host-1-vm are the pull host's Lanes.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 109
+      },
+      "interval": "1d",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "mode": "normal"
+            },
+            "lineWidth": 1
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*passed"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*failed"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*broke"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*stopped"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (lane, result) (increase(argo_workflows_ci_outcomes_total{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\"}[1d])) > 0",
+          "legendFormat": "{{lane}} {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "table",
+      "title": "Slowest Checks: run time per Check and Lane (7d)",
+      "description": "Each Check's run time (its check phase, after it starts) per Lane over the last 7 days: median, 95th percentile and how many attempts, slowest first. The percentiles come from histogram buckets, so they are estimates within a bucket.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 117
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(histogram_quantile(0.95, sum by (le, check, lane) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"check\"}[7d])))) >= 0",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(histogram_quantile(0.5, sum by (le, check, lane) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"check\"}[7d])))) >= 0",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (check, lane) (increase(argo_workflows_ci_phase_seconds_count{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"check\"}[7d])) > 0",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "check": 0,
+              "lane": 1,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Value #C": 4
+            },
+            "renameByName": {
+              "Value #A": "p95",
+              "Value #B": "median",
+              "Value #C": "attempts"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "p95",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "p95|median"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "attempts"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 32,
+      "type": "row",
+      "title": "Getting ready and flaky Checks (CI speed 18)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 127
+      },
+      "panels": []
+    },
+    {
+      "id": 33,
+      "type": "timeseries",
+      "title": "Download, p50 and p95 per Lane (7d)",
+      "description": "Seconds to download the tested source before a Check starts: the Sandbox Lane's download container, the VM Lane's download inside the VM, and the Agent's own download on pull-host-1 and pull-host-1-vm.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 128
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, lane) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"download\"}[7d])))",
+          "legendFormat": "{{lane}} p95"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, lane) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"download\"}[7d])))",
+          "legendFormat": "{{lane}} p50"
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "type": "timeseries",
+      "title": "Image pull, p50 and p95 per Lane (7d)",
+      "description": "Seconds to get the Check's image ready: on pull-host-1 and pull-host-1-vm the Agent's image pull; on the Sandbox Lane the time from the download's end to the Check's start (the image pull and the Services' start).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 128
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, lane) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"pull\"}[7d])))",
+          "legendFormat": "{{lane}} p95"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, lane) (increase(argo_workflows_ci_phase_seconds_bucket{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",phase=\"pull\"}[7d])))",
+          "legendFormat": "{{lane}} p50"
+        }
+      ]
+    },
+    {
+      "id": 35,
+      "type": "timeseries",
+      "title": "Time on flaky Checks, per day",
+      "description": "Seconds per day that Checks on the flaky list ran, per Check and Lane, whatever they said. Their result does not block a merge, so this is time CI spends saying nothing about the change.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 128
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "mode": "normal"
+            },
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (check, lane) (increase(argo_workflows_ci_flaky_seconds_sum{namespace=\"$namespace\",repo=~\"$repo\",lane=~\"$lane\",install=~\"$install\"}[1d])) > 0",
+          "legendFormat": "{{check}} ({{lane}})"
+        }
+      ],
+      "interval": "1d"
+    }
+  ],
+  "links": [
+    {
+      "title": "Argo UI: this Install's Runs",
+      "type": "link",
+      "url": "$(ARGO_UI)/workflows/${namespace}",
+      "targetBlank": true
+    },
+    {
+      "title": "Argo CI",
+      "type": "dashboards",
+      "tags": [
+        "argo-ci"
+      ],
+      "asDropdown": false,
+      "keepTime": true,
+      "includeVars": true
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      },
+      {
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "iconColor": "purple",
+        "name": "Tweaks",
+        "target": {
+          "type": "tags",
+          "tags": [
+            "perf-tweak"
+          ],
+          "limit": 100,
+          "matchAny": false
+        }
+      }
+    ]
+  }
+}

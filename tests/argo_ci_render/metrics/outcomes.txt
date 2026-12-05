@@ -1,0 +1,34 @@
+# Outcome metrics (ADR 0012): Argo custom metrics the Engine's CI templates
+# declare on run-plain (repo-ci.yaml) and run-vm (repo-ci-vm.yaml), which the
+# Workflows controller serves with its argo_workflows_ prefix. The
+# outcome-labels rule (rules/outcome-labels.py) checks both templates
+# declare exactly these, but ci_fallbacks_total (the router's, below).
+argo_workflows_ci_outcomes_total
+argo_workflows_ci_outcome_duration_seconds
+argo_workflows_ci_latest_default_outcome
+# Time to Start and Time to Feedback (spec #356, ticket #366). Both carry the
+# `install` label ($(INSTALL_NAME)) too, so several Installs' numbers can sit
+# in one Prometheus. Time to Start is a Check attempt's, from its Run's
+# creation to its pod starting (run-plain and run-vm); Time to Feedback is a
+# Run's, from creation to its result (repo-ci and repo-ci-vm, at workflow
+# level). The outcome-labels rule checks both are declared with `install`.
+argo_workflows_ci_time_to_start_seconds
+argo_workflows_ci_time_to_feedback_seconds
+# Time to feedback of one Check attempt, by the Check's moment (#548): the
+# Run's creation to the attempt's result. Declared on run-plain, run-vm,
+# run-sandbox and the pull lane's router, with the extra label `moment`.
+argo_workflows_ci_check_feedback_seconds
+# Fallbacks (GLOSSARY.md, ADR 0022), declared on the Pull Lane router's route
+# alone (components/pull-lane/router.yaml): a Routed Check that no Agent took or whose
+# host couldn't run it, so it ran in the Sandbox Lane or the cluster's VM
+# instead. Not an Outcome. One per offer that fell back, but the last VM
+# re-offer: that one is the attempt's Outcome, broke. Labels repo, check,
+# lane (the host's lane: pull-host-1, pull-host-1-vm), install, and reason, one of:
+#   no-claim     no Agent claimed it in time (router code no-claim)
+#   download     the host could not download the source (router code download, exit 97)
+#   image-start  the host could not start the Check's image or boot its VM
+#                (router code podman, exit 125; a VM image that would not boot)
+#   router       anything else the router decided (every other router code,
+#                agent-error included); ci_pull_routes_total keeps the exact code
+# docs/pull-lane.md, "Fallback reasons", holds the same list.
+argo_workflows_ci_fallbacks_total

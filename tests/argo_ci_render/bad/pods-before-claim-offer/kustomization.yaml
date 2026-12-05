@@ -1,0 +1,41 @@
+# Breaks pods-before-claim through a nested offer, the routed-offer shape:
+# routed-check's route moves into offer-retry, a steps template that makes
+# two pods, calls itself again (a retry) and only then reaches the route.
+# The rule must find the route inside offer-retry, count its pods (5 before
+# the claim, over 4) and not walk the self-call twice; main's rule before
+# this case recursed on the self-call (RecursionError).
+resources:
+  - ../../samples/pull-lane
+patches:
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci-vm
+    patch: |-
+      - op: add
+        path: /spec/templates/-
+        value:
+          name: offer-retry
+          steps:
+            - - name: a
+                template: registry
+            - - name: again
+                template: offer-retry
+            - - name: b
+                template: registry
+            - - name: route
+                templateRef:
+                  name: pull-lane-router
+                  template: route
+      - op: test
+        path: /spec/templates/8/name
+        value: routed-check
+      - op: test
+        path: /spec/templates/8/steps/0/0/name
+        value: route
+      - op: replace
+        path: /spec/templates/8/steps/0
+        value:
+          - name: offer
+            template: offer-retry

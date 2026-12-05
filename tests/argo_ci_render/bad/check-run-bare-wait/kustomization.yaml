@@ -1,0 +1,25 @@
+# Breaks pods-inside-quota: a resource template in repo-ci (its pod has no
+# wait container) that doesn't delete the bare wait container the
+# Workflow's podSpecPatch adds, so its pod would have a container with no
+# image and Kubernetes would refuse it. (repo-ci's create-vm-run was such a
+# template until #969 made it a script.)
+resources:
+  - ../../samples/vm-lane
+patches:
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci
+    patch: |-
+      - op: add
+        path: /spec/templates/-
+        value:
+          name: make-a-configmap
+          resource:
+            action: create
+            manifest: |
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: "{{workflow.name}}-note"

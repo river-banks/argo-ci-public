@@ -1,0 +1,14 @@
+# ci-quarantine: the (Check, image) pairs that failed to start, written by the
+# janitor and reconciler (janitor/janitor.sh, rule 2b) and read by the same.
+# One key per pair, each a JSON entry: check, image, cause, why, release
+# (the Engine release it was made under) and since (epoch seconds). An entry
+# is dropped after quarantine-for minutes or on a new release, which is when
+# the Check is tried again.
+#
+# Shipped with no data: Argo CD applies it server-side and so leaves the
+# keys the janitor adds alone.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-quarantine
+  namespace: $(CI_NAMESPACE)

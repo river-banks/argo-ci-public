@@ -1,0 +1,19 @@
+# Metric names the CI speed work adds (spec #817, stream zero #843), served by
+# Engine CI templates: CI speed 18 (#834), after stream S1. S1 (CI speed 4,
+# #824) serves ci_fallbacks_total, now in outcomes.txt. Their names are fixed here so the templates that serve them,
+# the board and the Performance Review can be built in parallel. Each is an
+# Argo custom metric: a template declares it without the argo_workflows_
+# prefix (ci_flaky_seconds_total) and the Workflows controller serves it with it.
+# Labels are bounded: repo, check, lane and `install` ($(INSTALL_NAME)),
+# never a PR, commit or Run name. When a stream serves one, it moves its line
+# to the file that lists that exporter's metrics (outcomes.txt for a template's
+# Argo metric), or deletes it if ci-watch.sh declares it.
+
+# Seconds spent, counted per Check (CI speed 18, #834). Counters, labels repo,
+# check, lane, install. Each adds the seconds of one attempt when it ends.
+#   flaky:  a whole attempt that failed and then passed on the automatic retry
+#   download: getting the source (the Agent's download_seconds on a host)
+#   image pull: pulling the Check's image (the Agent's pull_seconds on a host)
+argo_workflows_ci_flaky_seconds_total
+argo_workflows_ci_download_seconds_total
+argo_workflows_ci_image_pull_seconds_total

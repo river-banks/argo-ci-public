@@ -1,0 +1,23 @@
+# An Install that takes pushes from remote pull-agent hosts: the Intake
+# component with its seven values. The token Secret is the Install's own to
+# make, so none is rendered here (the Intake then refuses every push).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/intake
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        intake-namespace: ci-intake
+        intake-host: intake.example.org
+        intake-gateway: edge
+        intake-gateway-namespace: gateways
+        intake-metrics-url: http://metrics.monitoring.svc:9090/api/v1/write
+        intake-logs-url: http://logs.monitoring.svc:3100/loki/api/v1/push
+        intake-token-secret: intake-push-token

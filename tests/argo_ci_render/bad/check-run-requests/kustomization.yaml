@@ -1,0 +1,14 @@
+# Breaks pods-inside-quota: repo-ci has lost the Workflow-level podSpecPatch
+# that drops Argo's init and wait containers to 20m CPU, so every check pod
+# asks the controller's executor default (100m each) again.
+resources:
+  - ../../samples/vm-lane
+patches:
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: WorkflowTemplate
+      name: repo-ci
+    patch: |-
+      - op: remove
+        path: /spec/podSpecPatch

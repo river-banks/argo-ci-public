@@ -1,0 +1,199 @@
+# promtool tests for watchdog.yaml's alerts, against the Engine's own render
+# (namespace argo-ci). The render test's alerts rule runs them. ci-watch's
+# heartbeat is '0+60xN': a good read every minute, so it is always fresh.
+rule_files: [watchdog.yaml]
+evaluation_interval: 1m
+tests:
+  # ArgoCIPollerNotSucceeding: the last success was at 1 minute; at 12
+  # minutes it is 11 minutes old, and the newest failed run names its step.
+  - name: the poller has not succeeded for 11 minutes and a run failed
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x20'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '60x20'
+      - series: 'argo_ci_cron_last_failure_info{namespace="argo-ci",cron="github-poller",run="github-poller-9",step="find",error="curl: (7) Failed to connect to run-record port 8080"}'
+        values: '1x20'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="github-poller"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArgoCIPollerNotSucceeding
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ArgoCIPollerNotSucceeding
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: argo-ci
+              page: "true"
+              namespace: argo-ci
+              run: github-poller-9
+              step: find
+              error: "curl: (7) Failed to connect to run-record port 8080"
+  # No run failed (the retry sits Unschedulable): the alert still fires,
+  # without a step.
+  - name: the poller has not succeeded and no run has failed
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x20'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '60x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArgoCIPollerNotSucceeding
+        exp_alerts:
+          - exp_labels: {severity: critical, component: argo-ci, page: "true", namespace: argo-ci}
+  # ci-watch reads, but has seen no success at all (none in Argo's 10
+  # minutes of succeeded runs).
+  - name: ci-watch reads and has seen no poller success
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ArgoCIPollerNotSucceeding
+        exp_alerts:
+          - exp_labels: {severity: critical, component: argo-ci, page: "true", namespace: argo-ci}
+  - name: the poller succeeds every minute
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x20'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIPollerNotSucceeding
+        exp_alerts: []
+  - name: the poller is suspended on purpose
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x20'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '60x20'
+      - series: 'argo_ci_cron_suspended{namespace="argo-ci",cron="github-poller"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIPollerNotSucceeding
+        exp_alerts: []
+  # A silent ci-watch is ArgoCIWatchSilent's page, not this one's.
+  - name: ci-watch is silent, so the poller alert holds off
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0x20'
+      - series: 'argo_ci_cron_last_success_timestamp_seconds{namespace="argo-ci",cron="github-poller"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIPollerNotSucceeding
+        exp_alerts: []
+  # ArgoCIPollerFailingInARow: 3 runs in a row did not succeed.
+  - name: the poller fails three runs in a row
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_failures_in_a_row{namespace="argo-ci",cron="github-poller"}'
+        values: '1 2 3 3'
+      - series: 'argo_ci_cron_last_failure_info{namespace="argo-ci",cron="github-poller",run="github-poller-12",step="find",error="Error (exit code 2)"}'
+        values: '1x3'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ArgoCIPollerFailingInARow
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ArgoCIPollerFailingInARow
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: argo-ci
+              page: "true"
+              namespace: argo-ci
+              run: github-poller-12
+              step: find
+              error: "Error (exit code 2)"
+  - name: the poller fails twice, then succeeds
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_failures_in_a_row{namespace="argo-ci",cron="github-poller"}'
+        values: '1 2 0 0 0'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArgoCIPollerFailingInARow
+        exp_alerts: []
+  - name: the janitor failing in a row does not page
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_cron_failures_in_a_row{namespace="argo-ci",cron="ci-janitor"}'
+        values: '5x5'
+      - series: 'argo_ci_cron_failures_in_a_row{namespace="argo-ci",cron="github-poller"}'
+        values: '0x5'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArgoCIPollerFailingInARow
+        exp_alerts: []
+  # ArgoCIStatusesNotLanding: over 15 minutes with no argo-ci/ Status.
+  # The invariant (29 Nov 2026): no PR head older than 15 minutes
+  # without a CI status. This alert is how a break of it is seen; the healer
+  # acts from 5 minutes (tests/argo_ci_heal InvariantTests).
+  - name: "invariant: no PR head older than 15 min without a CI status (a head waits over 15 minutes)"
+    interval: 5m
+    input_series:
+      - series: 'argo_ci_pr_head_unchecked_seconds{namespace="argo-ci",repo="o/r",pr="7"}'
+        values: '600 900 1200'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ArgoCIStatusesNotLanding
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: ArgoCIStatusesNotLanding
+        exp_alerts:
+          - exp_labels: {severity: critical, component: argo-ci, page: "true", namespace: argo-ci, repo: o/r, pr: "7"}
+  - name: a new head is checked within 10 minutes
+    interval: 5m
+    input_series:
+      - series: 'argo_ci_pr_head_unchecked_seconds{namespace="argo-ci",repo="o/r",pr="8"}'
+        values: '0 300 600'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArgoCIStatusesNotLanding
+        exp_alerts: []
+  # ArgoCIWatchSilent: the heartbeat stops at 0; over 300 s old from about
+  # 6 minutes, held 5 minutes: it pages at 11.
+  - name: ci-watch stops reading
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ArgoCIWatchSilent
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ArgoCIWatchSilent
+        exp_alerts:
+          - exp_labels: {severity: critical, component: argo-ci, page: "true", namespace: argo-ci}
+  - name: ci-watch is gone
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_runs{namespace="argo-ci",phase="Pending"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArgoCIWatchSilent
+        exp_alerts:
+          - exp_labels: {severity: critical, component: argo-ci, page: "true", namespace: argo-ci}
+  - name: ci-watch reads every minute
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_watch_updated_timestamp_seconds{namespace="argo-ci"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgoCIWatchSilent
+        exp_alerts: []

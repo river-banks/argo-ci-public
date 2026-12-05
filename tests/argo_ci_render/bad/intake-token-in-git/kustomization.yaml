@@ -1,0 +1,4 @@
+# Breaks intake: the push token is a Secret with data, in git.
+resources:
+  - ../../samples/intake
+  - secret.yaml

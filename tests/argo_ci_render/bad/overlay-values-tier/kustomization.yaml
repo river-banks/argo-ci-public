@@ -1,0 +1,12 @@
+# Breaks overlay-values: the Overlay puts Urgent below CI Main, so a labelled
+# PR would no longer jump a CI Main run.
+resources:
+  - ../../../../engine
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        tier-urgent: "5"

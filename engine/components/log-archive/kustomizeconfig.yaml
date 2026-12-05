@@ -1,0 +1,6 @@
+# The one field this component fills that the base doesn't expand already
+# (LOG_URL is in the github step's env, which ../../kustomizeconfig.yaml
+# lists).
+varReference:
+  - kind: WorkflowTemplate
+    path: spec/artifactRepositoryRef/key

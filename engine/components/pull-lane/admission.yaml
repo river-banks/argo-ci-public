@@ -1,0 +1,72 @@
+# RBAC can't say which Workflows or fields an update may touch, so this does,
+# for the pull-agent login only (other users and the Argo controller aren't
+# matched). The token's Role allows update on every Workflow in the
+# namespace; this keeps it to completing a Pull Lane Job's two suspend steps:
+# - only a Workflow that refers to the pull-job template and carries the
+#   ci-pull-agent/lane label (a repo-ci run is refused);
+# - spec, labels, annotations, finalizers and owners unchanged (Argo's own
+#   workflows.argoproj.io/ labels and annotations aside);
+# - status: only the `claim` and `report` nodes may change, nothing else.
+# It comes with the Pull Lane and can't be left out of it (the render test's
+# pull-lane rule).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pull-agent-only-completes-jobs
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["argoproj.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["workflows", "workflows/*"]
+  matchConditions:
+    - name: pull-agent
+      expression: request.userInfo.username == 'system:serviceaccount:$(CI_NAMESPACE):pull-agent'
+  validations:
+    - expression: request.operation == 'UPDATE'
+      message: pull-agent may only update a Pull Lane Job, not create or delete a Workflow.
+    - expression: >-
+        oldObject.spec.?workflowTemplateRef.name.orValue('') == 'pull-job' &&
+        oldObject.metadata.?labels[?'ci-pull-agent/lane'].orValue('') != ''
+      message: pull-agent may only update a Workflow of the pull-job template that has a ci-pull-agent/lane label.
+    - expression: object.spec == oldObject.spec
+      message: pull-agent may not change a Job's spec.
+    # Argo's own `set` call stamps labels or annotations under workflows.argoproj.io/
+    # on the Workflow it updates (the live 400 on a real claim, 30 Oct), so keys with
+    # that prefix may change; every other label and annotation, such as the lane and
+    # the job, may not.
+    - expression: >-
+        object.metadata.?labels.orValue({}).all(k, k.startsWith('workflows.argoproj.io/') ||
+        (k in oldObject.metadata.?labels.orValue({}) && object.metadata.labels[k] == oldObject.metadata.labels[k])) &&
+        oldObject.metadata.?labels.orValue({}).all(k, k.startsWith('workflows.argoproj.io/') ||
+        k in object.metadata.?labels.orValue({})) &&
+        object.metadata.?annotations.orValue({}).all(k, k.startsWith('workflows.argoproj.io/') ||
+        (k in oldObject.metadata.?annotations.orValue({}) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) &&
+        oldObject.metadata.?annotations.orValue({}).all(k, k.startsWith('workflows.argoproj.io/') ||
+        k in object.metadata.?annotations.orValue({})) &&
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: pull-agent may not change a Job's labels, annotations, finalizers or owners (Argo's own workflows.argoproj.io/ keys aside).
+    - expression: >-
+        object.?status.orValue({}).all(k, k == 'nodes' || (k in oldObject.?status.orValue({}) && object.status[k] == oldObject.status[k])) &&
+        oldObject.?status.orValue({}).all(k, k in object.?status.orValue({}))
+      message: pull-agent may change only the nodes of a Job's status.
+    - expression: >-
+        object.?status.nodes.orValue({}).all(id,
+        (id in oldObject.?status.nodes.orValue({}) && object.status.nodes[id] == oldObject.status.nodes[id]) ||
+        object.status.nodes[id].?displayName.orValue('') in ['claim', 'report'])
+      message: pull-agent may change only a Job's claim and report steps.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pull-agent-only-completes-jobs
+spec:
+  policyName: pull-agent-only-completes-jobs
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: $(CI_NAMESPACE)

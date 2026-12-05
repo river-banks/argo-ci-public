@@ -1,0 +1,16 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: egress-allowlist
+  namespace: argo-ci
+spec:
+  endpointSelector:
+    matchLabels:
+      argo-ci/vm: "true"
+  egress:
+    - toFQDNs:
+        - matchPattern: "*"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP

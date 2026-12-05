@@ -1,0 +1,19 @@
+# Breaks pull-lane: the claim step no longer supplies an `agent` output, so
+# the Agent's `set` would be refused and no Job could be claimed.
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/pull-lane
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        namespace: ci-pull
+        argo-ui: https://argo.example.org
+  - target: {kind: WorkflowTemplate, name: pull-job}
+    patch: |-
+      - op: remove
+        path: /spec/templates/1/outputs

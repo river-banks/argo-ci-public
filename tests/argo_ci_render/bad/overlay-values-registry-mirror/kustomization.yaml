@@ -1,0 +1,12 @@
+# Breaks overlay-values: the Overlay empties vm-registry-mirror, so dockerd in
+# a VM Check's pod would start with --registry-mirror= and refuse it.
+resources:
+  - ../../../../engine
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        vm-registry-mirror: ""

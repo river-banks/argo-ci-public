@@ -1,0 +1,28 @@
+# An Install with the VM Lane and both optional parts (Cilium's network
+# policies, Kyverno's exception), with its own RuntimeClass and namespace,
+# so a value that doesn't reach the guard shows.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/vm-lane
+  - ../../../../engine/components/cilium
+  - ../../../../engine/components/kyverno
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        namespace: ci-vm
+        argo-ui: https://argo.example.org
+        vm-runtime-class: microvm
+        vm-prepare: rm -rf /ci/src/.cache
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.e2e.sh=checks/octo-org.octo-repo/e2e.sh

@@ -1,0 +1,88 @@
+# Argo CI's alerts and Grafana dashboards (ADR 0012). The Engine includes
+# this folder; nothing here names an org, host, node or datasource.
+#
+# rules/: one PrometheusRule per alert group, each with its promtool tests
+# beside it (<group>.test.yaml, plus <group>.<part>.test.yaml for tests that
+# span days and need a coarser evaluation_interval), which the render
+# test's alerts rule runs.
+# dashboards/: one Grafana dashboard per file (ADR 0013): Overview, Snapshot
+# (what waits, runs and finished in the last hour), Now,
+# Performance, Failures, Investigate and Resolution, then Resources (the
+# performance loop, spec #356; Startup and cache waits for its metrics), then Host (any
+# pull-agent host, ADR 0015), then Activity and savings (what ran, and what
+# the same minutes would cost on GitHub-hosted runners), then Speed before and
+# after (ADR 0023: reads the Install's argo_ci:baseline:* and argo_ci:tweak:*
+# rules, which the Overlay holds). Failures keeps
+# History's uid and file name, so alert links and bookmarks still land. Each
+# becomes a ConfigMap the Grafana dashboard sidecar picks up (label
+# grafana_dashboard: "1") into the "Argo CI" folder; the datasource and
+# namespace are dashboard variables.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rules/backlog.yaml
+  - rules/controller.yaml
+  - rules/outcomes.yaml
+  - rules/resources.yaml
+  - rules/delivery.yaml
+  - rules/performance.yaml
+  - rules/hosts.yaml
+  - rules/phases.yaml
+  - rules/lanes.yaml
+  - rules/health.yaml
+  - rules/canary.yaml
+  - rules/nodes.yaml
+  # The pages: CI stopped posting checks (#1063).
+  - rules/watchdog.yaml
+  - rules/heal.yaml
+configMapGenerator:
+  - name: argo-ci-dashboard-overview
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-overview.json=dashboards/overview.json
+  - name: argo-ci-dashboard-snapshot
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-snapshot.json=dashboards/snapshot.json
+  - name: argo-ci-dashboard-now
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-now.json=dashboards/now.json
+  - name: argo-ci-dashboard-performance
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-performance.json=dashboards/performance.json
+  - name: argo-ci-dashboard-failures
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-history.json=dashboards/failures.json
+  - name: argo-ci-dashboard-investigate
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-investigate.json=dashboards/investigate.json
+  - name: argo-ci-dashboard-resolution
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-resolution.json=dashboards/resolution.json
+  - name: argo-ci-dashboard-resources
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-resources.json=dashboards/resources.json
+  - name: argo-ci-dashboard-host
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-host.json=dashboards/host.json
+  - name: argo-ci-dashboard-savings
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-savings.json=dashboards/savings.json
+  - name: argo-ci-dashboard-speed-before-after
+    namespace: $(CI_NAMESPACE)
+    files:
+      - argo-ci-speed-before-after.json=dashboards/speed-before-after.json
+generatorOptions:
+  labels:
+    grafana_dashboard: "1"
+    app.kubernetes.io/part-of: argo-ci
+  annotations:
+    grafana_folder: Argo CI

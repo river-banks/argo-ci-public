@@ -1,0 +1,13 @@
+# Breaks dashboards: a dashboard that names its datasource's uid.
+resources:
+  - ../../../../engine
+configMapGenerator:
+  - name: argo-ci-dashboard-fixed-datasource
+    namespace: argo-ci
+    files:
+      - fixed.json
+    options:
+      labels:
+        grafana_dashboard: "1"
+      annotations:
+        grafana_folder: Argo CI

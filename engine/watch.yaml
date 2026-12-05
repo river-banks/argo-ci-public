@@ -1,0 +1,182 @@
+# ci-watch: metrics and alerts for the CI queue, so a choked or wedged queue
+# is noticed before people complain. A plain Deployment, not a CronWorkflow,
+# so it keeps reporting when the Argo controller is stuck or the quota is
+# full. watch/ci-watch.sh reads the cluster every minute (read-only) and
+# serves the numbers; Prometheus scrapes them (PodMonitor). The alerts on
+# them, and the dashboards, are in observability/ and fire through the
+# cluster's Alertmanager (an Overlay may add its own route for them).
+#
+# The namespace is the Overlay's (overlay-values.yaml).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-watch
+  namespace: $(CI_NAMESPACE)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-watch
+  namespace: $(CI_NAMESPACE)
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows", "cronworkflows"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  # The log of a failed cron pod, read once per failed run for the first
+  # error line argo_ci_cron_last_failure_info names (#1063), and whether the pod
+  # of a check holding the VM still writes log lines: the newest line's time
+  # only (tailLines=1), for argo_ci_vm_holder_quiet_seconds.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ci-limits"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-watch
+  namespace: $(CI_NAMESPACE)
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-watch
+subjects:
+  - kind: ServiceAccount
+    name: ci-watch
+    namespace: $(CI_NAMESPACE)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ci-watch
+  namespace: $(CI_NAMESPACE)
+  labels:
+    app.kubernetes.io/name: ci-watch
+    app.kubernetes.io/part-of: argo-ci
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ci-watch
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ci-watch
+        app.kubernetes.io/part-of: argo-ci
+    spec:
+      serviceAccountName: ci-watch
+      # Empty: the cluster's default class. The Overlay's
+      # control-priority-class keeps ci-watch scheduled on a full node.
+      priorityClassName: $(CONTROL_PRIORITY_CLASS)
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      # Leave a node that stops answering after 1 minute, not the default 5,
+      # so the watcher is back on another node before its own dead-man's
+      # alert (ArgoCIWatchSilent, 10 minutes) pages (#1063).
+      tolerations:
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 60
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 60
+      containers:
+        - name: watch
+          image: docker.io/library/argo-ci-base:engine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: [sh, -c]
+          args:
+            - exec sh /watch/ci-watch.sh
+          env:
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # Runs of these templates are CI runs: the Runs and their VM Runs,
+            # whether the poller, ci-rerun or a person started them. "runs"
+            # counts both, and Pending means waiting for a slot or a VM.
+            # ci-watch.sh tells vm runs apart by argo-ci/parent.
+            - name: RUN_TEMPLATES
+              value: repo-ci repo-ci-vm
+            - name: LIMITS
+              value: ci-limits
+            - name: INTERVAL
+              value: "60"
+            - name: PORT
+              value: "9100"
+          ports:
+            - name: metrics
+              containerPort: 9100
+          readinessProbe:
+            httpGet:
+              path: /metrics.txt
+              port: metrics
+            periodSeconds: 30
+          # Restart it if its web server stopped, or it hasn't read the
+          # cluster for 10 minutes (the file is only replaced after a good
+          # read).
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  wget -q -O /dev/null http://127.0.0.1:9100/metrics.txt &&
+                  test $(($(date +%s) - $(stat -c %Y /tmp/www/metrics.txt))) -lt 600
+            initialDelaySeconds: 300
+            periodSeconds: 60
+          # Root only to install curl and jq at start, as the other argo-ci
+          # pods do. Its token is how it reads the cluster.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [NET_RAW]
+          # Lists are read with jq in memory. Whole Workflow objects kept 24 h
+          # peaked at 249 MiB and OOMKilled it at the old 256Mi limit, and at
+          # 395 MiB under 1Gi (23-24 Nov 2026, #868). ci-watch.sh now reads
+          # those lists a page at a time and pods as metadata only: over 27 h
+          # (30 Nov-1 Dec 2026) it peaked at 25 MiB, and 62 MiB in its first
+          # hour. 256Mi keeps four times that highest peak. The request stays
+          # small, so scheduling is unchanged.
+          resources:
+            requests:
+              cpu: 10m
+              memory: 48Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          volumeMounts:
+            - name: script
+              mountPath: /watch
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: ci-watch
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: ci-watch
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ci-watch
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics.txt
+      interval: 60s
+  fallbackScrapeProtocol: PrometheusText0.0.4

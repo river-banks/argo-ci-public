@@ -1,0 +1,285 @@
+# Each part of the pipeline checked from the cluster's side, and the Overview
+# board's verdict and map (dashboards/overview.json). Tests: lanes.test.yaml.
+#
+# argo_ci:component_state says how each part is, one series per part, labels
+# component (observer, controller, poller, reconciler, lane) and, for a lane,
+# lane (repo-ci, vm, sandbox, or a Pull Lane such as pull-host-1):
+#   0 ok, 1 degraded, 2 failing, 3 can't see (the data it is judged by is
+#   missing or stale, so nobody knows).
+# Can't see is the highest, so the worst part wins the verdict (max) and a
+# blind spot is never read as healthy. Every part judged by ci-watch's
+# series reads 3 while ci-watch is stale or gone.
+#
+# A Pull Lane is judged by what the cluster saw (the router's
+# ci_pull_routes_total, ci-watch's Pull Lane Jobs and the API server's
+# admission checks), never by what the host says about itself, so it works
+# for any host and when the host's own metrics never arrive (30 Oct 2026:
+# pull-host-1's claims were refused for hours, 404, 401, then 400, and its own
+# tiles stayed empty).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: argo-ci-lanes
+  namespace: $(CI_NAMESPACE)
+  labels:
+    release: prometheus
+    argo-ci/rules: lanes
+spec:
+  groups:
+    - name: argo-ci-lanes
+      rules:
+        # ci-watch: stale for 3 minutes is degraded, for 10 failing; gone
+        # (its pod or scrape is down) is can't see.
+        - record: argo_ci:component_state
+          labels:
+            component: observer
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            (
+              (time() - max(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) > bool 180)
+              + (time() - max(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) > bool 600)
+            )
+            or on () vector(3)
+        # The workflow controller: not scraped, or no replica leads, is
+        # failing; no scrape target at all is can't see.
+        - record: argo_ci:component_state
+          labels:
+            component: controller
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            clamp_max(
+              (
+                (max(up{job="$(CI_NAMESPACE)/argo-ci-workflow-controller"}) == bool 0)
+                + ((max(argo_workflows_is_leader{namespace="$(CI_NAMESPACE)"}) or on () vector(0)) == bool 0)
+              ) * 2,
+              2
+            )
+            or on () vector(3)
+        # The GitHub poller (every minute): no start for 10 minutes is
+        # degraded, for 30 failing; two failed polls in 15 minutes degraded
+        # (about 15 polls, as 30 minutes held when it ran every 2 minutes, so
+        # the same failure rate per poll trips it).
+        - record: argo_ci:component_state
+          labels:
+            component: poller
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            (
+              clamp_max(
+                (time() - max(argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="github-poller"}) > bool 600)
+                + (time() - max(argo_ci_cron_last_scheduled_timestamp_seconds{namespace="$(CI_NAMESPACE)",cron="github-poller"}) > bool 1800)
+                + ((sum(increase(argo_ci_cron_failed_total{namespace="$(CI_NAMESPACE)",cron="github-poller"}[15m])) or on () vector(0)) >= bool 2),
+                2
+              )
+              and on () (time() - max(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) < 600)
+            )
+            or on () vector(3)
+        # ci-reconciler: no finished sweep for 3 minutes is failing, as
+        # ArgoCIReconcilerStale; held at 0 replicas (an Overlay that has not
+        # built its image yet) is ok, since nothing is meant to run.
+        - record: argo_ci:component_state
+          labels:
+            component: reconciler
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            ((time() - max(argo_ci_reconciler_last_successful_sweep_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) > bool 180) * 2)
+            or on () ((max(kube_deployment_spec_replicas{namespace="$(CI_NAMESPACE)",deployment="ci-reconciler"}) > bool 0) * 2)
+            or on () vector(3)
+        # The run-slot lane: the oldest run waiting for a slot, degraded
+        # after 1 hour, failing after 4 (ArgoCIQueueStale).
+        - record: argo_ci:component_state
+          labels:
+            component: lane
+            lane: repo-ci
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            (
+              (
+                (max(argo_ci_oldest_pending_seconds{namespace="$(CI_NAMESPACE)"}) > bool 3600)
+                + (max(argo_ci_oldest_pending_seconds{namespace="$(CI_NAMESPACE)"}) > bool 14400)
+              )
+              and on () (time() - max(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) < 600)
+            )
+            or on () vector(3)
+        # The VM Lane: the oldest vm run waiting for a VM, degraded after 30
+        # minutes, failing after an hour (ArgoCIVMQueueStale); a VM check's pod with
+        # no node for 40 minutes is degraded (ArgoCIPodUnplaced).
+        - record: argo_ci:component_state
+          labels:
+            component: lane
+            lane: vm
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            (
+              clamp_max(
+                (max(argo_ci_oldest_vm_pending_seconds{namespace="$(CI_NAMESPACE)"}) > bool 1800)
+                + (max(argo_ci_oldest_vm_pending_seconds{namespace="$(CI_NAMESPACE)"}) > bool 3600)
+                + (max(argo_ci_longest_unplaced_seconds{namespace="$(CI_NAMESPACE)"}) > bool 2400),
+                2
+              )
+              and on () (time() - max(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) < 600)
+            )
+            or on () vector(3)
+        # The Sandbox Lane: a run waiting for a sandbox slot for over an
+        # hour is degraded.
+        - record: argo_ci:component_state
+          labels:
+            component: lane
+            lane: sandbox
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            (
+              ((max(argo_ci_run_seconds{namespace="$(CI_NAMESPACE)",state="waiting",waiting_on="sandbox"}) > bool 3600) or on () vector(0))
+              and on () (time() - max(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) < 600)
+            )
+            or on () vector(3)
+        # Each Pull Lane (every lane ci-watch counts Jobs for: ci-limits
+        # run-on-lanes, and any lane a Job names):
+        #   failing: in 30 minutes it fell back twice or more and claimed
+        #   nothing (ArgoCIPullLaneNotClaiming), or the API server refused a
+        #   Pull Lane write in 15 minutes (ArgoCIPullAgentDenied);
+        #   degraded: any fallback in 30 minutes, or a Job unclaimed for
+        #   over 2 minutes (the router gives up at 3);
+        #   a route ended because a newer push stopped its Run (result
+        #   stopped) counts as nothing: the lane did its job;
+        #   can't see: ci-watch stale, for the lanes it counted in the last
+        #   day.
+        - record: argo_ci:component_state
+          labels:
+            component: lane
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            (
+              clamp_max(
+                2 * (
+                  ((sum by (lane) (increase(argo_workflows_ci_pull_routes_total{namespace="$(CI_NAMESPACE)",result!~"claimed|stopped"}[30m]))
+                    or max by (lane) (argo_ci_pull_jobs{namespace="$(CI_NAMESPACE)",step="claim"}) * 0) >= bool 2)
+                  * ((sum by (lane) (increase(argo_workflows_ci_pull_routes_total{namespace="$(CI_NAMESPACE)",result="claimed"}[30m]))
+                    or max by (lane) (argo_ci_pull_jobs{namespace="$(CI_NAMESPACE)",step="claim"}) * 0) == bool 0)
+                )
+                + 2 * (
+                  (max by (lane) (argo_ci_pull_jobs{namespace="$(CI_NAMESPACE)",step="claim"}) * 0
+                    + on () group_left () (sum(increase(apiserver_validating_admission_policy_check_total{policy=~"pull-agent-only-completes-jobs|ci-router-only-submits-jobs",enforcement_action="deny"}[15m])) > bool 0))
+                  or max by (lane) (argo_ci_pull_jobs{namespace="$(CI_NAMESPACE)",step="claim"}) * 0
+                )
+                + ((sum by (lane) (increase(argo_workflows_ci_pull_routes_total{namespace="$(CI_NAMESPACE)",result!~"claimed|stopped"}[30m]))
+                    or max by (lane) (argo_ci_pull_jobs{namespace="$(CI_NAMESPACE)",step="claim"}) * 0) > bool 0)
+                + (max by (lane) (argo_ci_pull_oldest_seconds{namespace="$(CI_NAMESPACE)",step="claim"}) > bool 120),
+                2
+              )
+              and on () (time() - max(argo_ci_watch_updated_timestamp_seconds{namespace="$(CI_NAMESPACE)"}) < 600)
+            )
+            or (max by (lane) (last_over_time(argo_ci_pull_jobs{namespace="$(CI_NAMESPACE)",step="claim"}[1d])) * 0 + 3)
+
+        # Report to GitHub: the `github` step that posts a run's statuses
+        # (ci_github_posts_total{action,result}, counted once per attempt).
+        #   failing: in 30 minutes 3 or more attempts and at least half
+        #   failed (ArgoCIGitHubPostsFailing);
+        #   degraded: any attempt failed in 30 minutes;
+        #   can't see: the counter was never seen in the last day, so
+        #   nobody knows whether posting works. It is the controller's own
+        #   metric, so ci-watch being stale does not blind it. Counted per
+        #   series as ArgoCIMainRed is: a counter is born at 1 with its first
+        #   attempt (and a controller restart starts new series), so a
+        #   series born in the window counts in full.
+        - record: argo_ci:component_state
+          labels:
+            component: report
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            (
+              ((sum(((increase(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"}[30m]) and argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"} offset 30m) or (max_over_time(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"}[30m]) unless argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"} offset 30m))) or on () vector(0)) > bool 0)
+              + (((sum(((increase(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"}[30m]) and argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"} offset 30m) or (max_over_time(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"}[30m]) unless argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"} offset 30m))) or on () vector(0)) >= bool 3) * (2 * (sum(((increase(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"}[30m]) and argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"} offset 30m) or (max_over_time(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"}[30m]) unless argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"} offset 30m))) or on () vector(0)) >= bool (sum(((increase(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"}[30m]) and argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"} offset 30m) or (max_over_time(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"}[30m]) unless argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"} offset 30m))) or on () vector(0))))
+            )
+            and on () (count(last_over_time(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"}[1d])) > 0)
+            or on () vector(3)
+
+        # Every Argo CI alert that is firing, one series per alert: degraded
+        # for a warning, failing for a critical. The parts above each judge
+        # one thing; an alert about something they do not read (capacity,
+        # the default branch's checks, cron) would leave the verdict green
+        # while it fires. 30 Oct 2026: ArgoCIHeadroomLow and ArgoCIMainRed
+        # fired and every part read ok. An alert a part also covers shows
+        # twice, which only repeats the verdict.
+        - record: argo_ci:component_state
+          labels:
+            component: alert
+            namespace: $(CI_NAMESPACE)
+          expr: >-
+            max by (alertname) (ALERTS{alertname=~"ArgoCI.+",alertstate="firing",severity="critical"} * 0 + 2)
+            or
+            max by (alertname) (ALERTS{alertname=~"ArgoCI.+",alertstate="firing"} * 0 + 1)
+
+        # Checks were offered to the lane's hosts and none was claimed: every
+        # one fell back to the Sandbox Lane. A lane with no host listening,
+        # or whose Agent cannot claim (its URL, token or the admission
+        # policy), looks like this. A counter's first increase is not seen,
+        # so a brand-new lane needs three fallbacks.
+        - alert: ArgoCIPullLaneNotClaiming
+          expr: >-
+            (sum by (lane) (increase(argo_workflows_ci_pull_routes_total{namespace="$(CI_NAMESPACE)",result!~"claimed|stopped"}[30m])) >= 2)
+            unless on (lane) (sum by (lane) (increase(argo_workflows_ci_pull_routes_total{namespace="$(CI_NAMESPACE)",result="claimed"}[30m])) > 0)
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-overview?var-lane={{ $labels.lane }}
+            runbook_url: $(RUNBOOK)#argocipulllanenotclaiming
+            cause: "No host on the lane takes its Checks: the Agent is down, points at the wrong URL, or its claims are refused"
+            summary: "Argo CI: lane {{ $labels.lane }} was offered Checks and claimed none in 30 minutes"
+            description: Every Check meant for the lane runs in the Sandbox Lane instead. The board's lane row says why each fell back.
+        # A Pull Lane Job no host has claimed for 15 minutes. The router
+        # deletes its Job after 3, so one this old was left by a router that
+        # died: it waits until pull-job's 2-hour deadline.
+        - alert: ArgoCIPullJobUnclaimed
+          expr: argo_ci_pull_oldest_seconds{namespace="$(CI_NAMESPACE)",step="claim"} > 900
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-overview?var-lane={{ $labels.lane }}
+            runbook_url: $(RUNBOOK)#argocipulljobunclaimed
+            cause: "The router that made the Job died before deleting it, and no host on the lane claims Jobs"
+            summary: "Argo CI: a Job on lane {{ $labels.lane }} has waited {{ $value | humanizeDuration }} for a host"
+            description: The Job holds nothing but is offered to every Agent on the lane. The runbook says how to find and delete it.
+        # The API server refused a write by a Pull Lane Agent or the router:
+        # their admission policies (components/pull-lane) let each do only
+        # its own steps. 30 Oct 2026: 338 refusals in 6 hours when Argo's
+        # set call began adding actor labels, and nothing showed it.
+        - alert: ArgoCIPullAgentDenied
+          expr: >-
+            sum by (policy) (increase(apiserver_validating_admission_policy_check_total{policy=~"pull-agent-only-completes-jobs|ci-router-only-submits-jobs",enforcement_action="deny"}[15m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-overview
+            runbook_url: $(RUNBOOK)#argocipullagentdenied
+            cause: "An Agent or the router writes something its admission policy forbids: a new Argo or Agent version, or a policy too tight"
+            summary: "Argo CI: admission policy {{ $labels.policy }} refused {{ $value | humanize }} writes in 15 minutes"
+            description: The Agent keeps polling but every claim or report it makes is refused, so its Checks fall back. The runbook says how to read the refusal.
+
+        # The `github` step could not post a run's statuses: the CI App's
+        # token, GitHub's API or the network. Checks still run, but the PR
+        # shows nothing (the poller and reconciler repair posts it missed).
+        - alert: ArgoCIGitHubPostsFailing
+          expr: >-
+            sum(((increase(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"}[30m]) and argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"} offset 30m) or (max_over_time(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"}[30m]) unless argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"} offset 30m))) >= 2
+            and on ()
+            (2 * sum(((increase(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"}[30m]) and argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"} offset 30m) or (max_over_time(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"}[30m]) unless argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)",result="failed"} offset 30m))) >= sum(((increase(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"}[30m]) and argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"} offset 30m) or (max_over_time(argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"}[30m]) unless argo_workflows_ci_github_posts_total{namespace="$(CI_NAMESPACE)"} offset 30m))))
+          for: 5m
+          labels:
+            severity: warning
+            component: argo-ci
+            namespace: $(CI_NAMESPACE)
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-overview
+            runbook_url: $(RUNBOOK)#argocigithubpostsfailing
+            cause: "Posting statuses to GitHub fails: the CI App's token or permission, GitHub's API, or the network"
+            summary: "Argo CI: {{ $value | humanize }} GitHub status posts failed in 30 minutes"
+            description: Checks still run but PRs show no result. The runbook says how to read the failure.

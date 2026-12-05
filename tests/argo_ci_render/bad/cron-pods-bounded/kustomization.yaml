@@ -1,0 +1,14 @@
+# Breaks cron-pods-bounded: the poller's find step loses its retry, so a pod
+# on a node with no network would use the whole run again.
+resources:
+  - ../../../../engine
+patches:
+  - target:
+      kind: CronWorkflow
+      name: github-poller
+    patch: |
+      - op: test
+        path: /spec/workflowSpec/templates/1/name
+        value: find
+      - op: remove
+        path: /spec/workflowSpec/templates/1/retryStrategy

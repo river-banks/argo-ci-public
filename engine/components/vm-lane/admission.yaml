@@ -1,0 +1,46 @@
+# The VM Lane's guard. A VM Check needs a privileged Docker, so the
+# namespace's Pod Security must admit privileged pods. This keeps that to
+# the VM: a privileged container in the namespace must use the VM Lane's
+# RuntimeClass (the Overlay's vm-runtime-class), and no pod there may use
+# the host's network, PIDs, IPC or files. It comes with the VM Lane and
+# can't be left out of it (the render test's vm-lane-guard rule).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: argo-ci-privileged-only-in-vm
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        # A debug container is added through pods/ephemeralcontainers,
+        # which "pods" alone doesn't match.
+        resources: ["pods", "pods/ephemeralcontainers"]
+  validations:
+    - expression: >-
+        object.spec.?runtimeClassName.orValue('') == '$(VM_RUNTIME_CLASS)' ||
+        (object.spec.containers
+          + object.spec.?initContainers.orValue([])
+          + object.spec.?ephemeralContainers.orValue([])).all(c,
+          !c.?securityContext.?privileged.orValue(false))
+      message: In $(CI_NAMESPACE), a privileged container must run under RuntimeClass $(VM_RUNTIME_CLASS).
+    - expression: >-
+        !object.spec.?hostNetwork.orValue(false) &&
+        !object.spec.?hostPID.orValue(false) &&
+        !object.spec.?hostIPC.orValue(false) &&
+        object.spec.?volumes.orValue([]).all(v, !has(v.hostPath))
+      message: In $(CI_NAMESPACE), pods may not use the host's network, PIDs, IPC or files.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: argo-ci-privileged-only-in-vm
+spec:
+  policyName: argo-ci-privileged-only-in-vm
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: $(CI_NAMESPACE)

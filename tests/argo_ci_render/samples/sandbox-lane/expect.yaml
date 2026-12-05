@@ -1,0 +1,7 @@
+namespace: ci-sandbox
+workflows-namespace: argo
+argo-ui: https://argo.example.org
+image-prefix: docker.io/library/
+sandbox-runtime-class: sandboxed
+# The Sandbox Lane component turns its switch on.
+limits: {repo-ci: "2", vm: "1", vm-lane: "off", sandbox: "2", sandbox-lane: "on"}

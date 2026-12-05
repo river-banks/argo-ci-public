@@ -1,0 +1,25 @@
+# An Install with no secret store. Its ci-github-app is a plain Kubernetes
+# Secret that a person makes in the cluster once, with the wizard
+# (engine/setup/github-app.sh) or kubectl, so the
+# CI App's key is never in git. The Overlay adds nothing for it: no
+# ExternalSecret, no secret store. tests/argo_ci_setup runs the wizard
+# against this Overlay.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argo-ci-overlay
+      data:
+        namespace: ci-plain
+        install-name: plain
+configMapGenerator:
+  - name: ci-checks
+    namespace: $(CI_NAMESPACE)
+    behavior: merge
+    files:
+      - octo-org.octo-repo.lint.sh=checks/octo-org.octo-repo/lint.sh

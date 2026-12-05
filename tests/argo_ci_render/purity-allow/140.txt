@@ -1,0 +1,13 @@
+# #140 moved the VM Lane (its RuntimeClass, now the Overlay's
+# vm-runtime-class; its nodes, now that RuntimeClass's scheduling; the guard),
+# the Cilium network policies and the Kyverno exception into components/,
+# and platform's admin-files step into its Overlay (vm-prepare). Two lines
+# are left, none of them a lab value:
+# <glob relative to the Engine> <term> [text the line must hold]
+# kustomizeconfig.yaml tells kustomize where vars sit in a CiliumNetworkPolicy
+# (components/cilium); it names the kind, no object. Moving the line into
+# components/kustomizeconfig.yaml is a follow-up.
+kustomizeconfig.yaml cilium kind: CiliumNetworkPolicy
+# A comment inside run-vm's script, so platform's rendered script keeps it
+# word for word; it names Kata as the VM, not a value.
+repo-ci-vm.yaml kata vfs means the Kata VM's disk

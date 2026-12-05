@@ -1,0 +1,9 @@
+# Breaks intake: the Intake never reloads nginx, so a token made after the pod started is never accepted.
+resources:
+  - ../../samples/intake
+patches:
+  - patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value: ["nginx -g daemon off;"]
+    target: {kind: Deployment, name: ci-intake}
