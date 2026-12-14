@@ -44,6 +44,12 @@ ISO = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
 EPOCH_MARKS = ('argo-ci/orphan-since', 'argo-ci/stalled-since', 'argo-ci/clear')
 
 
+def deps_file():
+    """The sweep's `deps` output (janitor.yaml's /tmp/deps), in TMP. Read
+    when used: test_pods_props and test_queue_props swap TMP."""
+    return TMP / 'deps'
+
+
 def tearDownModule():
     # The fake service account token and key: never leave them behind.
     shutil.rmtree(TMP, ignore_errors=True)
@@ -101,7 +107,11 @@ def sweep(**parameters):
     text = re.sub(r'^.*\bapk add\b.*$', ':', text, flags=re.M)
     text = (text.replace('https://kubernetes.default.svc', f'https://localhost:{PORT}')
             .replace('/var/run/secrets/kubernetes.io/serviceaccount', str(SA))
-            .replace('/ci-scripts/', f'{SCRIPTS}/'))
+            .replace('/ci-scripts/', f'{SCRIPTS}/')
+            .replace('/tmp/deps', str(deps_file())))
+    # A pod starts with no notes and no deps output of its own.
+    for f in (TMP / 'notes', deps_file()):
+        f.unlink(missing_ok=True)
     # The janitor pod is stock Alpine: busybox ash where it is installed (#827).
     r = subprocess.run(props.shells()[0], input=J.fill(text), text=True, capture_output=True, timeout=300,
                        env={'PATH': f'{TMP}/bin:{os.environ["PATH"]}', 'HOME': str(TMP), **env,
@@ -312,6 +322,124 @@ class LostPollProperties(JanitorProperties):
         deleted = sweeps(6, every)
         self.assertNotIn('github-poller-w', deleted)
 
+# What dep-reason.sh calls an answer the API server sent (its status and
+# message), for these tests' refusals.
+ADMISSION = 'admission webhook "validate.kyverno.svc" denied the request: blocked'
+
+
+def reason(code, message):
+    if code in (400, 403, 422) and 'admission webhook' in message:
+        return 'admission_denied'
+    return {401: 'unauthorized_401', 403: 'forbidden_403', 404: 'not_found_404'}.get(
+        code, 'server_5xx' if code >= 500 else 'other')
+
+
+
+
+class VmLockLeakProperties(JanitorProperties):
+    """Rule 6, the wedge restart, for the vm lock: runs hold fewer vm slots
+    than ci-limits/vm while vm checks wait (#153)."""
+
+    def leak_world(self, limit, held, waiters, waited, phase):
+        cluster.reset()  # once per example, not per test method
+        cluster.limits['vm'] = str(limit)
+        for i in range(held):
+            J.workflow(f'ci-vm-held-{i}', started=20, priority=2, holding=[(J.VM_LOCK, f'ci-vm-held-{i}')])
+            J.pod(f'ci-vm-held-{i}-pod', f'ci-vm-held-{i}')
+        # Each waiting run holds its repo-ci slot and has a pod running, so
+        # CI pods run and the no-pod-at-all rule says nothing. WAITED stays
+        # under 90 minutes: past stop-after (100) the run itself is stopped.
+        for i in range(waiters):
+            name = f'ci-vm-wait-{i}'
+            J.workflow(name, started=waited + 5, created=waited + 5, priority=2, phase='Running',
+                       nodes={'n1': {'phase': phase, 'startedAt': J.iso(waited),
+                                     'message': f'Waiting for {J.VM_LOCK} lock'}},
+                       holding=[(J.LOCK, name)])
+            J.pod(f'{name}-pod', name)
+
+    @settings(max_examples=10)
+    @given(limit=st.integers(1, 3), data=st.data(), waiters=st.integers(1, 3), waited=st.integers(31, 85),
+           phase=st.sampled_from(['Pending', 'Running']))
+    @example(limit=2, data=None, waiters=1, waited=45, phase='Pending')
+    def test_a_vm_lock_slot_no_run_holds_is_won_back_by_a_controller_restart(self, limit, data, waiters, waited,
+                                                                          phase):
+        # #153 (29c21eef): 15 Oct 2026, the vm lock showed 0 of 2 free with
+        # one VM running: a stopped run's slot was never released, every vm
+        # check waited and their runs held repo-ci slots doing nothing. The
+        # janitor only judged the repo-ci lock with no CI pod at all. While
+        # vm checks have waited over wedge-after and the runs hold fewer vm
+        # slots than ci-limits/vm, a sweep restarts the workflow controller
+        # (whose restart rebuilds the lock from the runs).
+        held = data.draw(st.integers(0, limit - 1), label='held') if data else limit - 1
+        self.leak_world(limit, held, waiters, waited, phase)
+        sweep(wedge_after='30')
+        self.assertEqual(list(cluster.patches('deployments')), [J.CONTROLLER],
+                         f'{waiters} vm checks waited {waited} min ({phase}); runs hold {held} of {limit} vm slots')
+
+    @settings(max_examples=6)
+    @given(limit=st.integers(1, 3), waiters=st.integers(1, 3), waited=st.integers(31, 85))
+    def test_vm_waits_while_the_runs_hold_every_vm_slot_never_restart_the_controller(self, limit, waiters, waited):
+        # The other side of #153: a full vm lock, every slot held by a run
+        # whose VM works, is a queue, not a leak.
+        self.leak_world(limit, limit, waiters, waited, 'Pending')
+        sweep(wedge_after='30')
+        self.assertEqual(cluster.patches('deployments'), {}, f'{waiters} wait; runs hold all {limit} vm slots')
+
+
+
+class DependencyProperties(JanitorProperties):
+    """The sweep's `deps` output: what the Kubernetes API answered it
+    (health signals #476, through dep-reason.sh), which ci-watch publishes
+    as argo_ci_dependency_up{component="janitor"}."""
+
+    def deps(self):
+        try:
+            log = sweep()
+        except RuntimeError as e:
+            log = str(e)  # a sweep the refusals ended still writes its deps
+        if not deps_file().exists():
+            return None, log
+        return json.loads(deps_file().read_text()), log
+
+    @settings(max_examples=15)
+    @example(refused='writes', code=403, admission=False, marked=60)
+    @given(refused=st.sampled_from(['none', 'lists', 'writes']),
+           code=st.sampled_from([400, 401, 403, 404, 409, 422, 500, 503]), admission=st.booleans(),
+           marked=st.sampled_from([None, 60]))
+    def test_a_sweep_says_what_the_api_answered_a_gone_object_is_ok_and_a_refusal_sticks(
+            self, refused, code, admission, marked):
+        # #751 (612efeec): a janitor sweep whose calls to the Kubernetes API
+        # failed (an expired service account token, RBAC taken away, an
+        # API server answering 5xx) left nothing that said so, so a janitor
+        # that cleared nothing read the same as one with nothing to clear.
+        # Now every call is noted and the sweep's deps output says what the
+        # API answered: ok when every call worked; a failed list's reason,
+        # sticking whatever later calls did; and for a call about one
+        # object (a read, a patch, a delete) a 404 or 409 is still ok, since
+        # the server let the janitor in and the object was only gone or
+        # changed (any 4xx that is not a refusal). A refused write's reason
+        # (401, 403, an admission webhook, 5xx) is the sweep's.
+        cluster.reset()  # once per example, not per test method
+        ann = {'argo-ci/orphan-since': J.epoch(marked)} if marked is not None else None
+        # A run told to stop with no pod: the sweep marks or deletes it.
+        J.workflow('ci-orphan', started=90, shutdown='Stop', annotations=ann)
+        J.workflow('ci-busy', started=5)
+        J.pod('ci-busy-pod', 'ci-busy', phase='Running', age=5)
+        # The API server words an admission refusal into a 400, 403 or 422.
+        message = ADMISSION if admission and code in (400, 403, 422) else 'refused'
+        if refused == 'lists':
+            cluster.refuse['GET'] = (code, message)
+        elif refused == 'writes':
+            for method in ('PATCH', 'DELETE', 'POST', 'PUT'):
+                cluster.refuse[method] = (code, message)
+        deps, log = self.deps()
+        self.assertIsNotNone(deps, f'the sweep said nothing about the Kubernetes API:\n{log[-2000:]}')
+        if refused == 'writes':
+            self.assertTrue(cluster.writes, f'the sweep wrote nothing, so no write was refused:\n{log[-2000:]}')
+        want = 'ok' if refused == 'none' else reason(code, message)
+        if refused == 'writes' and want in ('not_found_404', 'other'):
+            want = 'ok'  # gone or changed (404, 409, a 4xx that is not a refusal): the server let it in
+        self.assertEqual(deps, {'kubernetes-api': want}, f'{refused} answered {code} {message!r}:\n{log[-2000:]}')
 
 if __name__ == '__main__':
     unittest.main()

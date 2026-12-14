@@ -272,6 +272,25 @@ class MainStarvationProperties(unittest.TestCase):
         self.assertGreaterEqual(got['ci-main'], max(v for n, v in got.items() if n.startswith('ci-pr-')),
                                 f'main waited {waited} min ({"VM" if on_vm else "slot"}); priorities {got}')
 
+CI_REPO = 'org/ci'
+
+
+def priority_at_start(repo, ref, labels, files):
+    """run_priority in scripts.yaml, with its real ci_repo (fast_repo before
+    Priority Tiers), CI_REPO's fast path infra/ci/ and the label
+    ci-priority. FILES are the files GitHub lists for the PR or commit."""
+    fns = ''.join(f for f in (scripts_function(n) for n in ('ci_repo', 'fast_repo', 'label_priority')) if f)
+    listing = json.dumps([{'filename': f} for f in files])
+    stub = ('gh_api() { case "$2" in */commits/*) printf \'%s\' "$COMMIT" ;; '
+            '*page=1) printf \'%s\' "$LISTING" ;; *) echo "[]" ;; esac; }\n')
+    script = stub + fns + scripts_function('run_priority') + 'run_priority "$1" "$2" deadbeef "$3"\n'
+    r = props.sh(script, repo, ref, json.dumps(labels),
+                 env={**os.environ, **TIERS, 'FAST_LABEL': 'ci-priority', 'FAST_PATHS': f'{CI_REPO}:infra/ci/',
+                      'LISTING': listing, 'COMMIT': json.dumps({'files': json.loads(listing)})})
+    if r.returncode != 0 or not r.stdout.strip().isdigit():
+        raise RuntimeError(f'start priority of {repo} {ref}: {r.stdout!r} {r.stderr}')
+    return int(r.stdout.strip())
+
 
 # ---------------------------------------------------------------- #116
 
@@ -358,6 +377,95 @@ class MergeRefProperties(unittest.TestCase):
             self.assertEqual(missing, [], f'the checked-out tree lacks these (HEAD {git("rev-parse", "HEAD", cwd=src)}, '
                                           f'PR head {head}, merge {merge})')
 
+
+
+
+class CiMainTierProperties(unittest.TestCase):
+
+    @settings(max_examples=12, report_multiple_bugs=False)
+    @given(labels=st.lists(st.sampled_from(['bug', 'ci-priority', 'docs']), max_size=2, unique=True),
+           files=st.lists(st.sampled_from(['README.md', 'app/x.py', 'infra/ci/poller.yaml']), max_size=2, unique=True))
+    @example(labels=[], files=[])
+    @example(labels=[], files=['infra/ci/janitor.yaml'])
+    def test_ci_mains_newest_commit_starts_above_an_ordinary_pr_and_below_an_urgent_one(self, labels, files):
+        # #241 (c58d3a2b): CI's own default branch started at 0, below every
+        # PR run at 1, and a main commit touching a fast path took the fast
+        # lane at 10, so main's runs waited hours behind PRs (16 Oct 2026)
+        # or, at 10 with a VM taken per check, starved Urgent PRs (17 Oct).
+        # Whatever its labels or files, a run of CI's own default branch
+        # starts strictly between an ordinary PR's run and an Urgent one's.
+        ordinary = priority_at_start(CI_REPO, 'pull/7', [], ['app/x.py'])
+        urgent = priority_at_start(CI_REPO, 'pull/8', ['ci-priority'], [])
+        main = priority_at_start(CI_REPO, 'main', labels, files)
+        # One assertion, so the old code's two ways to fail are one failure.
+        self.assertTrue(ordinary < main < urgent,
+                        f'main starts at {main} (files {files}); an ordinary PR at {ordinary}, an Urgent one at {urgent}')
+
+
+
+class FastLaneProperties(unittest.TestCase):
+
+    @staticmethod
+    def priority(repo, ref, labels, files):
+        # Before run_priority there was one PR priority, the poller's case line.
+        if not scripts_function('run_priority'):
+            return start_priority(repo, ref, False)
+        return priority_at_start(repo, ref, labels, files)
+
+    @settings(max_examples=16, report_multiple_bugs=False)
+    @given(repo=st.sampled_from([CI_REPO, 'acme/other']),
+           labels=st.lists(st.sampled_from(['bug', 'ci-priority', 'docs']), max_size=2, unique=True),
+           files=st.lists(st.sampled_from(['README.md', 'app/x.py', 'infra/ci/poller.yaml', 'infra/cix.txt']),
+                          max_size=3, unique=True))
+    @example(repo=CI_REPO, labels=[], files=['infra/ci/poller.yaml'])
+    @example(repo='acme/other', labels=['ci-priority'], files=[])
+    def test_a_pr_with_the_fast_label_or_a_fast_path_starts_above_every_ordinary_pr_and_no_other_does(
+            self, repo, labels, files):
+        # #209 (dbf2f5e3): every PR run started at 1, so a fix to CI itself
+        # waited in the queue it was fixing. The fast lane: a PR carrying
+        # the fast label, or changing a path under one of its repo's fast
+        # paths (here CI_REPO's infra/ci/), starts above every ordinary PR
+        # run; any other PR, whatever its labels, files or repo, starts with
+        # the ordinary ones (a path that only shares the prefix's letters,
+        # infra/cix.txt, is not under it).
+        ordinary = self.priority('acme/other', 'pull/1', [], ['app/x.py'])
+        got = self.priority(repo, 'pull/7', labels, files)
+        fast = 'ci-priority' in labels or (repo == CI_REPO and any(f.startswith('infra/ci/') for f in files))
+        if fast:
+            self.assertGreater(got, ordinary, f'{repo} pull/7 labels {labels} files {files}')
+        else:
+            self.assertEqual(got, ordinary, f'{repo} pull/7 labels {labels} files {files}')
+
+
+class AgedOrderProperties(unittest.TestCase):
+
+    def setUp(self):
+        cluster.reset()
+
+    @settings(max_examples=8)
+    @given(ages=st.lists(st.integers(61, 24 * 60), min_size=2, max_size=4, unique=True),
+           mains=st.lists(st.booleans(), min_size=4, max_size=4))
+    def test_of_two_runs_waiting_over_an_hour_the_older_is_never_behind(self, ages, mains):
+        # #190 (8165eb7b): ci-janitor raised only a default-branch run waiting
+        # over an hour (to 2, above PR runs' 1), so an aged main run made
+        # later passed PR runs that had waited longer, and those could wait
+        # for ever. Now every aged run joins the same priority and creation
+        # time breaks the tie. Argo's order: priority, then age. (A CI repo's
+        # main starts in its own tier on purpose, so the repo here is not one.)
+        cluster.reset()  # once per example, not per test method
+        repo = 'acme/web'
+        main_p = start_priority(repo, 'main', False)
+        pr_p = start_priority(repo, 'pull/7', False)
+        kinds = {}
+        for i, age in enumerate(ages):
+            name = f'ci-{"main" if mains[i] else "pr"}-{i}'
+            kinds[name] = age
+            J.waiting(name, age, priority=main_p if mains[i] else pr_p, repo=repo)
+        JP.sweep()
+        JP.settle()
+        got = {n: (wf['spec'].get('priority') or 0) for (_, n), wf in cluster.workflows.items()}
+        order = sorted(kinds, key=lambda n: (-got[n], -kinds[n]))
+        self.assertEqual(order, sorted(kinds, key=lambda n: -kinds[n]), got)
 
 if __name__ == '__main__':
     unittest.main()

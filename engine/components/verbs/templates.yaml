@@ -162,7 +162,7 @@ spec:
             # Never post what looks like a secret.
             scrub() { sed -E 's/\b(bearer|basic|digest|negotiate) +[^ ",]+/\1 [hidden]/Ig' | sed -E 's/((token|secret|password|passwd|apikey|api_key|api-key|access-key|private-key|authorization|bearer)[A-Za-z_-]*[=:"'"'"' ]+)[^ ",]+/\1[hidden]/Ig'; }
             # Only an app the Overlay lists, as <namespace>/<deployment>.
-            grep -Fxq "$APP" /verbs-config/restart-apps \
+            grep -Fxq -e "$APP" /verbs-config/restart-apps \
               || { say "refused: $APP is not a restartable app"; exit 1; }
             appns=${APP%%/*}
             dep=${APP#*/}
@@ -268,7 +268,7 @@ spec:
             # Never post what looks like a secret.
             scrub() { sed -E 's/\b(bearer|basic|digest|negotiate) +[^ ",]+/\1 [hidden]/Ig' | sed -E 's/((token|secret|password|passwd|apikey|api_key|api-key|access-key|private-key|authorization|bearer)[A-Za-z_-]*[=:"'"'"' ]+)[^ ",]+/\1[hidden]/Ig'; }
             # A fixed list of kinds, in a namespace the Overlay lists.
-            grep -Fxq "$NAMESPACE" /verbs-config/read-namespaces \
+            grep -Fxq -e "$NAMESPACE" /verbs-config/read-namespaces \
               || { say "refused: $NAMESPACE may not be read"; exit 1; }
             printf '%s' "$NAME" | grep -Eq '^[a-z0-9.-]{0,253}$' || { say "refused: bad name"; exit 1; }
             case "$KIND" in
@@ -368,7 +368,7 @@ spec:
             say() { printf '%s\n' "$1" | head -c 3000 >/tmp/result; }
             # Never post what looks like a secret.
             scrub() { sed -E 's/\b(bearer|basic|digest|negotiate) +[^ ",]+/\1 [hidden]/Ig' | sed -E 's/((token|secret|password|passwd|apikey|api_key|api-key|access-key|private-key|authorization|bearer)[A-Za-z_-]*[=:"'"'"' ]+)[^ ",]+/\1[hidden]/Ig'; }
-            grep -Fxq "$NAMESPACE" /verbs-config/read-namespaces \
+            grep -Fxq -e "$NAMESPACE" /verbs-config/read-namespaces \
               || { say "refused: $NAMESPACE may not be read"; exit 1; }
             printf '%s' "$POD" | grep -Eq '^[a-z0-9.-]{1,253}$' || { say "refused: bad pod name"; exit 1; }
             printf '%s' "$CONTAINER" | grep -Eq '^[a-z0-9.-]{0,63}$' || { say "refused: bad container name"; exit 1; }

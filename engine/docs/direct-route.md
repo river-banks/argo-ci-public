@@ -111,7 +111,9 @@ only those, so no Check runs twice (#1249):
   (or whose exit handler broke) never answers, and would otherwise be made
   again every poll. The head is never cached final while the run is kept,
   so such a rerun is always seen; that costs one Statuses read a poll, the
-  same as any head the pull host owns.
+  same as any head the pull host owns. On a pull-only repo the run is
+  deleted only for a fresh hand-over, never because the claim went stale
+  or stalled (see "Pull-only repos").
 
 `stale` wins over `subset`: a pull host that stopped renewing will never
 sum the commit up.
@@ -131,7 +133,7 @@ with. Each should also be in `direct-route-repos`. For them,
 | No Status from either | Never claims it, however long it waits: no grace, no `cluster: claimed`. It logs `<run> is left for the pull host to claim` and leaves the head for the pull host to claim whenever it has a slot. |
 | A pull host claim that is stale (no refresh for 15 minutes, or held 30 minutes with no Check result for 15) or stalled (only refreshed for 90 minutes) | No takeover. It logs `not taking over <run> from <name> (<why>)`. |
 
-Every other row, and every repo not on the list, is unchanged. A Check the pull host marks `<name>: needs the cluster` still runs on the cluster alone ("Checks only the cluster runs"): that run takes nothing over and posts no `argo-ci/all`, so the pull host still sums the commit up. A head the
+Every other row, and every repo not on the list, is unchanged. A Check the pull host marks `<name>: needs the cluster` still runs on the cluster alone ("Checks only the cluster runs"): that run takes nothing over and posts no `argo-ci/all`, so the pull host still sums the commit up. Once finished, that run is deleted only when the pull host hands Checks over again. On a stale or stalled claim it is kept, since no takeover run would replace it, so its logs and the page its Check Statuses link to stay. The poller logs `<run>: <name>'s claim is <stale|stalled>; its run of only some Checks is kept: <repo> is pull-only`. A head the
 cluster already claimed before its repo joined the list stays the
 cluster's (the pull host skips any commit with an `argo-ci/` Status): a new
 push gets a head the pull host claims.

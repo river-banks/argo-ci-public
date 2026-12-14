@@ -3,6 +3,8 @@ it visits the Watched Repos in.
 
 Each property names the bug it would have caught (bugs.tsv); prove.py runs
 it on the code from just before that bug's fix and expects it to fail."""
+import time
+import json
 import re
 import subprocess
 import tempfile
@@ -120,6 +122,82 @@ class RotationProperties(unittest.TestCase):
             firsts.append(order[0])
         self.assertEqual(sorted(firsts), sorted(repos), f'every {every}s from {start}: firsts {firsts}')
 
+TAKEN = re.compile(r"""^\s*if printf '%s(\\n)?' "\$(runs|run_names)" \| """
+                   r"""(grep -qxF "\$name"|jq -e --arg n "\$name" 'any\(\.\[\]; \.name == \$n\)' >/dev/null); then$""")
+
+
+def taken_name_branch():
+    """The poller's shell between "this commit's run name is taken" and the
+    supersede it falls through to: empty before #257."""
+    lines = props.engine('github-poller.yaml').read_text().splitlines()
+    starts = [i for i, l in enumerate(lines) if TAKEN.match(l)]
+    assert len(starts) == 1, 'the name-taken branch moved; update this test'
+    end = next(i for i in range(starts[0] + 1, len(lines)) if lines[i].strip() == 'supersede')
+    return '\n'.join(lines[starts[0] + 1:end])
+
+
+def refused_run_deleted(item, run):
+    """Whether the name-taken branch deletes the run (item: its entry in the
+    poller's runs list; run: the object kube returns for it), and the body
+    of the DELETE."""
+    with tempfile.TemporaryDirectory() as t:
+        Path(t, 'run.json').write_text(json.dumps(run))
+        script = (f'T={t}\n'
+                  'kube() { [ "$1" = -X ] || { cat "$T/run.json"; return; }\n'
+                  '  while [ $# -gt 0 ]; do [ "$1" = -d ] && printf "%s" "$2" >"$T/deleted"; shift; done; }\n'
+                  'supersede() { :; }\nraise_fast() { :; }\n'
+                  'for _ in 1; do\n' + taken_name_branch() + '\ndone\n')
+        r = props.sh(script, env={'PATH': '/usr/bin:/bin', 'runs': json.dumps([item]),
+                                  'name': item['name'], 'url': 'https://k/runs'})
+        assert r.returncode == 0, r.stderr
+        p = Path(t, 'deleted')
+        return (True, json.loads(p.read_text())) if p.exists() else (False, None)
+
+
+@st.composite
+def ended_runs(draw):
+    # Half the runs have a refused run's shape, so both sides are met often.
+    shaped = draw(st.booleans())
+    phase = draw(st.sampled_from(['Failed', 'Error'] if shaped else ['Failed', 'Error', 'Succeeded', 'Running']))
+    completed = shaped or draw(st.booleans())
+    skip = not shaped and draw(st.booleans())
+    pods = 0 if shaped else draw(st.integers(0, 2))
+    compressed = '' if shaped else draw(st.sampled_from(['', '', 'H4sIAAAA']))
+    offload = '' if shaped else draw(st.sampled_from(['', '', 'v1']))
+    age = draw(st.integers(0, 3600))
+    created = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - age))
+    nodes = {f'n{i}': {'type': 'Pod'} for i in range(pods)}
+    nodes['root'] = {'type': draw(st.sampled_from(['DAG', 'Steps']))}
+    item = {'name': 'repo-ci-abc', 'skip': skip,
+            'labels': {'workflows.argoproj.io/completed': 'true' if completed else 'false',
+                       'workflows.argoproj.io/phase': phase}}
+    run = {'metadata': {'name': 'repo-ci-abc', 'uid': 'u-1', 'resourceVersion': '42', 'creationTimestamp': created},
+           'status': {'nodes': nodes, 'compressedNodes': compressed, 'offloadNodeStatusVersion': offload,
+                      'message': 'spec refused'}}
+    refused = (completed and phase in ('Failed', 'Error') and not skip and pods == 0
+               and not compressed and not offload and age >= 610)
+    kept = not (completed and phase in ('Failed', 'Error') and not skip and pods == 0
+                and not compressed and not offload and age >= 590)
+    return item, run, refused, kept
+
+
+
+
+class RefusedRunProperties(unittest.TestCase):
+    # #257: a run Argo refused (it failed before any step ran: an invalid
+    # spec, a template missing in an outage) posted nothing, and its name was
+    # taken, so the poller never started the commit again (17 Oct 2026: eight
+    # PR heads stuck). The poller now deletes such a run, 10 minutes old or
+    # more, with uid and resourceVersion preconditions, and starts it afresh.
+    @given(ended_runs())
+    def test_a_refused_run_ten_minutes_old_is_deleted_and_no_other_run_is(self, case):
+        item, run, refused, kept = case
+        deleted, body = refused_run_deleted(item, run)
+        if refused:
+            self.assertTrue(deleted, 'a run that failed before any step ran is never started again')
+            self.assertEqual(body, {'preconditions': {'uid': 'u-1', 'resourceVersion': '42'}})
+        if kept:
+            self.assertFalse(deleted)
 
 if __name__ == '__main__':
     unittest.main()

@@ -124,7 +124,7 @@ DECISIONS='
 # the newest success; it gives the same answer run on each page and then on
 # all the pages' answers, so a page can be dropped once merged.
 SERVICE='
-  def deps_of: [(.outputs.parameters // [])[] | select(.name == "deps") | .value | (try fromjson catch {}) | objects] | first;
+  def deps_of: [(.outputs.parameters // [])[] | select(.name == "deps") | .value | (try fromjson catch null) | objects] | first;
   def is_route: .displayName | test("^route(\\([0-9]+\\))?$");
   def is_finish: (.displayName | test("^finish(\\([0-9]+\\))?$"))
     and ((.inputs.parameters // []) | any(.name == "action" and .value == "finish"));

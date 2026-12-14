@@ -4,12 +4,15 @@ health for the run's dependency signals.
 
 Each property names the bug it would have caught (bugs.tsv); prove.py runs
 it on the code from just before that bug's fix and expects it to fail."""
+import sys
+import subprocess
+import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from hypothesis import example, given, strategies as st
+from hypothesis import example, given, settings, strategies as st
 
 import props
 
@@ -193,6 +196,131 @@ class HealthNoteProperties(unittest.TestCase):
         rc, out, _, _, _, noted = gh_api([a], shell=shell)
         self.assertEqual((rc, out, noted), (0, a[2], 'ok'))
 
+# A fake curl for a whole App: the installation, its token (with the
+# permissions in $STATE/perms), the Run Record's entries for the head, and
+# GitHub's check runs, which it refuses with 403 unless the token may write
+# checks. Every URL asked for goes to $STATE/calls.
+APP_CURL = r"""#!PYTHON
+import json, os, sys
+state = os.environ['STATE']
+args = sys.argv[1:]
+out = head = fmt = None
+method = 'GET'
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ('-o', '-D', '-w', '-X'):
+        v = args[i + 1]
+        if a == '-o': out = v
+        if a == '-D': head = v
+        if a == '-w': fmt = v
+        if a == '-X': method = v
+        i += 2
+        continue
+    if a in ('-d', '--data', '--data-binary') and method == 'GET':
+        method = 'POST'
+    i += 1
+url = [a for a in args if a.startswith('http')][-1]
+with open(os.path.join(state, 'calls'), 'a') as f:
+    f.write(f'{method} {url}\n')
+perms = json.load(open(os.path.join(state, 'perms')))
+if url.endswith('/installation'):
+    code, body = 200, {'id': 5}
+elif '/access_tokens' in url:
+    code, body = 201, {'token': 'tok', 'permissions': perms}
+elif '/v1/entries' in url:
+    code, body = 200, json.load(open(os.path.join(state, 'entries')))
+elif '/check-runs' in url and method == 'GET':
+    code, body = 200, {'check_runs': []}
+elif '/check-runs' in url:
+    code, body = (201, {'id': 1}) if perms.get('checks') == 'write' else \
+        (403, {'message': 'Resource not accessible by integration'})
+else:
+    code, body = 404, {'message': 'Not Found'}
+text = json.dumps(body)
+fail = any(a.startswith('-') and not a.startswith('--') and 'f' in a for a in args)
+if head:
+    open(head, 'w').write(f'HTTP/2 {code}\r\n\r\n')
+if fail and code >= 400:
+    sys.stderr.write(f'curl: (22) The requested URL returned error: {code}\n')
+    sys.exit(22)
+if out:
+    open(out, 'w').write(text)
+else:
+    sys.stdout.write(text)
+if fmt:
+    sys.stdout.write(str(code))
+"""
+
+ENTRIES = {'repo': 'o/r', 'pr': 7, 'head': 'abc123', 'title': 'A change',
+           'merge_gate': {'passed': True, 'counting': []}, 'time_to_feedback_seconds': None,
+           'entries': [{'check': 'unit', 'name': None, 'looks_for': None, 'plain': None, 'band': None,
+                        'state': 'Passed', 'ring': '_org', 'lane': 'plain', 'host': None, 'report_only': False,
+                        'reason': {'code': None, 'text': None}, 'queued_at': None, 'started_at': None,
+                        'finished_at': None, 'time_to_start_seconds': None}]}
+
+
+def app_step(perms):
+    """A step as the Engine's run: token_for o/r with the App's key, then
+    post_check_run o/r 7 abc123. Returns (calls made, what github-api was
+    noted as, stderr)."""
+    data = props.docs(props.engine('scripts.yaml'))[0]['data']
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        app = tmp / 'github-app'
+        app.mkdir()
+        (app / 'app-id').write_text('1')
+        subprocess.run(['openssl', 'genrsa', '-out', str(app / 'private-key'), '2048'], check=True,
+                       capture_output=True)
+        (tmp / 'curl').write_text(APP_CURL.replace('PYTHON', sys.executable))
+        (tmp / 'curl').chmod(0o755)
+        (tmp / 'perms').write_text(json.dumps(perms))
+        (tmp / 'entries').write_text(json.dumps(ENTRIES))
+        (tmp / 'calls').write_text('')
+        lib = (data.get('dep-reason.sh', '') + '\nDEP_NOTES=$STATE/notes\n' + data['github.sh'] + '\n'
+               + data['record.sh']).replace('/github-app/', f'{app}/')
+        script = lib + '\nTOKEN=$(token_for o/r) || exit 3\npost_check_run o/r 7 abc123\n'
+        r = props.sh(script, env={'PATH': f'{tmp}:/usr/bin:/bin', 'STATE': str(tmp), 'HOME': str(tmp),
+                                  'GH_PERMS_DIR': str(tmp / 'perms.d'), 'RECORD_SEND': '1',
+                                  'RECORD_URL': 'http://record.test', 'API': 'https://api.github.test',
+                                  'GITHUB_API': 'https://api.github.test', 'TMPDIR': str(tmp)})
+        if r.returncode != 0:
+            raise RuntimeError(f'step exited {r.returncode}: {r.stderr[-2000:]}')
+        calls = (tmp / 'calls').read_text().splitlines()
+        notes = (tmp / 'notes').read_text() if (tmp / 'notes').exists() else ''
+        noted = ''
+        for line in notes.splitlines():
+            if line.split()[:1] == ['github-api']:
+                noted = line.split(None, 1)[1].strip() if len(line.split()) > 1 else ''
+        return calls, noted, r.stderr
+
+app_perms = st.fixed_dictionaries({'statuses': st.just('write'), 'metadata': st.just('read')},
+                                  optional={'checks': st.sampled_from(['read', 'write']),
+                                            'contents': st.sampled_from(['read', 'write']),
+                                            'pull_requests': st.sampled_from(['read', 'write'])})
+
+
+
+
+class CheckRunPermissionProperties(unittest.TestCase):
+
+    @settings(max_examples=8, report_multiple_bugs=False)
+    @given(perms=app_perms)
+    @example(perms={'statuses': 'write', 'metadata': 'read', 'checks': 'read'})
+    @example(perms={'statuses': 'write', 'metadata': 'read', 'checks': 'write'})
+    def test_the_check_run_is_asked_for_only_when_the_apps_token_may_write_checks(self, perms):
+        # 765fa873: the CI App had no Checks: write, every post_check_run
+        # POST got a 403, and as dep_note keeps a step's first failure the
+        # poller and status reporting were marked github-api forbidden_403,
+        # firing ArgoCIDependencyDown though every Status posted. Whatever
+        # the App may do, GitHub is asked for the check run only when the
+        # token the step was given may write checks (and then it is), and
+        # the step never notes GitHub down for it.
+        calls, noted, err = app_step(perms)
+        asked = [c for c in calls if '/check-runs' in c]
+        can = perms.get('checks') == 'write'
+        self.assertTrue(bool(asked) == can and noted in ('', 'ok'),
+                        f'App {perms}: asked {asked}; github-api noted {noted!r}\n{err[-800:]}')
 
 if __name__ == '__main__':
     unittest.main()

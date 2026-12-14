@@ -147,11 +147,12 @@ spec:
           # What the Kubernetes API answered this run, as JSON
           # ({"kubernetes-api": "ok"}), from dep-reason.sh. ci-watch reads it
           # from the finished run (health signals #486). {} when it made no
-          # call; absent when the pod died before it could write it.
+          # call; "none" (not JSON, so ci-watch skips it) when the pod died
+          # before it could write it (INV-W1).
           - name: deps
             valueFrom:
               path: /tmp/deps
-              default: "{}"
+              default: "none"
           # Not empty: the Check did not run there, for this reason code;
           # run it in the Sandbox Lane.
           - name: fallback

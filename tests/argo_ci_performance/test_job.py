@@ -78,7 +78,7 @@ class JobBase(unittest.TestCase):
              'TARGET_PUSH_P50_SECONDS': '180', 'TARGET_PUSH_P95_SECONDS': '360',
              'GITHUB_API': self.gh_url, 'GITHUB_LIB': str(self.lib), 'CONFIG_REPO': self.gh.repo,
              'ROLLUP_PATH': 'performance/rollups', 'GRAFANA': 'https://grafana.example.org',
-             'WEEK': week, **env}
+             'WEEK': week, 'REVIEW_TIME': base.review_time(week), **env}
         return subprocess.run(['sh', str(PERF / 'job.sh')], env=e, capture_output=True, text=True, timeout=180)
 
 

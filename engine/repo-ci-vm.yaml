@@ -964,16 +964,51 @@ spec:
             # other answer clears ok, so the attempt stops: the Check never
             # runs beside a live token (INV-K1). The image has no curl
             # (and busybox wget can't send DELETE), so revoke uses a static
-            # curl fetched below, before the links and apk add, from GitHub
-            # like crane and checked against its sha256: a package mirror
+            # curl fetched below, after the links and before apk add, from
+            # GitHub like crane and checked against its sha256: a package mirror
             # that can't be reached no longer leaves the tokens live (#47).
-            # Without it (its download failed), revoke installs curl alone.
+            # If a link download stopped the attempt before it was fetched,
+            # revoke fetches it then. Without it (its download failed),
+            # revoke installs curl alone.
             printf '%s\n' "${SOURCE:-}" >/tmp/source
             unset SOURCE
             ok=1
-            rcurl=curl
+            rcurl=curl rcurl_tried=
+            # fetch_rcurl: revoke's static curl, off PATH so the Check's tools
+            # don't change, into rcurl. Three tries of 20 seconds each at most
+            # (-T), as a node's DNS sometimes fails a lookup. Returns 1 if it
+            # never downloads (revoke then falls back to apk add), 2 if it
+            # fails its sha256. Called after the links; if the attempt stopped
+            # before that (a failed link download), revoke calls it itself.
+            fetch_rcurl() {
+              rcurl_tried=1
+              mkdir -p /tmp/revoke
+              n=1
+              until wget -qO /tmp/revoke/curl.tar.xz -T 20 \
+                  https://github.com/stunnel/static-curl/releases/download/8.21.0/curl-linux-x86_64-musl-8.21.0.tar.xz; do
+                if [ "$n" -ge 3 ]; then
+                  echo "couldn't download revoke's curl; it will need apk add" >&2
+                  rm -f /tmp/revoke/curl.tar.xz
+                  return 1
+                fi
+                sleep $((n * 3))
+                n=$((n + 1))
+              done
+              if ! echo "e955f211202ded2536164588331acfc987dc4b7857efa3577717b1ffeab22029  /tmp/revoke/curl.tar.xz" |
+                  sha256sum -c - >/dev/null; then
+                echo "revoke's curl failed its sha256" >&2
+                rm -f /tmp/revoke/curl.tar.xz
+                return 2
+              fi
+              unxz -c /tmp/revoke/curl.tar.xz | tar -xf - -C /tmp/revoke curl || return 1
+              rm -f /tmp/revoke/curl.tar.xz
+              rcurl=/tmp/revoke/curl
+            }
             revoke() {
               [ -e /tmp/source ] || return 0
+              if grep -q '[^[:space:]]' /tmp/source && ! command -v "$rcurl" >/dev/null 2>&1; then
+                [ -n "$rcurl_tried" ] || fetch_rcurl || true
+              fi
               if grep -q '[^[:space:]]' /tmp/source && ! command -v "$rcurl" >/dev/null 2>&1; then
                 apk add --no-cache -q curl >/dev/null 2>&1 ||
                   echo "couldn't install curl to revoke the tokens" >&2
@@ -1001,33 +1036,6 @@ spec:
             fi
             echo $(( $(date +%s) - RUN_CREATED )) >/tmp/time-to-start
             mkdir -p /ci/src /ci/home /ci/tmp
-            # revoke's curl, off PATH so the Check's tools don't change. Only
-            # when there are tokens; three tries, as a node's DNS sometimes
-            # fails a lookup. If it never downloads, revoke falls back to
-            # apk add. A download that fails its sha256 stops the attempt
-            # (the pin is wrong; the trap still revokes).
-            if grep -q '[^[:space:]]' /tmp/source; then
-              mkdir -p /tmp/revoke
-              n=1
-              until wget -qO /tmp/revoke/curl.tar.xz \
-                  https://github.com/stunnel/static-curl/releases/download/8.21.0/curl-linux-x86_64-musl-8.21.0.tar.xz; do
-                if [ "$n" -ge 3 ]; then
-                  echo "couldn't download revoke's curl; it will need apk add" >&2
-                  rm -f /tmp/revoke/curl.tar.xz
-                  break
-                fi
-                sleep $((n * 3))
-                n=$((n + 1))
-              done
-              if [ -e /tmp/revoke/curl.tar.xz ]; then
-                echo "e955f211202ded2536164588331acfc987dc4b7857efa3577717b1ffeab22029  /tmp/revoke/curl.tar.xz" |
-                  sha256sum -c - >/dev/null ||
-                  { echo "revoke's curl failed its sha256" >&2; rm -f /tmp/revoke/curl.tar.xz; exit 1; }
-                unxz -c /tmp/revoke/curl.tar.xz | tar -xf - -C /tmp/revoke curl
-                rm -f /tmp/revoke/curl.tar.xz
-                rcurl=/tmp/revoke/curl
-              fi
-            fi
             # Download first. Links (URLS, one "dir link" a line) last about
             # five minutes, so they go before anything else, with the
             # image's own wget. Five tries: a node's DNS sometimes fails a
@@ -1046,6 +1054,12 @@ spec:
               rm -f /ci/tmp/source.tgz
               echo "downloaded /ci/$dir"
             done
+            # revoke's curl, after the links (they expire) and before apk add,
+            # only when there are tokens. A download that fails its sha256
+            # stops the attempt (the pin is wrong; the trap still revokes).
+            if grep -q '[^[:space:]]' /tmp/source; then
+              fetch_rcurl || [ $? -ne 2 ] || exit 1
+            fi
             apk add --no-cache -q bash coreutils findutils grep sed diffutils \
               curl jq git tar gzip xz openssl util-linux procps >/dev/null
             # Every token is revoked, whether or not its download worked,

@@ -5,6 +5,7 @@ failed.
 
 Each property names the bug it would have caught (tests/bugs.tsv); the ledger runs
 it on the code from just before that bug's fix and expects it to fail."""
+import json
 import importlib.util
 import re
 import shlex
@@ -259,6 +260,54 @@ class SealedTokenProperties(unittest.TestCase):
         self.assertEqual(out.get('fallback', '').strip(), 'seal-failed', r.stdout + r.stderr)
         self.assertNotEqual(out.get('why', '').strip(), '', f'no reason kept for key {key!r}\n{r.stdout}')
 
+DENIED = 'admission webhook "policy.kyverno.svc" denied the request: no'
+
+
+def reason(code, body=''):
+    """dep-reason.sh's reason for a curl call: CODE 'fail' is a refused
+    connection (curl exit 7), else the HTTP status with BODY its message."""
+    if code == 'fail':
+        return 'other'
+    if 200 <= code < 400:
+        return 'ok'
+    if 400 <= code < 500 and any(m in body for m in ('admission webhook', 'denied the request', 'denied request',
+                                                    'ValidatingAdmissionPolicy')):
+        return 'admission_denied'
+    return {401: 'unauthorized_401', 403: 'forbidden_403', 404: 'not_found_404'}.get(
+        code, 'server_5xx' if 500 <= code < 600 else 'other')
+
+
+
+
+class RouterDependencyProperties(unittest.TestCase):
+
+    @settings(max_examples=20)
+    @given(st.sampled_from([201, 201, 201, 400, 401, 403, 404, 409, 422, 500, 503, 'fail']),
+           st.sampled_from(['', 'workflows is forbidden', DENIED, 'denied request by ValidatingAdmissionPolicy x']),
+           st.sampled_from([200, 200, 200, 401, 403, 404, 409, 500, 503]))
+    def test_the_router_says_what_the_kubernetes_api_answered_its_first_failure_sticking(self, make, message, get):
+        # #768 (ce5296e5): a route whose Job the Kubernetes API refused (RBAC,
+        # an admission policy, a 5xx, no connection) fell back with nothing
+        # that said the API was the cause or why, so a broken API read as a
+        # quiet host. Now the router's deps output names kubernetes-api with
+        # dep-reason.sh's reason for the first call that failed (the Job's
+        # create, else a later read), or ok when every call worked. A read
+        # answered 404 or another 4xx (the Job gone or changed) proves the
+        # API is there: ok. reason() is dep-reason.sh's header table, the
+        # spec the router's calls are held to.
+        rx = router.Receiver()
+        try:
+            router.SOURCE = 'apk() { :; }\n' + _ROUTE_SOURCE
+            r, out = router.route(rx, {'make': make, 'make_message': message, 'get': get,
+                                       'result': router.agent_result(exit_code=0, log='log\n')})
+        finally:
+            rx.close()
+        self.assertIn('deps', out, f'the router wrote no deps output\n{r.stderr[-1500:]}')
+        made = make == 'fail' or not 200 <= make < 300
+        read = 'ok' if get in (404, 409) else reason(get)
+        want = reason(make, message) if made else read
+        self.assertEqual(json.loads(out['deps']), {'kubernetes-api': want},
+                         f'make {make} {message!r}, get {get}\n{r.stdout[-1500:]}')
 
 if __name__ == '__main__':
     unittest.main()

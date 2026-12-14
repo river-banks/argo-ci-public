@@ -112,7 +112,9 @@ class StatusReportingDeps(unittest.TestCase):
 
     def test_the_step_declares_deps_as_an_output(self):
         out = {p['name']: p for p in GITHUB['outputs']['parameters']}
-        self.assertEqual(out['deps']['valueFrom'], {'path': '/tmp/deps', 'default': '{}'})
+        # A pod that died before writing it gets "none", not JSON, so ci-watch
+        # skips it and keeps the last answer (F8, INV-W1).
+        self.assertEqual(out['deps']['valueFrom'], {'path': '/tmp/deps', 'default': 'none'})
 
 
 if __name__ == '__main__':

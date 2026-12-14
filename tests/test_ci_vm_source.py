@@ -318,6 +318,18 @@ class RunVmTests(unittest.TestCase):
         self.assertEqual(deletes(log), [])
         self.assertEqual(rc, '0\n')
 
+    def test_links_go_first_then_the_static_curl_then_packages(self):
+        # Backup review of #6 (P3): links last about five minutes, so revoke's
+        # curl (three tries, each cut short by -T) waits until they are in.
+        r, log, rc = run_vm(30, urls=LINK)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(log[0].startswith('wget -qO ') and 'https://codeload.github.com/o/r/' in log[0], log)
+        self.assertTrue(log[1].startswith('wget ') and 'static-curl' in log[1], log)
+        self.assertIn(' -T 20 ', log[1])
+        self.assertEqual(log[2], 'apk')
+        self.assertEqual(len(deletes(log)), 2)
+        self.assertEqual(rc, '0\n')
+
     def test_a_failed_download_still_revokes_every_token_and_stops(self):
         r, log, rc = run_vm(30, fail_download='/repos/o/r/')
         self.assertNotEqual(r.returncode, 0)
@@ -341,6 +353,18 @@ class RunVmTests(unittest.TestCase):
         self.assertTrue(all('https://api.github.com/installation/token' in d for d in deletes(log)))
         self.assertEqual(len([line for line in log if 'Authorization' in line]), 2, 'a download ran')
         self.assertFalse(any(line.startswith('timeout') for line in log))
+        self.assertIsNone(rc)
+
+    def test_a_failed_link_download_revokes_with_the_static_curl_not_apk(self):
+        # Backup review of #9 (P3): the link loop exits before the static curl
+        # is fetched, and the image has no curl; revoke fetches it itself
+        # rather than depend on the package mirror (#47).
+        r, log, rc = run_vm(30, urls=LINK, fail_link=True, path_curl=False, apk_fails=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('could not download ', r.stderr)
+        self.assertNotIn('apk', log)
+        self.assertTrue(any('static-curl' in line for line in log), log)
+        self.assertEqual(len(deletes(log)), 2, r.stderr)
         self.assertIsNone(rc)
 
     def test_a_failed_link_download_still_revokes_every_token(self):
@@ -407,13 +431,16 @@ class RunVmTests(unittest.TestCase):
         self.assertEqual(len(deletes(log)), 2)
         self.assertEqual(rc, '0\n')
 
-    def test_the_static_curl_is_pinned_and_fetched_first(self):
+    def test_the_static_curl_is_pinned_and_fetched_after_the_links_before_packages(self):
         script = template('run-vm')['container']['args'][0]
         self.assertIn(f'{REVOKE_CURL_SHA}  /tmp/revoke/curl.tar.xz', script)
         self.assertIn('https://github.com/stunnel/static-curl/releases/download/8.21.0/'
                       'curl-linux-x86_64-musl-8.21.0.tar.xz', script)
-        self.assertLess(script.index('static-curl'), script.index('wget -qO /ci/tmp/source.tgz'))
-        self.assertLess(script.index('static-curl'), script.index('apk add --no-cache -q bash'))
+        # Defined before revoke (which may need it first), called after the links.
+        call = script.index('fetch_rcurl || [ $? -ne 2 ] || exit 1')
+        self.assertLess(script.index('wget -qO /ci/tmp/source.tgz'), call)
+        self.assertLess(call, script.index('apk add --no-cache -q bash'))
+        self.assertIn('wget -qO /tmp/revoke/curl.tar.xz -T 20 ', script)
 
     def test_a_slow_vm_leaves_the_check_less_time_not_the_deadline(self):
         # Started 15 minutes late: 3000 - 900 - 120 seconds are left.
@@ -464,8 +491,11 @@ case "$(tail -n1 "$STATE/log")" in
 esac
 ''')
         init = next(c for c in template('run-sandbox')['initContainers'] if c['name'] == 'source')
-        # /tmp/source (the token lines), not /ci/tmp/source.tgz.
-        script = re.sub(r'(?<=[ <>])/tmp/source', f'{tmp}/source', init['args'][0]).replace('/ci/', f'{tmp}/ci/')
+        # /ci/ aside first, so neither the temp path put in below (which may
+        # hold /ci/ itself) is rewritten again, nor /ci/tmp/source.tgz taken
+        # for /tmp/source (the token lines).
+        script = re.sub(r'(?<=[ <>])/tmp/source', f'{tmp}/source',
+                        init['args'][0].replace('/ci/', '@CI@')).replace('@CI@', f'{tmp}/ci/')
         env = {'PATH': f'{tmp}/bin:/usr/bin:/bin', 'STATE': str(tmp), 'URLS': urls, 'SOURCE': source}
         r = subprocess.run(['sh', '-c', script], capture_output=True, text=True, env=env)
         log = (tmp / 'log').read_text() if (tmp / 'log').exists() else ''

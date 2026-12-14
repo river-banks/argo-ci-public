@@ -149,7 +149,7 @@ spec:
                   args=$(jq -nc --arg a "$1" '[{name: "run", value: $a}]'); target="run-$1" ;;
                 restart)
                   [ $# -eq 1 ] || { why="usage: /argo-ci restart <namespace>/<deployment>"; return 1; }
-                  grep -Fxq "$1" /verbs-config/restart-apps \
+                  grep -Fxq -e "$1" /verbs-config/restart-apps \
                     || { why="$1 is not a restartable app"; return 1; }
 
                   args=$(jq -nc --arg a "$1" '[{name: "app", value: $a}]'); target="app-$(printf '%s' "$1" | tr / -)" ;;
@@ -157,14 +157,14 @@ spec:
                   [ $# -ge 2 ] && [ $# -le 3 ] || { why="usage: /argo-ci get <kind> <namespace> [<name>]"; return 1; }
                   printf '%s' "$1" | grep -Eq '^(pods|events|deployments|statefulsets|daemonsets|workflows|applications)$' \
                     || { why="$1 is not a kind get can read"; return 1; }
-                  grep -Fxq "$2" /verbs-config/read-namespaces || { why="$2 may not be read"; return 1; }
+                  grep -Fxq -e "$2" /verbs-config/read-namespaces || { why="$2 may not be read"; return 1; }
                   [ -z "${3:-}" ] || printf '%s' "$3" | grep -Eq "^$word\$" || { why="bad name"; return 1; }
                   args=$(jq -nc --arg k "$1" --arg n "$2" --arg o "${3:-}" \
                     '[{name: "kind", value: $k}, {name: "namespace", value: $n}, {name: "name", value: $o}]')
                   target="" ;;
                 logs)
                   [ $# -ge 2 ] && [ $# -le 4 ] || { why="usage: /argo-ci logs <namespace> <pod> [<container>] [<lines>]"; return 1; }
-                  grep -Fxq "$1" /verbs-config/read-namespaces || { why="$1 may not be read"; return 1; }
+                  grep -Fxq -e "$1" /verbs-config/read-namespaces || { why="$1 may not be read"; return 1; }
                   printf '%s' "$2" | grep -Eq "^$word\$" || { why="bad pod name"; return 1; }
                   c=""; n=100
                   if [ $# -ge 3 ]; then

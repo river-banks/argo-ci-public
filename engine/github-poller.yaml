@@ -1494,8 +1494,20 @@ spec:
                 # head the pull host owns is, and is never cached final: a
                 # rerun on the pull host that hands Checks over again would go
                 # unseen.
+                # A pull-only repo (direct-route-pull-only-repos) deletes it
+                # only on subset (a fresh hand-over). On stale or stalled no
+                # takeover run would replace it there (the pull-only guard
+                # below), so deleting it would only lose the run, its logs and
+                # the page its Check Statuses link to.
                 if [ -n "$owner" ] && [ "$owner" != cluster ] && printf '%s\n' "$subset_names" | grep -qxF "$name"; then
                   gate=$(printf '%s' "$bak" | route_gate "$cur" "$owner" "$pfd/mine.json" "$(date +%s)") || gate=
+                  case "$gate" in
+                    stale | stalled)
+                      if route_pull_only "$repo"; then
+                        echo "direct route: $name: $owner's claim is $gate; its run of only some Checks is kept: $repo is pull-only (direct-route-pull-only-repos), so no takeover run would replace it" >&2
+                        gate=kept
+                      fi ;;
+                  esac
                   case "$gate" in
                     subset | stale | stalled)
                       if printf '%s\n' "$vm_open" | grep -qxF "$name"; then

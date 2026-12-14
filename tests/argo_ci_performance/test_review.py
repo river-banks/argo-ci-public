@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -71,8 +72,19 @@ class QueryTests(unittest.TestCase):
                                 f"{q['id']}: {OUTCOMES}{{{sel}}} counts {m.group(2)}")
 
 
+def review_time(week):
+    """REVIEW_TIME for a scripted ISO week (2026-W44): the Monday 00:00 UTC that ends
+    it, when the weekly job reviews it. The tests run on that clock, not the wall
+    clock, so a date in strategies.json (the provisional Target's reset_after)
+    gives the same report on any day the tests run."""
+    year, _, num = week.partition('-W')
+    monday = datetime.fromisocalendar(int(year), int(num), 1).replace(tzinfo=timezone.utc)
+    return str(int((monday + timedelta(days=7)).timestamp()))
+
+
 class Review:
-    """One run of review.sh: its report and rollup, or why it failed."""
+    """One run of review.sh: its report and rollup, or why it failed. Its clock
+    (REVIEW_TIME) is the end of the week it reviews unless a test sets one."""
 
     def __init__(self, prom, week='2026-W44', **env):
         self.out = Path(tempfile.mkdtemp())
@@ -89,6 +101,7 @@ class Review:
             'QUERIES': str(PERF / 'queries.json'),
             'STRATEGIES': str(PERF / 'strategies.json'),
             'WEEK': week,
+            'REVIEW_TIME': review_time(week),
             'OUT_DIR': str(self.out),
             **env,
         }
@@ -188,6 +201,22 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn('Improved', r.report)
         # The sections (speed, trust, Double Runs) add their own short lines.
         self.assertLess(len(r.report.splitlines()), 40)
+
+    def test_quiet_week_headline_before_and_after_the_reset_date(self):
+        # The provisional Target's reset date (strategies.json) is read against
+        # the Review's clock: the day before it a quiet week is nothing to
+        # report; from that day on, with two weeks of data, a reset is proposed.
+        reset_after = json.loads((PERF / 'strategies.json').read_text())['provisional_target']['reset_after']
+        reset_day = int(datetime.fromisoformat(reset_after).replace(tzinfo=timezone.utc).timestamp())
+        self.healthy_week()
+        for now, headline in (
+                (reset_day - 86400, 'Nothing to report: every Target is met and nothing regressed.'),
+                (reset_day, 'Nothing to fix. The provisional Target has two weeks of data: a reset is proposed below.')):
+            with self.subTest(now=now):
+                r = Review(self.url, REVIEW_TIME=str(now)).run()
+                self.assertEqual(r.proc.returncode, 0, r.proc.stderr)
+                self.assertEqual(r.rollup['findings'], [])
+                self.assertEqual(r.report.splitlines()[2], headline)
 
     def test_missing_signal_is_named_and_the_rest_is_reviewed(self):
         self.healthy_week()

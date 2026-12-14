@@ -167,11 +167,12 @@ spec:
           # ({"github-api": "forbidden_403", ...}), from dep-reason.sh. In the
           # exit handler's finish step this is status reporting's health:
           # ci-watch reads it from the finished Run (health signals #486). A
-          # step that failed still writes it; one that died first does not.
+          # step that failed still writes it; one that died first gets
+          # "none" (not JSON, so ci-watch skips it and keeps the last answer).
           - name: deps
             valueFrom:
               path: /tmp/deps
-              default: "{}"
+              default: "none"
           # finish: seconds from the push to argo-ci/all being set, when the
           # run's labels carry the push time; empty otherwise.
           - name: feedback-from-push

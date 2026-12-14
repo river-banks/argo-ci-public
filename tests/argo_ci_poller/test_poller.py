@@ -1303,6 +1303,55 @@ class Pullhost1RouteTests(unittest.TestCase):
         self.assertEqual((again['only'], again['takeover']), ('', '1'))
         self.assertTrue(any(d.startswith('cluster: took over from pull-host-1 ') for _, _, d in self.posted_on(head)))
 
+    def pull_only_kept(self, gate):
+        """Backup review of #6 (P3): on a pull-only repo the kept run was
+        deleted on stale or stalled, but the pull-only guard then stopped any
+        takeover run, so the run, its logs and the page its Check Statuses
+        link to were lost. Only subset deletes it there."""
+        repo, head = self.handed_over()
+        PULLHOST1.update(pull_only=repo)
+        [mine] = [s for s in poll()[0] if s['sha'] == head]
+        bot = fakes.APP_SLUG + '[bot]'
+        for c in ('vault', 'windows'):
+            gh.status(repo, head, f'argo-ci/{c}', 'success', 'Passed', bot)
+        self.subset_run(mine['name'])
+        if gate == 'stale':
+            for st_ in gh.repos[repo].statuses[head]:
+                if st_['creator']['login'] == PULLHOST1_LOGIN:
+                    st_['created_at'] = (datetime.now(timezone.utc) - timedelta(minutes=31)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        else:
+            # Only claim refreshes since its results, the first 95 minutes ago.
+            self.pullhost1(head, 'argo-ci/all', 'pending', 'pull-host-1: claimed 08:00:00Z', minutes=95)
+            self.pullhost1(head, 'argo-ci/all', 'pending', 'pull-host-1: claimed 09:34:00Z', minutes=1)
+        for _ in range(2):
+            started, log = poll()
+            self.assertEqual(kube.deleted, [], log)
+            self.assertIn(('argo-ci', mine['name']), kube.workflows, log)
+            self.assertNotIn(head, [s['sha'] for s in started])
+            self.assertIn(f"claim is {gate}; its run of only some Checks is kept: {repo} is pull-only", log)
+        self.assertFalse(any(d.startswith('cluster: took over') for _, _, d in self.posted_on(head)))
+
+    def test_a_pull_only_repos_kept_subset_run_stays_on_a_stale_claim(self):
+        self.pull_only_kept('stale')
+
+    def test_a_pull_only_repos_kept_subset_run_stays_on_a_stalled_claim(self):
+        self.pull_only_kept('stalled')
+
+    def test_a_pull_only_repos_kept_subset_run_still_goes_on_a_fresh_hand_over(self):
+        repo, head = self.handed_over()
+        PULLHOST1.update(pull_only=repo)
+        [mine] = [s for s in poll()[0] if s['sha'] == head]
+        bot = fakes.APP_SLUG + '[bot]'
+        for c in ('vault', 'windows'):
+            gh.status(repo, head, f'argo-ci/{c}', 'success', 'Passed', bot)
+        self.subset_run(mine['name'])
+        self.pullhost1(head, 'argo-ci/all', 'pending', 'pull-host-1: claimed 09:50:00Z, rerun 42')
+        self.pullhost1(head, 'argo-ci/windows', 'pending', 'pull-host-1: needs the cluster')
+        _, log = poll()
+        self.assertIn(('argo-ci', mine['name']), kube.deleted, log)
+        [again] = [s for s in poll()[0] if s['sha'] == head]
+        self.assertEqual((again['only'], again['takeover']), ('windows', ''))
+
     def vm_run(self, parent, completed=False):
         """PARENT's vm run (repo-ci-vm.yaml), unfinished unless COMPLETED."""
         kube.workflows['argo-ci', parent + '-vm'] = {'metadata': {

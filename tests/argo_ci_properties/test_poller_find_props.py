@@ -1,0 +1,293 @@
+"""Properties of github-poller's find step, run for real (poller_world): what
+it starts, what it holds, and what it posts, over worlds hypothesis draws.
+
+Each property names the bug it would have caught (tests/bugs.tsv); the ledger runs
+it on the code from just before that bug's fix and expects it to fail."""
+import json
+import unittest
+from pathlib import Path
+
+from hypothesis import HealthCheck, example, given, settings, strategies as st
+
+import poller_world as W
+
+REPO = 'acme/app'
+BOT = W.fakes.APP_SLUG + '[bot]'
+PULLHOST1_LOGIN = 'argo-ci-pull-host-1[bot]'
+SLOW = settings(max_examples=8, deadline=None, report_multiple_bugs=False,
+                suppress_health_check=[HealthCheck.too_slow])
+
+
+def tearDownModule():
+    W.down()
+
+
+def heads():
+    return {'pull/7': W.sha(REPO, 'pr'), 'main': W.sha(REPO, 'main')}
+
+
+# What a head's statuses show when the poll reads them: nothing yet, a read
+# that fails, or CI's own final argo-ci/all.
+STATES = st.sampled_from(['fresh', 'unreadable', 'final'])
+
+
+class StartBoundProperties(unittest.TestCase):
+    """ci-limits run-starts-per-hour bounds the runs one repo starts in an
+    hour; over it a head waits for a later poll (#1069)."""
+
+    @SLOW
+    @given(cap=st.integers(1, 3), extra=st.integers(-1, 2), priority=st.booleans(),
+           pr_state=STATES, main_state=STATES)
+    @example(cap=2, extra=0, priority=True, pr_state='fresh', main_state='fresh')
+    def test_ci_priority_always_starts_and_a_held_head_shows_queued_once_on_a_good_read(
+            self, cap, extra, priority, pr_state, main_state):
+        # #1116 (f76a6bc0): over the bound a head was held with nothing
+        # posted, the ci-priority PR among them: on 29 Nov 2026 27 heads of
+        # one repo waited 90 minutes with no status, the self-heal PR that
+        # fixed CI one of them. Now a ci-priority PR starts over the bound,
+        # and a held head gets one linkless "Queued", but only on a statuses
+        # read that worked and with no argo-ci/all yet (a "Queued" over a
+        # final would run a finished commit again).
+        W.world([REPO])
+        made = max(0, cap + extra)
+        W.start_bound(cap, REPO, made=[f'old-{i}' for i in range(made)])
+        if priority:
+            W.gh.repos[REPO].pulls[0]['labels'] = ['ci-priority']
+        state = {'pull/7': pr_state, 'main': main_state}
+        for ref, x in heads().items():
+            if state[ref] == 'unreadable':
+                W.gh.fail_code[f'/repos/{REPO}/commits/{x}/statuses'] = (502, 'Server Error')
+            elif state[ref] == 'final':
+                W.gh.status(REPO, x, 'argo-ci/all', 'failure', 'Failed', BOT, 'https://argo.example/workflows/x')
+        started, log = W.poll()
+        mine = {s['sha'] for s in started if s['repo'] == REPO}
+        room = max(0, cap - made)
+        if priority and pr_state == 'fresh':
+            self.assertIn(heads()['pull/7'], mine, log)
+        plain = mine - ({heads()['pull/7']} if priority else set())
+        self.assertLessEqual(len(plain), room, log)
+        for ref, x in heads().items():
+            if x in mine:
+                continue
+            got = [(s, d, u) for h, s, d, u in W.posted(REPO) if h == x]
+            want = [('pending', 'Queued', '')] if state[ref] == 'fresh' else []
+            self.assertEqual(got, want, f'{ref} ({state[ref]}) held:\n{log}')
+        # Once: the next poll posts no second linkless "Queued" on a head
+        # it held (one it can start now gets its run link, as any start).
+        held = set(heads().values()) - mine
+        W.gh.posted.clear()
+        _, log = W.poll()
+        self.assertEqual([h for h, s_, d, u in W.posted(REPO) if h in held and (d, u) == ('Queued', '')], [], log)
+
+
+class DirectRouteGraceProperties(unittest.TestCase):
+    """With pull-host-1's direct route on (direct-route-login), the cluster leaves a
+    new head to pull-host-1 for direct-route-grace-seconds from its first sighting
+    (ci-first-seen), then claims it and runs it itself."""
+
+    @SLOW
+    @given(grace=st.integers(30, 900), waited=st.integers(0, 1200))
+    @example(grace=60, waited=200)
+    def test_an_unclaimed_head_is_claimed_and_made_by_find_once_the_overlays_grace_is_out(self, grace, waited):
+        # #1267 (a62ce5c2): a head pull-host-1 left waited 8 to 12 minutes for any
+        # run: a fixed 300 s grace whatever the Overlay said (often two
+        # polls), then a run made only by the start step after the whole
+        # find step ended. Now the deadline is the Overlay's grace, and find
+        # makes the run itself.
+        # Clear of the clock moving between the sighting and the check: the
+        # rest of the first poll and the start of the second (a few seconds
+        # here; more on a busy host).
+        if abs(waited - grace) < 45:
+            waited = grace + 45 if waited >= grace or grace < 45 else grace - 45
+        W.world([REPO])
+        W.PULLHOST1.update(login=PULLHOST1_LOGIN, grace=str(grace))
+        W.kube.configmaps[(W.NS, 'ci-first-seen')] = {}
+        started, log = W.poll()
+        self.assertEqual(started, [], f'started before any grace:\n{log}')
+        cm = W.kube.configmaps[(W.NS, 'ci-first-seen')]
+        self.assertEqual(set(cm), set(heads().values()), log)
+        for k in cm:
+            cm[k] = str(int(cm[k]) - waited)
+        started, log = W.poll()
+        got = {s['sha']: s for s in started if s['repo'] == REPO}
+        if waited < grace:
+            self.assertEqual(got, {}, f'claimed {waited} s into a {grace} s grace:\n{log}')
+            return
+        self.assertEqual(set(got), set(heads().values()), f'not claimed {waited} s into a {grace} s grace:\n{log}')
+        for x, item in got.items():
+            self.assertEqual(item.get('made'), '1', f'find left {x[:12]} to the start step:\n{log}')
+            self.assertIn((W.NS, item['name']), W.kube.workflows, log)
+            self.assertTrue(any(d.startswith('cluster: claimed ') for h, _, d, _ in W.posted(REPO) if h == x), log)
+
+
+OLD = W.sha(REPO, 'an older head')   # not a head now: only the closing touches it
+PARENT = W.run_name(REPO, OLD)
+VM = PARENT + '-vm'
+WHY = 'Stopped before it finished (stopped for an Urgent run)'
+MARK = {'argo-ci/preempted': '1792083600', 'argo-ci/close-statuses': '1792083991'}
+# Who a Status links to: the parent, the vm run, or a newer run of the vm
+# run's name (a re-run made since).
+LINKS = {'parent': W.link(PARENT, 'uid-' + PARENT), 'vm': W.link(VM, 'uid-' + VM),
+         'lost': W.link(VM, 'lost-vm-uid'), 'newer': W.link(VM, 'a-newer-run')}
+
+
+def drawn_checks(first):
+    """Each Check's link and state, drawn so most worlds have something to
+    close (a pending Status linked to FIRST, the run that acts; hypothesis
+    starts from the first choices) beside others that must be left."""
+    links = [first, first] + [k for k in ('vm', 'lost', 'parent', 'newer') if k != first]
+    return st.lists(st.tuples(st.sampled_from(links), st.sampled_from(['pending', 'pending', 'success', 'failure'])),
+                    min_size=1, max_size=5)
+
+
+MOSTLY = st.sampled_from([True, True, True, False])
+ALL = st.sampled_from([('pending', 'Checks done; the rest is left to the vm run'),
+                       ('pending', 'Re-run asked in comment 123'), ('success', 'Passed')])
+
+
+def statuses_on_old(checks, all_):
+    """CI's Statuses on OLD: one per Check (argo-ci/c<i>, linked as drawn),
+    then argo-ci/all on the parent. Returns {context: (state, link key)}."""
+    got = {}
+    for i, (to, state) in enumerate(checks):
+        W.gh.status(REPO, OLD, f'argo-ci/c{i}', state, 'Running' if state == 'pending' else 'Done', BOT, LINKS[to])
+        got[f'argo-ci/c{i}'] = (state, to)
+    W.gh.status(REPO, OLD, 'argo-ci/all', all_[0], all_[1], BOT, LINKS['parent'])
+    return got
+
+
+def closing(test, marked, acts, closes, all_, log):
+    """What reached GitHub on OLD is the closing the oracle says, and only
+    once: each Check in CLOSES and argo-ci/all (while pending and not a
+    re-run's) as error, and the marked run marked statuses-closed; or,
+    when it must not act yet, nothing."""
+    got = sorted((c, st_, d) for r, x, b in W.gh.posted if x == OLD
+                 for c, st_, d in [(b['context'], b['state'], b.get('description', ''))])
+    want = sorted([(c, 'error', 'Did not finish. ' + WHY) for c in closes]
+                  + ([('argo-ci/all', 'error', WHY)] if acts and all_[0] == 'pending'
+                     and not all_[1].startswith('Re-run') else []))
+    test.assertEqual(got, want if acts else [], log)
+    marks = [(n, ((b or {}).get('metadata') or {}).get('annotations') or {}) for _, n, b in W.kube.patched]
+    test.assertEqual([n for n, a in marks if 'argo-ci/statuses-closed' in a], [marked] if acts else [], log)
+    if not acts:
+        return
+    # Done once: the next poll, with the mark in place, posts nothing more.
+    W.apply_patches()
+    W.gh.posted.clear()
+    _, log2 = W.poll()
+    test.assertEqual([b['context'] for _, x, b in W.gh.posted if x == OLD], [], log2)
+
+
+class TerminatedRunProperties(unittest.TestCase):
+    """ci-janitor terminates a run it stopped for an Urgent run that never
+    ended, marking it argo-ci/close-statuses: Terminate runs no exit handler,
+    so the poll closes what the run left pending, once it has ended and the
+    commit's other run (its parent or vm run) has ended or gone."""
+
+    @SLOW
+    @given(ended=MOSTLY, parent=st.sampled_from(['Succeeded', 'Succeeded', 'gone', 'Running']),
+           closed=MOSTLY.map(lambda b: not b), checks=drawn_checks('vm'), all_=ALL)
+    @example(ended=True, parent='Succeeded', closed=False, checks=[('vm', 'pending'), ('parent', 'success')],
+             all_=('pending', 'Checks done; the rest is left to the vm run'))
+    def test_a_terminated_vm_runs_pending_statuses_are_closed_once_after_it_and_its_parent_end(
+            self, ended, parent, closed, checks, all_):
+        # #1117 (549f63e0): a vm run stopped for an Urgent run and then
+        # terminated skipped its exit handler, so argo-ci/all and its
+        # Checks stayed pending for good and /argo-ci rerun only said
+        # "still going" (12b637a, #1103).
+        W.world([REPO])
+        drawn = statuses_on_old(checks, all_)
+        if parent != 'gone':
+            W.add_run(REPO, OLD, PARENT, parent)
+        W.add_run(REPO, OLD, VM, 'Failed' if ended else 'Running',
+                  {**MARK, **({'argo-ci/statuses-closed': '1792084000'} if closed else {})}, **{'argo-ci/parent': PARENT})
+        _, log = W.poll()
+        acts = ended and not closed and parent != 'Running'
+        closes = [c for c, (state, to) in drawn.items() if acts and state == 'pending' and to == 'vm']
+        closing(self, VM, acts, closes, all_, log)
+
+
+class LostVmRunProperties(unittest.TestCase):
+    """ci-janitor deletes a preempted vm run that never ended, and marks its
+    parent first (argo-ci/close-statuses, and argo-ci/vm-lost: the vm run's
+    uid): the poll closes the parent's pending Statuses and those linked to
+    the lost vm run, once the vm run is gone or has ended."""
+
+    @SLOW
+    @given(vm=st.sampled_from(['gone', 'gone', 'Failed', 'Running']), closed=MOSTLY.map(lambda b: not b),
+           checks=drawn_checks('lost'), all_=ALL)
+    @example(vm='gone', closed=False, checks=[('lost', 'pending'), ('parent', 'pending'), ('newer', 'pending')],
+             all_=('pending', 'Checks done; the rest is left to the vm run'))
+    def test_a_parent_whose_vm_run_was_deleted_has_its_own_and_the_lost_runs_statuses_closed_once(
+            self, vm, closed, checks, all_):
+        # #1125 (c9a7ad61): rule 1b deleted such a vm run, taking its
+        # argo-ci/preempted and argo-ci/close-statuses with it: its commit's
+        # Statuses stayed pending and /argo-ci rerun said "still running"
+        # until the parent's 2 hour ttl (8d5255f).
+        W.world([REPO])
+        drawn = statuses_on_old(checks, all_)
+        W.add_run(REPO, OLD, PARENT, 'Succeeded',
+                  {**MARK, 'argo-ci/vm-lost': 'lost-vm-uid',
+                   **({'argo-ci/statuses-closed': '1792084000'} if closed else {})})
+        if vm != 'gone':
+            W.add_run(REPO, OLD, VM, vm, **{'argo-ci/parent': PARENT})
+        _, log = W.poll()
+        acts = not closed and vm != 'Running'
+        closes = [c for c, (state, to) in drawn.items() if acts and state == 'pending' and to in ('parent', 'lost')]
+        closing(self, PARENT, acts, closes, all_, log)
+
+
+
+REASON = {401: 'unauthorized_401', 403: 'forbidden_403', 404: 'not_found_404', 500: 'server_5xx', 502: 'server_5xx'}
+
+
+class DependencyProperties(unittest.TestCase):
+    """The find step's `deps` output: what each dependency it called answered
+    (health signals #476, through dep-reason.sh)."""
+
+    def deps(self):
+        """One find step, whatever it does next (a refused token mint may end
+        it), and its deps output (None: it wrote none)."""
+        spec, t = W.find_template()
+        try:
+            _, log = W.poll()
+        except RuntimeError as e:
+            log = str(e)
+        out = [o for o in t.get('outputs', {}).get('parameters', []) if o['name'] == 'deps']
+        path = Path(W.point(out[0]['valueFrom']['path'])) if out else None
+        if path is None or not path.exists():
+            return None, log
+        return json.loads(path.read_text()), log
+
+    @SLOW
+    # api twice: the case with other repos' calls working beside the failure.
+    @given(fail=st.sampled_from(['none', 'mint', 'api', 'api']), code=st.sampled_from(sorted(REASON)),
+           repo=st.sampled_from(W.REPOS))
+    def test_a_poll_says_which_dependency_failed_and_why_and_the_others_read_ok(self, fail, code, repo):
+        # #751 (612efeec): a poller run whose GitHub calls failed (an
+        # expired CI App key, a 5xx, a repo the App lost) left nothing that
+        # said which dependency it could not reach or why, so a stalled CI
+        # read the same as a quiet one. Now the find step notes every call:
+        # the dependency that failed reads as its reason (401
+        # unauthorized_401, 5xx server_5xx, ...), even when later calls to
+        # it worked (one repo's pulls failing among others that answer), and
+        # the dependencies that answered read ok.
+        W.world()
+        if fail == 'mint':
+            W.gh.fail_code.update({f'/app/installations/{i}/access_tokens': (code, 'no') for i in W.gh.installations})
+        elif fail == 'api':
+            W.gh.fail_code[f'/repos/{repo}/pulls'] = (code, 'no')
+        deps, log = self.deps()
+        self.assertIsNotNone(deps, f'the find step said nothing about its dependencies:\n{log[-2000:]}')
+        if fail == 'none':
+            self.assertEqual(deps, {'kubernetes-api': 'ok', 'github-token-mint': 'ok', 'github-api': 'ok'}, log)
+        elif fail == 'mint':
+            self.assertEqual((deps.get('github-token-mint'), deps.get('kubernetes-api')), (REASON[code], 'ok'),
+                             f'{deps}\n{log[-2000:]}')
+        else:
+            self.assertEqual((deps.get('github-api'), deps.get('github-token-mint'), deps.get('kubernetes-api')),
+                             (REASON[code], 'ok', 'ok'), f'{repo} pulls {code}: {deps}\n{log[-2000:]}')
+
+
+if __name__ == '__main__':
+    unittest.main()
