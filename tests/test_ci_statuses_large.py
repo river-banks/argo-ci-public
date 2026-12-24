@@ -99,6 +99,50 @@ class LargeHistory(unittest.TestCase):
         self.assertIn('| route_gate "$cur" "$owner"', text)
         self.assertNotIn('--argjson mine', text)
 
+    def test_route_gate_takes_over_a_claim_only_refreshed_for_90_minutes(self):
+        # A live agent refreshes its claim every 5 minutes, its jobs never start.
+        def beats(start_min, n, first_id=10):
+            return [self.row(first_id + i, desc='pull-host-1: claimed x',
+                             created='2026-11-25T%02d:%02d:00Z' % divmod(start_min + 5 * i, 60)) for i in range(n)][::-1]
+        # Claims from 10:25 to 11:55 (newest first, as GitHub lists them): 95 minutes of refreshes only.
+        self.assertEqual(self.gate(beats(625, 19), []), 'stalled')
+        # The same run from 10:35: 85 minutes old, not yet stalled, but held 30 minutes with no
+        # Check result for 15, so stale takes it over anyway.
+        self.assertEqual(self.gate(beats(635, 17), []), 'stale')
+        # A Check's result at 11:00 is progress: the refreshes since then are 55 minutes old, so not
+        # stalled; that result is an hour old, so held-but-stuck stale applies.
+        done = self.row(25, 'success', 'pull-host-1: passed in 6m', '2026-11-25T11:00:00Z', 'argo-ci/a')
+        old = beats(625, 7)  # 10:25 to 10:55
+        new = beats(665, 12, first_id=30)  # 11:05 to 11:55
+        self.assertEqual(self.gate(new + [done] + old, []), 'stale')
+        # A result 5 minutes ago keeps it fresh.
+        recent = self.row(40, 'success', 'pull-host-1: passed in 6m', '2026-11-25T11:55:00Z', 'argo-ci/a')
+        self.assertEqual(self.gate([recent] + new + [done] + old, []), 'fresh')
+        # The same with the result at 10:20, before every refresh: 95 minutes again.
+        early = self.row(5, 'success', 'pull-host-1: passed in 6m', '2026-11-25T10:20:00Z', 'argo-ci/a')
+        self.assertEqual(self.gate(beats(625, 19) + [early], []), 'stalled')
+        # A final argo-ci/all comes first as before.
+        self.assertEqual(self.gate(beats(625, 19), [self.row(99, 'success')]), 'done')
+        # stalled wins over subset: a Check handed over at 10:20 and nothing has moved since.
+        needs = self.row(5, desc='pull-host-1: needs the cluster', created='2026-11-25T10:20:00Z', ctx='argo-ci/x')
+        self.assertEqual(self.gate(beats(625, 19) + [needs], []), 'stalled')
+        # Not stalled or stuck (a result 5 minutes ago), a Check handed over at 11:00: subset.
+        late = self.row(26, desc='pull-host-1: needs the cluster', created='2026-11-25T11:00:00Z', ctx='argo-ci/x')
+        self.assertEqual(self.gate([recent] + new + [late] + old, []), 'subset')
+        # Handed over and nothing since, not even the cluster's own results: held but stuck.
+        self.assertEqual(self.gate(new + [late] + old, []), 'stale')
+        # The cluster's result on it is a Check result too: not stuck.
+        x = self.row(98, 'success', 'Passed in 50m', '2026-11-25T11:50:00Z', 'argo-ci/x')
+        self.assertEqual(self.gate(new + [late] + old, [x]), 'fresh')
+        # The cluster's own post on the handed-over Check is progress:
+        # a subset run that ends after 90 minutes of refreshes is not taken over whole.
+        ran = self.row(99, 'success', 'Passed in 80m', '2026-11-25T11:57:00Z', 'argo-ci/x')
+        self.assertEqual(self.gate(beats(625, 19) + [needs], [ran]), 'fresh')
+        # The pull host's own "took over" is not a refresh: a run that starts with it counts from after it.
+        took = [self.row(9, desc='pull-host-1: took over from cluster x', created='2026-11-25T10:00:00Z')]
+        self.assertEqual(self.gate(beats(635, 17) + took, []), 'stale')  # 85 min: held-but-stuck, not stalled
+        self.assertEqual(self.gate(beats(705, 3, first_id=10) + took, []), 'fresh')  # 11:45-11:55 only
+
 
 if __name__ == '__main__':
     unittest.main()

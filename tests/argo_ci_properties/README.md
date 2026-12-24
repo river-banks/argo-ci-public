@@ -61,8 +61,9 @@ functions are cut from the real ConfigMaps (`props.function`) and run with
 Harnesses reused from the example tests: the fake curl of
 `tests/test_ci_gh_api.py`, the stub Kubernetes and Run Record of
 `tests/test_ci_pull_router_record.py`, and the fake Kubernetes of
-`tests/argo_ci_poller/test_janitor.py` (served here on a high localhost
-port, so no root is needed).
+`tests/argo_ci_poller/test_janitor.py`. `tests/argo_ci_poller/podbox.py`
+moves a script's fixed paths and ports to where any user can have them, for
+these tests and those alike, so no root is needed.
 
 A property whose upstream fix has not been re-synced into this Engine yet
 carries `@props.not_resynced('<commit or PR>')`: it skips on this checkout,

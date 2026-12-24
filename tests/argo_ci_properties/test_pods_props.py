@@ -4,19 +4,15 @@ how the Pull Lane router counts a route pod that ended.
 
 The janitor runs against test_janitor_props.py's harness: the fake
 Kubernetes of tests/argo_ci_poller/test_janitor.py on a high localhost port.
-This module gives it its own temp folder and port, so it can run before or
-after test_janitor_props.py in one process.
+This module sets it up afresh, so it can run before or after
+test_janitor_props.py in one process.
 
 Each property names the bug it would have caught (tests/bugs.tsv); the ledger runs
 it on the code from just before that bug's fix and expects it to fail."""
 import json
 import re
-import socket
-import tempfile
 import unittest
-from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
-from pathlib import Path
 
 from hypothesis import assume, example, given, settings, strategies as st
 
@@ -25,7 +21,6 @@ import test_janitor_props as JP
 
 J = JP.J
 cluster = JP.cluster
-_saved = None
 PROM_PORT = None
 # What the fake Prometheus answers every query with: (HTTP status, body).
 PROM = {'answer': (200, '{"status":"success","data":{"resultType":"vector","result":[]}}')}
@@ -48,40 +43,13 @@ def prometheus():
     return Handler
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
-
-
 def setUpModule():
-    # test_janitor_props's own folder may already be set up or removed by
-    # its tests in this process: this module's sweeps get a folder of their
-    # own, and the harness's paths are put back afterwards.
-    global _saved, PROM_PORT
-    _saved = (JP.TMP, JP.SA, JP.SCRIPTS, JP.PORT)
-    JP.TMP = Path(tempfile.mkdtemp(prefix='pods-props-'))
-    JP.SA, JP.SCRIPTS = JP.TMP / 'sa', JP.TMP / 'ci-scripts'
+    global PROM_PORT
     JP.setUpModule()
-    PROM_PORT = free_port()
-    JP.fakes.serve(prometheus(), PROM_PORT)
+    PROM_PORT = J.box.serve(prometheus())
 
 
-def tearDownModule():
-    JP.tearDownModule()
-    JP.TMP, JP.SA, JP.SCRIPTS, JP.PORT = _saved
-
-
-@contextmanager
-def prometheus_at(url):
-    """JP.sweep runs the janitor with PROMETHEUS_URL empty; inside this, the
-    shell it runs is started with PROMETHEUS_URL=url instead."""
-    real = props.shells
-    props.shells = lambda: [['env', f'PROMETHEUS_URL={url}', *real()[0]]]
-    try:
-        yield
-    finally:
-        props.shells = real
+tearDownModule = JP.tearDownModule
 
 
 def sweep(**parameters):
@@ -285,8 +253,7 @@ class PrometheusProperties(PodsProperties):
                 {'metric': {'repo': r}, 'value': [0, str(s)]} for r, s in body.items()]}})
         PROM['answer'] = (code, body)
         url = 'http://127.0.0.1:1' if kind == 'refused' else f'http://127.0.0.1:{PROM_PORT}'
-        with prometheus_at(url):
-            out = sweep()
+        out = sweep(prometheus=url)
         said = [l for l in out.splitlines() if f'prometheus {url}' in l]
         if kind == 'good':
             self.assertNotIn("can't read the vm check history", out)

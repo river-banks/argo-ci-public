@@ -82,6 +82,11 @@ def poll_interval_seconds():
         if d.get('kind') == 'CronWorkflow':
             spec = d['spec']
             sched = (spec.get('schedules') or [spec.get('schedule')])[0]
+            # Since #34 the schedule is the Overlay's poller-schedule: read
+            # the Engine's default for it.
+            if sched.strip() == '$(POLLER_SCHEDULE)':
+                values = next(v for v in props.docs(props.engine('overlay-values.yaml')) if v.get('kind') == 'ConfigMap')
+                sched = values['data']['poller-schedule']
             m = re.fullmatch(r'(\*|\*/(\d+)) \* \* \* \*', sched.strip())
             if not m:
                 # Fail rather than skip: a skip counts as OK and the rotation
@@ -105,22 +110,31 @@ class RotationProperties(unittest.TestCase):
     poll starts at the next repo along."""
 
     @given(st.lists(st.text('abcdefghij', min_size=1, max_size=6), min_size=2, max_size=12, unique=True),
-           st.integers(1_700_000_000, 1_900_000_000))
-    def test_over_n_polls_each_of_n_repos_comes_first_once(self, repos, start):
+           st.integers(1_700_000_000, 1_900_000_000),
+           st.sampled_from([None, 1, 2, 3, 5, 10, 15]))
+    def test_over_n_polls_each_of_n_repos_comes_first_once(self, repos, start, minutes):
         # bacd3225: the start repo moved every 120 s while the poller runs
         # every 60 s, so two polls in a row started at the same repo and half
-        # the repos were never first.
-        every = poll_interval_seconds()
+        # the repos were never first. Since #34 the schedule is the
+        # Overlay's poller-schedule: the Engine's default (None), and
+        # slower ones an Overlay may set, where a start that moved once a
+        # minute left most repos never first (*/5 and 10 repos: two).
+        if minutes is None:
+            every = poll_interval_seconds()
+            sched = '* * * * *' if every == 60 else f'*/{every // 60} * * * *'
+        else:
+            every = 60 * minutes
+            sched = '* * * * *' if minutes == 1 else f'*/{minutes} * * * *'
         snippet = rotation_snippet()
         firsts = []
         for i in range(len(repos)):
             now = start + i * every
-            r = props.sh(f'date() {{ echo {now}; }}\nrepos="$1"\n{snippet}\nprintf "%s\\n" "$repos"',
+            r = props.sh(f'POLLER_SCHEDULE="{sched}"\ndate() {{ echo {now}; }}\nrepos="$1"\n{snippet}\nprintf "%s\\n" "$repos"',
                          ' '.join(repos))
             order = r.stdout.split()
             self.assertEqual(sorted(order), sorted(repos), f'the poll lost or doubled a repo\n{r.stderr}')
             firsts.append(order[0])
-        self.assertEqual(sorted(firsts), sorted(repos), f'every {every}s from {start}: firsts {firsts}')
+        self.assertEqual(sorted(firsts), sorted(repos), f'{sched!r}, every {every}s from {start}: firsts {firsts}')
 
 TAKEN = re.compile(r"""^\s*if printf '%s(\\n)?' "\$(runs|run_names)" \| """
                    r"""(grep -qxF "\$name"|jq -e --arg n "\$name" 'any\(\.\[\]; \.name == \$n\)' >/dev/null); then$""")

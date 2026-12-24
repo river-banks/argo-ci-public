@@ -1,5 +1,7 @@
-# Every 3 minutes: read the comments of the Watched Repos from the last 2
-# hours, and for each one with a line that starts `/argo-ci <verb> ...`
+# On the Overlay's verbs-schedule (every 3 minutes by default): read the
+# comments of the Watched Repos from the last 2 hours (or twice the
+# schedule's period, when that is longer, up to 12 hours), and for each one with a line
+# that starts `/argo-ci <verb> ...`
 #
 #   /argo-ci stop-run <run>                      stop a CI run (ci-<repo>-<sha12>)
 #   /argo-ci restart <namespace>/<deployment>    roll an app the Overlay lists
@@ -18,7 +20,7 @@
 # comment gets an `eyes` reaction when the verb starts and, when it has
 # finished, a reply with the result and a `rocket` (or `confused`). The reply
 # carries a hidden marker so the comment is answered once. A comment older
-# than 2 hours is never run, so a stale ask can't wake up later.
+# than that window is never run, so a stale ask can't wake up later.
 #
 # Only one run of a verb on a target at a time: a second ask waits for the
 # first. Anything an agent asks that the verb's service account or guard
@@ -33,8 +35,9 @@ metadata:
   name: ci-verbs
   namespace: $(CI_NAMESPACE)
 spec:
+  # The Overlay's verbs-schedule (README.md, Overlay contract).
   schedules:
-    - "*/3 * * * *"
+    - "$(VERBS_SCHEDULE)"
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 60
   successfulJobsHistoryLimit: 1
@@ -98,6 +101,10 @@ spec:
           env:
             - name: DRY_RUN
               value: "{{workflow.parameters.dry-run}}"
+            # The Overlay's verbs-schedule, which the comments window
+            # follows (below).
+            - name: VERBS_SCHEDULE
+              value: "$(VERBS_SCHEDULE)"
           volumeMounts:
             - name: github-app
               mountPath: /github-app
@@ -219,12 +226,34 @@ spec:
               0|2) ;;
               *) echo "can't find the Watched Repos" >&2; exit 1 ;;
             esac
-            since=$(date -u -d '@'"$(( $(date +%s) - 7200 ))" +%Y-%m-%dT%H:%M:%SZ)
+            # The window: twice verbs-schedule's period, at least 2 hours
+            # and at most 12 hours, so a slower schedule never drops a verb
+            # asked between two passes (#34 spec review of f69c14d), and the
+            # window stays well under the 24-hour life of a verb-c<id>
+            # Workflow, the record that a verb was started: a pass after
+            # that Workflow is gone would start the verb again (#34 backup
+            # review of d89940a). So verbs-schedule is supported up to every
+            # 6 hours. The period comes from the cron line's fields: "*" or
+            # "*/N" minutes with every hour, "M *" hourly, "M */N" every N
+            # hours, "M H * * *" daily (capped); any other line gets the
+            # 12-hour cap.
+            window=$(printf '%s\n' "${VERBS_SCHEDULE:-*/3 * * * *}" | awk '{ m = $1; h = $2; p = 21600
+                every = ($3 == "*" && $4 == "*" && $5 == "*")
+                if (every && h == "*" && m == "*") p = 60
+                else if (every && h == "*" && m ~ /^\*\/[0-9]+$/ && substr(m, 3) > 0) p = 60 * substr(m, 3)
+                else if (every && h == "*" && m ~ /^[0-9]+$/) p = 3600
+                else if (every && h ~ /^\*\/[0-9]+$/ && substr(h, 3) > 0 && m ~ /^[0-9]+$/) p = 3600 * substr(h, 3)
+                else if (every && h ~ /^[0-9]+$/ && m ~ /^[0-9]+$/) p = 86400
+                w = 2 * p; if (w < 7200) w = 7200; if (w > 43200) w = 43200; print w; exit }')
+            since=$(date -u -d '@'"$(( $(date +%s) - window ))" +%Y-%m-%dT%H:%M:%SZ)
+            # The CI App's id, for the early stop below: a reply the App
+            # posted carries it (performed_via_github_app), which no other
+            # commenter can fake. None with the stopgap token.
+            app_id=$(cat /github-app/app-id 2>/dev/null) || app_id=
+            case "$app_id" in ''|*[!0-9]*) app_id=-1 ;; esac
+            asked_any=0
             for repo in $repos; do
               TOKEN=$(installation_token "$repo") || { echo "skip $repo: no token" >&2; continue; }
-              me=$(ci_login)
-              [ -n "$me" ] || { echo "skip $repo: can't tell which account CI posts as" >&2; continue; }
-              yes=" "; no=" "; looked=0
               # Up to 5 pages of 100, oldest first.
               comments=""; page=1
               while [ "$page" -le 5 ]; do
@@ -235,6 +264,33 @@ spec:
                 page=$((page + 1))
               done
               [ "$comments" != FAILED ] || { echo "skip $repo: can't read its comments" >&2; continue; }
+              # A repo with no verb ask left to handle stops here, after its
+              # one read: no lookup of who CI posts as, no parsing. Most
+              # passes find none (#34). Left to handle: a verb line from a
+              # person (bots are never allowed, below) with no reply from
+              # the CI App in the window. A verb answered within the window
+              # kept every pass on the full path for 2 hours (#34 spec review
+              # of f69c14d). ci-verbs keeps no cache (its ServiceAccount has
+              # no ConfigMap rights), so the replies it read are its record.
+              # A started verb is not answered until its run ends, and an
+              # ask from someone who may not ask is never answered: both
+              # keep the full path, as before. With the stopgap token
+              # (no App id) every verb line does.
+              # jq's exit 1 is "nothing to handle"; an error it hits takes
+              # the full path, which reads the comments as before.
+              left=0
+              printf '%s\n' "$comments" | jq -se --argjson app "$app_id" '
+                  map(select(. != null)) as $c
+                  | ([$c[] | select((.performed_via_github_app.id // -2) == $app) | .body
+                      | scan("<!-- argo-ci-verb:([0-9]+) -->") | .[0] | {(.): true}] | add // {}) as $done
+                  | any($c[]; ((.user.login // "") | test("\\[bot]$") | not)
+                      and (.body // "" | test("(^|\n)[ \t]*/argo-ci (stop-run|restart|get|logs|diff|apply)( |\r?(\n|$))"))
+                      and ($done[.id | tostring] | not))' >/dev/null 2>&1 || left=$?
+              [ "$left" != 1 ] || continue
+              asked_any=1
+              me=$(ci_login)
+              [ -n "$me" ] || { echo "skip $repo: can't tell which account CI posts as" >&2; continue; }
+              yes=" "; no=" "; looked=0
               # Comment ids already answered.
               done_ids=$(printf '%s\n' "$comments" | jq -r --arg me "$me" 'select(.user.login == $me) | .body | scan("<!-- argo-ci-verb:([0-9]+) -->") | .[0]' 2>/dev/null || true)
               printf '%s\n' "$comments" | jq -c --arg me "$me" --arg since "$since" '
@@ -293,4 +349,5 @@ spec:
                 [ "$DRY_RUN" = true ] || { reply "$repo" "$issue" "$cid" "$text" && react "$repo" "$cid" "$mark"; }
               done < /tmp/asks
             done
+            [ "$asked_any" = 1 ] || echo "no verb asked (or left to answer) in the window" >&2
             [ "$found" = 0 ] || { echo "a repo with Checks is not watched: see \"not watched\" above" >&2; exit 1; }

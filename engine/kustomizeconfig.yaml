@@ -23,6 +23,9 @@ varReference:
     path: rules/resourceNames
   - kind: CronWorkflow
     path: spec/workflowSpec/arguments/parameters/value
+  # The Overlay's poller-schedule, rerun-schedule and verbs-schedule.
+  - kind: CronWorkflow
+    path: spec/schedules
   - kind: CronWorkflow
     path: spec/workflowSpec/templates/priorityClassName
   - kind: Deployment

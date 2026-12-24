@@ -78,7 +78,9 @@ POLLER = {"ci_poller_phase_seconds": ("phase", {"setup", "prefetch", "statuses",
                                                 "cleanup", "write_back"}),
           "ci_poller_github_requests_total": ("code", {"200", "304", "other"}),
           "ci_poller_repos": ("state", {"watched", "polled", "zero_prs"}),
-          "ci_poller_stale_prs": (None, set())}
+          "ci_poller_stale_prs": (None, set()),
+          # #34: idle polls (nothing new, the loop skipped) against full passes.
+          "ci_poller_polls_total": ("path", {"idle", "full"})}
 POLLER_STEP = ("github-poller", "find")
 # For each CI template, the steps of an attempt of a Check: the one that
 # runs it, and any before it that can end the attempt.

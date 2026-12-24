@@ -24,7 +24,6 @@ import test_review as base  # noqa: E402
 
 ENGINE = HERE.parents[1] / 'engine'
 PERF = ENGINE / 'performance'
-GITHUB_APP = Path('/github-app')
 
 
 def github_sh():
@@ -40,23 +39,17 @@ class JobBase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # The App's id and key where github.sh reads them (a pod mounts the
-        # ci-github-app Secret there).
-        if GITHUB_APP.exists():
-            raise unittest.SkipTest('/github-app exists; not touching a real one')
-        GITHUB_APP.mkdir()
-        (GITHUB_APP / 'app-id').write_text('12345')
-        subprocess.run(['openssl', 'genrsa', '-out', str(GITHUB_APP / 'private-key'), '2048'],
+        # The App's id and key. A pod mounts them at /github-app, which only
+        # root could make here, so the tests' github.sh reads this folder.
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        app = Path(cls.tmp.name) / 'app'
+        app.mkdir()
+        (app / 'app-id').write_text('12345')
+        subprocess.run(['openssl', 'genrsa', '-out', str(app / 'private-key'), '2048'],
                        check=True, capture_output=True)
-        cls.lib = Path(tempfile.mkdtemp()) / 'github.sh'
-        cls.lib.write_text(github_sh())
-
-    @classmethod
-    def tearDownClass(cls):
-        for p in GITHUB_APP.glob('*'):
-            p.unlink()
-        if GITHUB_APP.exists():
-            GITHUB_APP.rmdir()
+        cls.lib = Path(cls.tmp.name) / 'github.sh'
+        cls.lib.write_text(github_sh().replace('/github-app', str(app)))
 
     def setUp(self):
         self.prom = fakes.Prometheus()

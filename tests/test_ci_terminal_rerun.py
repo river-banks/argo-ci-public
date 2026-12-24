@@ -22,6 +22,9 @@ SHA = '5e3d06010cec' + 'a' * 28
 NAME = 'ci-owner-media-5e3d06010cec'
 UID = '37b4914a-ec76-4fa4-b339-dc1810ece89f'
 URL = 'https://workflows.example.internal/workflows/argo-ci/' + NAME
+# A poll takes about 2 s. This only catches one that never ends: twice in CI
+# one took over 30 s and the same poll then passed at once (cause not found).
+POLL_TIMEOUT = 120
 
 
 def fixture():
@@ -57,6 +60,10 @@ def fake_boundary(kind, args):
             result = [{'head': {'repo': {'full_name': state.get('head_full_name', REPO)}, 'sha': SHA},
                        'number': 100, 'updated_at': state['updated'],
                        'labels': [{'name': n} for n in state.get('labels', [])]}]
+        elif '/issues/comments?' in route:
+            # The repo's comments in one list (#34): each names its issue,
+            # here the one PR, #100.
+            result = [dict(c, issue_url=f'https://api.github.com/repos/{REPO}/issues/100') for c in state['comments']]
         elif '/comments?' in route:
             result = state['comments']
         elif route.endswith('/permission'):
@@ -173,12 +180,17 @@ class TerminalRerunTests(unittest.TestCase):
             if start_cap is not None:
                 limit.write_text(str(start_cap))
             source = source.replace('/ci-limits/run-starts-per-hour', str(limit))
-            result = subprocess.run(['sh'], input=source, text=True, capture_output=True, timeout=30,
-                env={**os.environ, 'PATH': str(directory) + os.pathsep + os.environ['PATH'],
-                     **github_sh_fake.env(posts, repos=REPO, statuses=json.dumps(state['statuses']),
-                         statuses_sha=SHA, priority=priority),
-                     'FAKE_STATE': str(state_path), 'DRY_RUN': 'false',
-                     'FAST_LABEL': 'ci-priority', 'TIER_URGENT': '10'})
+            try:
+                result = subprocess.run(['sh'], input=source, text=True, capture_output=True, timeout=POLL_TIMEOUT,
+                    env={**os.environ, 'PATH': str(directory) + os.pathsep + os.environ['PATH'],
+                         **github_sh_fake.env(posts, repos=REPO, statuses=json.dumps(state['statuses']),
+                             statuses_sha=SHA, priority=priority),
+                         'FAKE_STATE': str(state_path), 'DRY_RUN': 'false',
+                         'FAST_LABEL': 'ci-priority', 'TIER_URGENT': '10'})
+            except subprocess.TimeoutExpired as stuck:
+                said = stuck.stderr or b''
+                said = said if isinstance(said, str) else said.decode(errors='replace')
+                self.fail(f'one ci-rerun poll was still going after {POLL_TIMEOUT} s; it had said:\n{said[-2000:]}')
             self.assertEqual(result.returncode, 0, result.stderr)
             final = json.loads(state_path.read_text())
             final['posted_statuses'] = [{k: x[k] for k in ('repo', 'sha', 'state', 'context', 'description')}

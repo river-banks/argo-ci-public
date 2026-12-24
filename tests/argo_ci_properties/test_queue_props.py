@@ -11,7 +11,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -27,17 +26,8 @@ J = JP.J
 cluster = JP.cluster
 
 
-def setUpModule():
-    # test_janitor_props's fake Kubernetes, served afresh: its own module's
-    # teardown (when both modules run) removed its folder.
-    shutil.rmtree(JP.TMP, ignore_errors=True)
-    JP.TMP.mkdir(parents=True)
-    JP.setUpModule()
-
-
-def tearDownModule():
-    JP.tearDownModule()
-    JP.TMP.mkdir(parents=True, exist_ok=True)
+# test_janitor_props's fake Kubernetes, served afresh.
+setUpModule, tearDownModule = JP.setUpModule, JP.tearDownModule
 
 
 # ---------------------------------------------------------------- #416

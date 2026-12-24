@@ -4,8 +4,11 @@ it starts, what it holds, and what it posts, over worlds hypothesis draws.
 Each property names the bug it would have caught (tests/bugs.tsv); the ledger runs
 it on the code from just before that bug's fix and expects it to fail."""
 import json
+import os
+import shutil
+import threading
+import time
 import unittest
-from pathlib import Path
 
 from hypothesis import HealthCheck, example, given, settings, strategies as st
 
@@ -118,6 +121,105 @@ class DirectRouteGraceProperties(unittest.TestCase):
             self.assertEqual(item.get('made'), '1', f'find left {x[:12]} to the start step:\n{log}')
             self.assertIn((W.NS, item['name']), W.kube.workflows, log)
             self.assertTrue(any(d.startswith('cluster: claimed ') for h, _, d, _ in W.posted(REPO) if h == x), log)
+
+
+class StartedOnceProperties(unittest.TestCase):
+
+    @settings(SLOW, max_examples=4)
+    @given(phases=st.lists(st.sampled_from(['Pending', 'Running', 'Succeeded', None]), min_size=6, max_size=6))
+    @example(phases=['Pending', 'Running', 'Succeeded', None, 'Running', 'Pending'])
+    def test_a_poll_offers_exactly_the_heads_with_no_run(self, phases):
+        # #125 (1f108c20): on 14 Oct 2026 every poll offered every queued
+        # commit again, 14 start pods at once that failed with AlreadyExists
+        # and filled the pod quota, so the runs themselves could not go on.
+        W.world()
+        all_ = [(r, W.sha(r, kind)) for r in W.REPOS for kind in ('pr', 'main')]
+        free = set()
+        for (repo, commit), phase in zip(all_, phases):
+            if phase:
+                W.add_run(repo, commit, W.run_name(repo, commit), phase)
+                if phase == 'Succeeded':
+                    W.gh.status(repo, commit, 'argo-ci/all', 'success', 'Passed', BOT)
+            else:
+                free.add(commit)
+        started, log = W.poll()
+        self.assertEqual({s['sha'] for s in started}, free, log)
+
+
+class SlowGitHubProperties(unittest.TestCase):
+    """The find step prints what to start as it ends, so a poll killed at its
+    deadline starts nothing at all, however much it has read."""
+
+    @settings(SLOW, max_examples=1)  # and the example: about 10 s each
+    @given(repos=st.integers(8, 12), seconds=st.integers(3, 8))
+    @example(repos=12, seconds=6)
+    def test_a_poll_ends_and_starts_something_before_its_deadline_however_slow_github_is(self, repos, seconds):
+        # #442 (8e45320b): on 29 Oct 2026 every poll ran into its deadline
+        # before it printed its list, so no run started.
+        W.world([f'acme/r{i}' for i in range(repos)])
+        # The time the poll would have taken: each request ends SECONDS after
+        # the last answer before it, so requests side by side cost it once.
+        began, took, lock = int(time.time()), [0], threading.Lock()
+        clock, date = W.P.box.root / 'clock', W.P.box.bin / 'date'
+
+        def answer(method, path):
+            sent = took[0]
+            time.sleep(0.05)
+            with lock:
+                took[0] = max(took[0], sent + seconds)
+                new = clock.with_name('clock.new')
+                new.write_text(f'{began + took[0]}\n')
+                os.replace(new, clock)
+
+        clock.write_text(f'{began}\n')
+        date.write_text(f'#!/bin/sh\n[ "$*" = +%s ] && exec cat {clock}\nexec {shutil.which("date")} "$@"\n')
+        date.chmod(0o755)
+        self.addCleanup(date.unlink, missing_ok=True)
+        W.gh.on_request = answer
+        started, log = W.poll()
+        self.assertLess(took[0], W.find_template()[1]['activeDeadlineSeconds'],
+                        f'{repos} repos, {seconds} s a request: killed before it printed its list')
+        self.assertTrue(started, log)
+
+
+class KeptSubsetRunProperties(unittest.TestCase):
+    """A head whose Checks pull-host-1 split with the cluster keeps the
+    cluster's run of its share: the page its Check Statuses link to."""
+
+    @SLOW
+    @given(pull_only=st.booleans(), claim=st.sampled_from(['fresh', 'stale', 'stalled', 'subset']), late=st.integers(1, 60))
+    @example(pull_only=True, claim='stale', late=1)
+    @example(pull_only=True, claim='stalled', late=5)
+    @example(pull_only=True, claim='subset', late=1)
+    @example(pull_only=False, claim='stale', late=1)
+    def test_the_kept_run_goes_only_when_another_run_will_take_its_place(self, pull_only, claim, late):
+        # #9 (88ee46d8): on a repo only the pull host runs (pull-only) the
+        # kept run was deleted on a stale or stalled claim too, though no
+        # takeover run may start there, so its logs were lost for nothing.
+        W.world([REPO])
+        W.PULLHOST1.update(login=PULLHOST1_LOGIN, pull_only=REPO if pull_only else '')
+        head = heads()['pull/7']
+        name = W.run_name(REPO, head)
+
+        def post(login, minutes, context, state, desc):
+            W.gh.status(REPO, head, context, state, desc, login)
+            newest = max(W.gh.repos[REPO].statuses[head], key=lambda x: x['id'])
+            newest['created_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60 * minutes))
+
+        ago = {'fresh': 5, 'subset': 5, 'stale': 31 + late, 'stalled': 91 + late}[claim]
+        post(PULLHOST1_LOGIN, ago, 'argo-ci/all', 'pending', 'pull-host-1: claimed 08:00:00Z')
+        post(PULLHOST1_LOGIN, ago, 'argo-ci/vault', 'pending', 'pull-host-1: needs the cluster')
+        post(BOT, ago, 'argo-ci/vault', 'success', 'Passed')
+        if claim == 'stalled':
+            post(PULLHOST1_LOGIN, ago, 'argo-ci/all', 'pending', 'pull-host-1: claimed 08:01:00Z')
+            post(PULLHOST1_LOGIN, 1, 'argo-ci/all', 'pending', 'pull-host-1: claimed 09:34:00Z')
+        elif claim == 'subset':
+            post(PULLHOST1_LOGIN, 1, 'argo-ci/all', 'pending', 'pull-host-1: claimed 09:50:00Z, rerun 42')
+            post(PULLHOST1_LOGIN, 1, 'argo-ci/vault', 'pending', 'pull-host-1: needs the cluster')
+        W.add_run(REPO, head, name, 'Succeeded', **{'argo-ci/subset': '1'})
+        _, log = W.poll()
+        replaced = claim == 'subset' or claim != 'fresh' and not pull_only
+        self.assertEqual((W.NS, name) in W.kube.deleted, replaced, log)
 
 
 OLD = W.sha(REPO, 'an older head')   # not a head now: only the closing touches it
@@ -254,7 +356,7 @@ class DependencyProperties(unittest.TestCase):
         except RuntimeError as e:
             log = str(e)
         out = [o for o in t.get('outputs', {}).get('parameters', []) if o['name'] == 'deps']
-        path = Path(W.point(out[0]['valueFrom']['path'])) if out else None
+        path = W.P.box.path(out[0]['valueFrom']['path']) if out else None
         if path is None or not path.exists():
             return None, log
         return json.loads(path.read_text()), log
@@ -263,6 +365,7 @@ class DependencyProperties(unittest.TestCase):
     # api twice: the case with other repos' calls working beside the failure.
     @given(fail=st.sampled_from(['none', 'mint', 'api', 'api']), code=st.sampled_from(sorted(REASON)),
            repo=st.sampled_from(W.REPOS))
+    @example(fail='api', code=404, repo='acme/app')
     def test_a_poll_says_which_dependency_failed_and_why_and_the_others_read_ok(self, fail, code, repo):
         # #751 (612efeec): a poller run whose GitHub calls failed (an
         # expired CI App key, a 5xx, a repo the App lost) left nothing that
@@ -285,8 +388,10 @@ class DependencyProperties(unittest.TestCase):
             self.assertEqual((deps.get('github-token-mint'), deps.get('kubernetes-api')), (REASON[code], 'ok'),
                              f'{deps}\n{log[-2000:]}')
         else:
-            self.assertEqual((deps.get('github-api'), deps.get('github-token-mint'), deps.get('kubernetes-api')),
-                             (REASON[code], 'ok', 'ok'), f'{repo} pulls {code}: {deps}\n{log[-2000:]}')
+            # A 404 is about that repo alone: since #787 it shows GitHub is up.
+            said = {REASON[code], 'ok'} if code == 404 else {REASON[code]}
+            self.assertIn(deps.get('github-api'), said, f'{repo} pulls {code}: {deps}\n{log[-2000:]}')
+            self.assertEqual((deps.get('github-token-mint'), deps.get('kubernetes-api')), ('ok', 'ok'), log)
 
 
 if __name__ == '__main__':

@@ -1,29 +1,20 @@
 """github-poller's find step, run for real from property tests.
 
-tests/argo_ci_poller runs the same script in a container as root (port 443,
-/github-app, /ci-checks, an /etc/hosts entry). Here nothing needs root: the
-fake GitHub, Kubernetes and Run Record (tests/argo_ci_poller/fakes.py) listen
-on localhost on free ports, and the script's hard-coded paths (/github-app,
-/ci-checks, /ci-limits, /ci-scripts, /tmp, the service account folder and
-the API address) are pointed at a temp folder, as test_janitor_props does for
-the janitor. Each poll() is one find step on the Engine from props.ROOT, so
-the ledger can run it on the code from before a fix.
+The fake GitHub, Kubernetes and Run Record and the Box they run in (the
+script's paths and ports, moved to where any user can have them:
+tests/argo_ci_poller/podbox.py) are test_poller.py's own. Each poll() is one
+find step on the Engine from props.ROOT, so the ledger can run it on the code
+from before a fix.
 
 The world (world()) is a few repos the CI App sees, each with Checks, a PR
 head and a main head; a property changes it (labels, statuses, runs, limits)
 and reads back what reached GitHub and Kubernetes."""
-import hashlib
 import importlib.util
 import json
-import os
 import re
 import shutil
-import socket
-import subprocess
 import sys
-import tempfile
 import time
-from pathlib import Path
 
 import props
 
@@ -35,67 +26,20 @@ P = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(P)
 
 NS = 'argo-ci'
-TMP = Path(tempfile.mkdtemp(prefix='poller-props-'))
-SA = TMP / 'sa'
-gh = fakes.GitHub()
-kube = fakes.Kube()
-record = fakes.RunRecord()
-PORTS = {}
+gh, kube, record = P.gh, P.kube, P.record
+sha, run_name, start_bound = P.sha, P.run_name, P.start_bound
 REPOS = ['acme/app', 'acme/web', 'acme/docs']
 PULLHOST1 = {'login': '', 'repos': '', 'grace': '120', 'pull_only': ''}
-_up = False
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
 
 
 def up():
-    """Start the fakes once, on free ports, with a certificate for localhost."""
-    global _up
-    if _up:
-        return
-    SA.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                    '-keyout', str(TMP / 'kube.key'), '-out', str(SA / 'ca.crt'), '-subj', '/CN=localhost',
-                    '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], check=True, capture_output=True)
-    subprocess.run(['openssl', 'genrsa', '-out', str(TMP / 'app.pem'), '2048'], check=True, capture_output=True)
-    (SA / 'token').write_text(fakes.SA_TOKEN)
-    (SA / 'namespace').write_text(NS)
-    PORTS.update(github=free_port(), kube=free_port(), record=free_port())
-    fakes.serve(fakes.github_handler(gh), PORTS['github'])
-    fakes.serve(fakes.record_handler(record), PORTS['record'])
-    fakes.serve(fakes.kube_handler(kube), PORTS['kube'], str(SA / 'ca.crt'), str(TMP / 'kube.key'))
-    _up = True
+    """Start the fakes and their Box, once."""
+    if P.box is None:
+        P.setUpModule()
 
 
 def down():
-    # The fake service account token and App key: never leave them behind,
-    # nor the empty key folder test_poller.py makes as it is loaded.
-    shutil.rmtree(TMP, ignore_errors=True)
-    shutil.rmtree(P.keys, ignore_errors=True)
-
-
-def sha(repo, kind):
-    return hashlib.sha1(f'{repo} {kind}'.encode()).hexdigest()
-
-
-def run_name(repo, commit):
-    return P.run_name(repo, commit)
-
-
-def point(text):
-    """The script's hard-coded paths and API address, moved into TMP (one pass,
-    so a path already moved is never moved again: TMP is under /tmp)."""
-    moves = {'/github-app': f'{TMP}/github-app', '/ci-checks': f'{TMP}/ci-checks',
-             '/ci-limits': f'{TMP}/ci-limits', '/ci-scripts': f'{TMP}/ci-scripts', '/tmp/': f'{TMP}/tmp/',
-             'https://kubernetes.default.svc': f'https://localhost:{PORTS["kube"]}',
-             '/var/run/secrets/kubernetes.io/serviceaccount': str(SA)}
-    # Not inside a longer path or name; after "-" too, as in ${X:-/tmp/y}.
-    pattern = '|'.join(r'(?<!\w|[.}/])' + re.escape(k) + (r'\b' if k[-1].isalnum() else '') for k in moves)
-    return re.sub(pattern, lambda m: moves[m[0]], text)
+    P.tearDownModule()
 
 
 def world(repos=REPOS):
@@ -107,45 +51,23 @@ def world(repos=REPOS):
     record.reset()
     PULLHOST1.update(login='', repos='', grace='120', pull_only='')
     P.RECORD.update(send='0', url='')
-    shutil.rmtree(TMP / 'tmp', ignore_errors=True)
-    (TMP / 'tmp').mkdir()
     for r in repos:
         gh.add_repo(fakes.Repo(r, sha(r, 'pr'), sha(r, 'main')))
     owners = sorted({r.split('/')[0] for r in repos})
     gh.installations = {11 + i: {'account': o, 'repos': [r for r in repos if r.split('/')[0] == o]}
                         for i, o in enumerate(owners)}
     gh.user_repos = list(repos)
-    app = TMP / 'github-app'
-    shutil.rmtree(app, ignore_errors=True)
-    app.mkdir()
-    (app / 'app-id').write_text('4242')
-    shutil.copy(TMP / 'app.pem', app / 'private-key')
-    checks = TMP / 'ci-checks'
-    shutil.rmtree(checks, ignore_errors=True)
-    checks.mkdir()
+    shutil.rmtree(P.box.path('/ci-limits'), ignore_errors=True)
+    for d in (P.box.tmp, *map(P.box.path, ('/github-app', '/ci-checks', '/ci-scripts'))):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir()
+    P.box.path('/github-app/app-id').write_text('4242')
+    shutil.copy(P.box.root / 'app.pem', P.box.path('/github-app/private-key'))
     for r in repos:
         owner, name = r.split('/')
-        (checks / f'{owner}.{name}.lint.sh').write_text('# argo-ci lane: plain\ntrue\n')
-    shutil.rmtree(TMP / 'ci-limits', ignore_errors=True)
-    scripts = TMP / 'ci-scripts'
-    shutil.rmtree(scripts, ignore_errors=True)
-    scripts.mkdir()
+        P.box.path(f'/ci-checks/{owner}.{name}.lint.sh').write_text('# argo-ci lane: plain\ntrue\n')
     for key, text in props.docs(props.engine('scripts.yaml'))[0]['data'].items():
-        (scripts / key).write_text(point(text))
-
-
-def start_bound(cap, repo=None, made=(), minutes_ago=10):
-    """ci-limits run-starts-per-hour = cap, and one finished run of repo for
-    each name in made, created minutes_ago."""
-    (TMP / 'ci-limits').mkdir(exist_ok=True)
-    (TMP / 'ci-limits/run-starts-per-hour').write_text(str(cap))
-    at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - minutes_ago * 60))
-    for x in made:
-        name = run_name(repo, sha(repo, x))
-        kube.workflows[NS, name] = {'metadata': {
-            'name': name, 'resourceVersion': '1', 'creationTimestamp': at,
-            'labels': {'app.kubernetes.io/part-of': 'argo-ci', 'workflows.argoproj.io/phase': 'Succeeded',
-                       'workflows.argoproj.io/completed': 'true'}}}
+        P.box.path(f'/ci-scripts/{key}').write_text(P.box.point(text))
 
 
 def find_template():
@@ -159,19 +81,17 @@ def poll():
     step that fails raises RuntimeError: a crash proves nothing."""
     spec, t = find_template()
     params = {p['name']: str(p.get('value', '')) for p in spec['arguments']['parameters']}
+    if '/' in params.get('repos', ''):  # an old Engine that lists its own repos
+        params['repos'] = ' '.join(gh.user_repos)
     P.PULLHOST1.update(PULLHOST1)
     env = {}
     for e in t['script'].get('env', []):
         m = re.fullmatch(r'\{\{workflow\.parameters\.([\w-]+)\}\}', str(e.get('value', '')))
         env[e['name']] = P.fill(params[m[1]] if m else str(e.get('value', '')), '')
-    source = re.sub(r'^.*\bapk add\b.*$', ':', t['script']['source'], flags=re.M)
-    source = point(P.fill(source, NS))
     for o in t.get('outputs', {}).get('parameters', []):
-        Path(point(o['valueFrom']['path'])).unlink(missing_ok=True)
-    r = subprocess.run(props.shells()[0], input=source, text=True, capture_output=True, timeout=600,
-                       env={'PATH': os.environ['PATH'], 'HOME': str(TMP), 'TMPDIR': str(TMP / 'tmp'),
-                            'GITHUB_API': f'http://127.0.0.1:{PORTS["github"]}', 'RECORD_RETRY_DELAY': '0',
-                            'GH_PERMS_DIR': str(TMP / 'tmp/gh-perms'), **env})
+        P.box.path(o['valueFrom']['path']).unlink(missing_ok=True)
+    r = P.box.run(P.fill(t['script']['source'], NS),
+                  **{'GITHUB_API': f'http://127.0.0.1:{P.GITHUB_PORT}', 'RECORD_RETRY_DELAY': '0', **env})
     if r.returncode != 0:
         raise RuntimeError(f'find exited {r.returncode}:\n{r.stderr[-4000:]}')
     return json.loads(r.stdout.strip().splitlines()[-1]), r.stderr

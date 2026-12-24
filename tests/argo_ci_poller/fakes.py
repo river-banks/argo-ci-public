@@ -69,6 +69,7 @@ class GitHub:
         self.posted = []          # (repo, sha, status)
         self.pr_comments = []     # (repo, PR number, body)
         self.refuse_comments = False
+        self.permissions = {}     # login -> its permission on every repo ("read" if not named)
         self.before_post = None   # called with (repo, sha, status body) before each status post lands
         self.after_post = None    # called with (repo, sha, status body) after each status post
         self.on_request = None    # called with (method, path) as each call arrives, before it is answered
@@ -76,7 +77,6 @@ class GitHub:
         self.tokens = {}          # installation token -> (installation id, repos or None)
         self.next_id = 1000
         self.delay = 0            # seconds each call takes, as GitHub's round trip does
-        self.slow = {}            # repo full name (lower case) -> seconds more each of its calls takes
         self.stall_once = {}      # path (no query) -> seconds its first call alone takes, as a stalled answer does
 
     def add_repo(self, repo):
@@ -167,9 +167,6 @@ def github_handler(gh):
                 stall = gh.stall_once.pop(path, 0)
             if stall:
                 time.sleep(stall)
-            for name, more in gh.slow.items():
-                if path.lower() == f'/repos/{name}' or path.lower().startswith(f'/repos/{name}/'):
-                    time.sleep(more)
             if path in gh.fail:
                 return self.reply(401, {'message': 'Bad credentials'})
             if path in gh.fail_code:
@@ -258,6 +255,20 @@ def github_handler(gh):
                         gh.pr_comments.append((asked, int(m[1]), body['body']))
                     return self.reply(201, {})
                 return self.reply(200, repo.comments.get(int(m[1]), []))
+            m = re.fullmatch(r'/collaborators/([^/]+)/permission', rest)
+            if m:
+                return self.reply(200, {'permission': gh.permissions.get(m[1], 'read')})
+            if rest == '/issues/comments' and method == 'GET':
+                # Every comment of the repo's issues and PRs, as GitHub lists
+                # them: updated at or after `since`, oldest first (newest
+                # first with direction=desc), each naming its issue.
+                since = query.get('since', [''])[0]
+                items = sorted(([dict(c, issue_url=f'https://api.github.com/repos/{repo.full_name}/issues/{n}',
+                                      updated_at=c.get('updated_at', c['created_at']))
+                                 for n, cs in repo.comments.items() for c in cs]),
+                               key=lambda c: (c['updated_at'], c['id']),
+                               reverse=query.get('direction', ['asc'])[0] == 'desc')
+                return self.reply(200, page([c for c in items if c['updated_at'] >= since], query))
             m = re.fullmatch(r'/commits/([^/]+)/check-runs', rest)
             if m:
                 return self.reply(200, {'check_runs': [c for c in repo.check_runs if c['head_sha'] == m[1]]})

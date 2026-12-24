@@ -92,5 +92,41 @@ class TemplateRules(unittest.TestCase):
         self.assertEqual(bad, [], 'image builds Argo CD would delete and re-run on each sync')
 
 
+    def assertEveryPodStartsAgain(self, run):
+        """Every pod run RUN (a WorkflowTemplate) can start on its way to its
+        Checks' statuses is started again if it dies: its own template
+        retries, or a steps template around it runs the lot again."""
+        known = {(doc['metadata'].get('name'), t.get('name')): t for _, doc in argo_docs() for t in templates(doc)}
+        spec = next(doc['spec'] for _, doc in argo_docs() if doc['metadata'].get('name') == run)
+        bad, seen = set(), set()
+        todo = [(run, spec.get(k), False) for k in ('entrypoint', 'onExit')]
+        while todo:
+            home, name, covered = todo.pop()
+            if (home, name, covered) in seen or (home, name) not in known:
+                continue
+            seen.add((home, name, covered))
+            t = known[home, name]
+            # A lost pod ends in Error, which Argo's default policy (OnFailure) does not retry.
+            r = t.get('retryStrategy') or {}
+            covered = covered or r.get('retryPolicy') in ('Always', 'OnError') and str(r.get('limit')) != '0'
+            if not covered and any(k in t for k in ('script', 'container', 'resource')):
+                bad.add(f'{home}/{name}')
+            for s in [s for g in t.get('steps') or [] for s in g] + (t.get('dag') or {}).get('tasks', []):
+                ref = s.get('templateRef') or {}
+                todo.append((ref.get('name', home), ref.get('template', s.get('template')), covered))
+        self.assertTrue(seen, f'{run} has no templates to walk')
+        self.assertEqual(sorted(bad), [], 'pods nothing starts again when they die')
+
+    def test_every_pod_a_routed_check_goes_through_is_started_again_if_it_dies(self):
+        # 3682ce56: the router pod had no retry, so one evicted (or on a node
+        # that went away) before it wrote its answer ended its Check in error.
+        self.assertEveryPodStartsAgain('repo-ci-vm')
+
+    def test_every_pod_a_plain_check_goes_through_is_started_again_if_it_dies(self):
+        # The same rule for the parent run: a lost clone or create-vm-run pod
+        # left the commit with Checks that never started.
+        self.assertEveryPodStartsAgain('repo-ci')
+
+
 if __name__ == '__main__':
     unittest.main()

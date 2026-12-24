@@ -429,6 +429,20 @@ and with its Targets, names where the time went, and proposes Tweaks from the
 Strategies. It proposes; people change things.
 _Avoid_: Report, audit, bot
 
+
+**Idle Poll**:
+A github-poller poll that finds nothing new: every repo's reads came back
+unchanged, no run changed since the last Full Pass, nothing is carried over,
+and the last Full Pass is under 10 minutes old. It ends after the prefetch and
+reads, posts and writes nothing more (`ci_poller_polls_total{path="idle"}`).
+_Avoid_: Empty poll, skipped poll, quiet poll
+
+**Full Pass**:
+A github-poller poll that looks at every repo: the loop, Not Offered,
+cleanup and the cache write-back. Any change makes one, and so does a
+pull-host final due a read again; it reads every pull-host final again.
+_Avoid_: Busy poll, slow poll
+
 ## Pull-agent hosts
 
 **Agent**:
@@ -472,9 +486,11 @@ cluster, which then becomes the fallback. Off unless the Overlay names the
 pull host's login (`direct-route-login`). Who runs a commit is settled by
 **Claims** on `argo-ci/all`: `<name>: claimed <time>`, or a **Takeover**,
 `<name>: took over from <name> <time>`. The lowest-id Claim since the last
-Takeover owns the commit; the cluster waits 5 minutes from first Seeing a
-new head before it claims, and takes over a Claim not refreshed for 30
-minutes ([direct-route.md](engine/docs/direct-route.md)).
+Takeover owns the commit; the cluster waits 2 minutes (by default) from first
+Seeing a new head before it claims, and takes over a Claim not refreshed for
+15 minutes, or held 30 minutes with no Check result for 15, or only refreshed
+with no other post for 90 minutes
+([direct-route.md](engine/docs/direct-route.md)).
 _Avoid_: Bypass, shortcut, webhook route
 
 **Fallback**:

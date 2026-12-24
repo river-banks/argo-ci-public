@@ -7,15 +7,20 @@
 # cluster's admission webhooks, which other workloads share. It asks GitHub
 # "anything new?" of each repo with the ETags of its last answers
 # (poller-cache.yaml), and an unchanged repo answers 304, which costs none
-# of the hour's calls.
+# of the hour's calls. When every repo answers 304, no run has changed since
+# the last full pass (under 10 minutes ago) and nothing is carried over, the
+# poll is idle (#34): it ends after the prefetch, without the loop,
+# not_offered, cleanup and write_back, and ci_poller_polls_total{path="idle"}
+# counts it.
 apiVersion: argoproj.io/v1alpha1
 kind: CronWorkflow
 metadata:
   name: github-poller
   namespace: $(CI_NAMESPACE)
 spec:
+  # The Overlay's poller-schedule (README.md, Overlay contract).
   schedules:
-    - "* * * * *"
+    - "$(POLLER_SCHEDULE)"
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 60
   successfulJobsHistoryLimit: 3
@@ -278,6 +283,13 @@ spec:
               valueFrom:
                 path: /tmp/stale-prs
                 default: "none"
+            # "idle" when the poll found nothing new and nothing carried over
+            # and ended without the loop, not_offered, cleanup and write_back
+            # (#34); "full" otherwise; "none" when it ended before deciding.
+            - name: path
+              valueFrom:
+                path: /tmp/path
+                default: "none"
         metrics:
           prometheus:
             - name: ci_record_send_failures_total
@@ -407,6 +419,24 @@ spec:
               gauge:
                 realtime: false
                 value: "{{outputs.parameters.repos-zero-prs}}"
+            # Polls by path (#34): how many find steps were idle, which is
+            # the CPU saved, against full passes.
+            - name: ci_poller_polls_total
+              help: "github-poller find steps by path: idle (nothing new, no loop) or full."
+              labels:
+                - {key: path, value: idle}
+                - {key: install, value: "$(INSTALL_NAME)"}
+              when: "'{{outputs.parameters.path}}' == 'idle'"
+              counter:
+                value: "1"
+            - name: ci_poller_polls_total
+              help: "github-poller find steps by path: idle (nothing new, no loop) or full."
+              labels:
+                - {key: path, value: full}
+                - {key: install, value: "$(INSTALL_NAME)"}
+              when: "'{{outputs.parameters.path}}' == 'full'"
+              counter:
+                value: "1"
             - name: ci_poller_stale_prs
               help: "Open PRs the last github-poller find step skipped as quiet (no push in stale-pr-days)."
               labels:
@@ -469,6 +499,10 @@ spec:
             # many days is skipped (pr_heads below).
             - name: STALE_PR_DAYS
               value: "$(STALE_PR_DAYS)"
+            # The Overlay's poller-schedule, which the start repo's rotation
+            # follows (below).
+            - name: POLLER_SCHEDULE
+              value: "$(POLLER_SCHEDULE)"
           volumeMounts:
             - name: github-app
               mountPath: /github-app
@@ -537,7 +571,12 @@ spec:
             # makes no Run Record call at all and still starts runs and posts
             # Statuses. The answer is noted as the dependency run-record, so
             # ArgoCIDependencyDown names it; the Run Record catches up from the
-            # next poll after it is back.
+            # next poll after it is back. Not Offered events go out on full
+            # passes only (#34), so a poll that meant to send and could not
+            # keeps no runs fingerprint in the poller cache (write_back,
+            # record_want): the next poll is full and sends them again.
+            record_want=
+            [ "${RECORD_SEND:-}" != 1 ] || record_want=1
             if [ "${RECORD_SEND:-}" = 1 ] && [ -n "${RECORD_URL:-}" ]; then
               if ! dep_curl run-record --connect-timeout 3 --max-time 5 "${RECORD_URL%/}/healthz" >/dev/null; then
                 RECORD_SEND=0
@@ -738,6 +777,21 @@ spec:
             # still has a run of its own, so it is not lost (head reconcile).
             vm_open=$(printf '%s' "$runs" | jq -r '.[]
               | select(.labels["workflows.argoproj.io/completed"] != "true") | .labels["argo-ci/parent"] // empty')
+            # The runs' fingerprint (#34): each run's name, phase and the marks
+            # this poll acts on. The poller cache keeps the last full pass's
+            # (its "_runs" key), so an idle poll (below) knows no run has
+            # changed since then.
+            runs_fp=$(printf '%s' "$runs" | jq -c 'map([.name, (.labels["workflows.argoproj.io/phase"] // ""),
+                (.labels["workflows.argoproj.io/completed"] // ""), (.labels["argo-ci/stopped"] // ""),
+                (.labels["argo-ci/head"] // ""), (.labels["argo-ci/parent"] // ""), .skip, .clear, .close, .why]) | sort' \
+              | sha1sum | cut -c1-40)
+            # Runs ci-janitor marked argo-ci/clear while still queued, or
+            # terminated with argo-ci/close-statuses: the cleanup below has
+            # work, so no poll is idle while there are any.
+            cleanup_due=$(printf '%s' "$runs" | jq -r 'any(.[]; (.skip | not) and (
+                (.clear and .labels["workflows.argoproj.io/completed"] != "true"
+                  and (.labels["workflows.argoproj.io/phase"] // "Pending") == "Pending")
+                or (.close and .labels["workflows.argoproj.io/completed"] == "true")))')
             # The poll must print its list before the deadline, so the work
             # that can wait for the next poll stops at a time limit:
             # over N is true once N seconds have passed.
@@ -748,9 +802,10 @@ spec:
             # argo-ci/janitor=skip, to Urgent ($TIER_URGENT, in any watched
             # repo). Argo re-reads a waiting run's priority; at Urgent,
             # ci-janitor then makes room.
+            # The head's fast column (heads_table, below) says whether its PR
+            # has the label.
             raise_fast() {
-              [ -n "${FAST_LABEL:-}" ] && printf '%s' "$h" \
-                | jq -e --arg l "$FAST_LABEL" 'any(.labels[]?; . == $l)' >/dev/null || return 0
+              [ "$f_fast" = 1 ] || return 0
               raise_runs "$TIER_URGENT" "its PR has $FAST_LABEL"
             }
             # clear_waiting OLD RV WHY LINK [REPO]: delete the run OLD, which
@@ -959,15 +1014,23 @@ spec:
                     {name: "head", value: $key}, {name: "attempt", value: $attempt},
                     {name: "only", value: $only}]}})}'
             }
+            # The older runs are the head's olds column (heads_table, below):
+            # each unfinished run under $key but $name and $name's vm run, as
+            # [{name, rv, queued, stopped}], or "-" for none. Worked out once a
+            # repo, not with a jq over every run for each head (#34).
+            # With no olds (supersede called by itself, as the property tests
+            # in tests/argo_ci_properties do), they are worked out from $runs,
+            # $key and $name by the same rule.
             supersede() {
-              _olds=$(printf '%s' "$runs" | jq -c --arg k "$key" --arg n "$name" '[.[]
+              [ -n "${olds:-}" ] || olds=$(printf '%s' "$runs" | jq -c --arg k "$key" --arg n "$name" '[.[]
                   | select(.labels["argo-ci/head"] == $k and .name != $n
                     and .labels["argo-ci/parent"] != $n
                     and .labels["workflows.argoproj.io/completed"] != "true")
-                  | {name, rv: .resourceVersion,
+                  | {name, rv: (.resourceVersion // "null"),
                      queued: ((.labels["workflows.argoproj.io/phase"] // "Pending") == "Pending"),
-                     stopped: (.labels["argo-ci/stopped"] != null)}]')
-              [ "$_olds" = '[]' ] || side_run supersede_all "$_olds"
+                     stopped: (.labels["argo-ci/stopped"] != null)}
+                  | select(.queued or (.stopped | not))] | if . == [] then "-" else tojson end' -r)
+              [ "$olds" = - ] || side_run supersede_all "$olds"
             }
             supersede_all() {
               for o in $(printf '%s' "$1" | jq -c '.[]'); do
@@ -1024,8 +1087,13 @@ spec:
             esac
             # Start at a different repo each poll, so a poll that runs out
             # of time (below) doesn't always leave the same repos for last.
-            repos=$(printf '%s\n' $repos | awk -v k="$(( $(date +%s) / 60 ))" \
-              '{ r[NR] = $0 } END { for (i = 0; i < NR; i++) print r[(i + k) % NR + 1] }')
+            # The start moves one repo a poll: the time over the period of the
+            # Overlay's poller-schedule (POLLER_SCHEDULE: "*/N * * * *" is N
+            # minutes, anything else one), not over a minute, which with
+            # "*/2" and an even number of repos left half of them never first.
+            repos=$(printf '%s\n' $repos | awk -v t="$(date +%s)" -v s="${POLLER_SCHEDULE:-* * * * *}" \
+              '{ r[NR] = $0 } END { p = 60; if (s ~ /^\*\/[0-9]+ /) { split(s, f, /[\/ ]/); if (f[2] > 0) p = 60 * f[2] }
+                  k = int(t / p); for (i = 0; i < NR; i++) print r[(i + k) % NR + 1] }')
             # CI's own repos (ci_repo) first, then the rest in that order: the
             # Config Repo has the most PRs and was last in 3 polls of 4, so
             # a poll killed at its deadline (30 Oct 2026) never reached it.
@@ -1099,7 +1167,11 @@ spec:
             #    "history": {"etag": "", "body": [the same, newest first]},
             #    "stale":   [the PRs pr_stale has named, by number],
             #    "final":   [the heads, by sha, whose argo-ci/all was final
-            #                when last read and that had no run since]}
+            #                when last read and that had no run since],
+            #    "phfinal": [{sha, updated, read}: the heads the pull host
+            #                summed up (direct route), with their PR's
+            #                updated_at ("" for a branch head) and when they
+            #                were last read]}
             # Read once here, a file per repo, and written back after the
             # loop. If it can't be read, every read is made in full and
             # nothing is written.
@@ -1110,6 +1182,22 @@ spec:
               || { cache_old=; echo "poller cache: can't read ci-poller-cache; every read is in full this poll" >&2; }
             [ -z "$cache_old" ] || printf '%s' "$cache_old" | jq -r 'to_entries[] | "\(.key) \(.value)"' \
               | while read -r k v; do printf '%s' "$v" >"$pf/cache/$k"; done
+            # The last full pass's runs fingerprint ("_runs": no repo's key
+            # starts with "_").
+            runs_fp_old=$(cat "$pf/cache/_runs" 2>/dev/null) || runs_fp_old=
+            # When the last full pass ran ("_full", epoch seconds; #34 review
+            # of 176adf6d). A poll is idle only while it is under 10 minutes
+            # old: that bounds what the idle test cannot know about (a repo
+            # with no Checks, whose new PR is due a Not Offered event; a read
+            # that failed or was cut off by the time limit on the last full
+            # pass).
+            full_old=$(cat "$pf/cache/_full" 2>/dev/null) || full_old=
+            case "$full_old" in ''|*[!0-9]*) full_old=0 ;; esac
+            # How long a head the pull host summed up is passed unread
+            # ("phfinal" above): past it, or once its PR was updated, it is
+            # read again, so a rerun on the pull host that hands Checks to
+            # the cluster, or whose claim goes stale, is seen.
+            ph_final_ttl=300
             # cached_read NAME PATH: GitHub's answer to PATH into $d/NAME,
             # asked with the ETag the cache holds for NAME. A 304, nothing
             # new, puts the cached answer there and marks $d/NAME.same. The
@@ -1137,6 +1225,9 @@ spec:
               # The cache's final heads, one a line, after an empty line, so
               # the file is never empty (awk reads it as its first file).
               { echo; jq -r '.final[]?' "$cf" 2>/dev/null || :; } >"$d/final.old"
+              # The commit the history walk last stopped at on CI's own
+              # Statuses (repo_reads, the walk below).
+              jq -r '.walked // empty' "$cf" >"$d/walked.old" 2>/dev/null || :
               TOKEN=$(installation_token "$1") || return 0
               [ -n "$TOKEN" ] || return 0
               printf '%s' "$TOKEN" >"$d/token"
@@ -1144,6 +1235,21 @@ spec:
               b=$(jq -r .default_branch "$d/repo") && [ -n "$b" ] || return 0
               printf '%s' "$b" >"$d/branch"
               cached_read pulls "/repos/$1/pulls?state=open&per_page=100" || :
+              # The pull host's finals that still hold (#34 review of
+              # 176adf6d): read under ph_final_ttl seconds ago, and their PR
+              # not updated since (a branch head has no PR: "" either way).
+              # They join final.old, so an idle poll passes them unread (a
+              # full pass reads them all again: ph_ok in look_repo); the rest
+              # are due a read. An unreadable PR list holds none of a PR's.
+              # Several PRs on one sha: the newest updated_at, as the write
+              # below keeps it (#34 review of 6894f72e).
+              jq -c '.phfinal[]?' "$cf" >"$d/phfinal.old" 2>/dev/null || : >"$d/phfinal.old"
+              _pl="$d/pulls"; [ -s "$_pl" ] || _pl=/dev/null
+              jq -r --argjson now "$(date +%s)" --argjson ttl "$ph_final_ttl" --slurpfile p "$_pl" '
+                  (($p[0] // []) | if type == "array" then group_by(.head.sha) | map({(.[0].head.sha): (map(.updated_at // "") | max)}) | add // {} else {} end) as $u
+                  | select((.read | type) == "number" and ($now - .read) < $ttl and ($u[.sha] // "") == (.updated // ""))
+                  | .sha' "$d/phfinal.old" >"$d/phfinal.ok" 2>/dev/null || : >"$d/phfinal.ok"
+              cat "$d/phfinal.ok" >>"$d/final.old"
               # A repo with no commit answers 409: marked empty, it has no
               # head and no history to read, this poll or in the loop.
               if cached_read commit "/repos/$1/commits/$b"; then
@@ -1220,23 +1326,119 @@ spec:
             # reads done are never wasted.
             printf '%s\n' "$live_names" >"$pf/live"
             printf '%s\n' "$run_names" >"$pf/runs"
+            # What heads_table (below) reads of the run list, a name a line:
+            # the takeover and subset runs, the parents of unfinished vm runs,
+            # and every unfinished run; and of each unfinished run with an
+            # argo-ci/head, "HEAD NAME RV QUEUED STOPPED PARENT" ("-" for no
+            # parent), for supersede.
+            printf '%s\n' "$taken_names" >"$pf/taken"
+            printf '%s\n' "$subset_names" >"$pf/subset"
+            printf '%s\n' "$vm_open" >"$pf/vmopen"
+            printf '%s' "$runs" | jq -r '.[] | select(.labels["workflows.argoproj.io/completed"] != "true") | .name' >"$pf/unfinished"
+            printf '%s' "$runs" | jq -r '.[] | select(.labels["workflows.argoproj.io/completed"] != "true"
+                and (.labels["argo-ci/head"] // "") != "")
+              | [.labels["argo-ci/head"], .name, (.resourceVersion // "null"),
+                 ((.labels["workflows.argoproj.io/phase"] // "Pending") == "Pending" | tostring),
+                 (.labels["argo-ci/stopped"] != null | tostring), (.labels["argo-ci/parent"] // "-")] | join(" ")' >"$pf/open"
             # repo_reads REPO: those commits of REPO, one a line, into its
-            # prefetch dir's "reads", once its own reads are in.
+            # prefetch dir's "reads", once its own reads are in. The history's
+            # commit is left out when the cache's "walked" names it: the
+            # history walk (below) found CI's own Statuses on it (or the pull
+            # host's, with the direct route on), and those are never taken
+            # away, so the walk stops there unread (#34).
             repo_reads() {
               _d=$(pf_dir "$1") _slug=$(printf '%s' "$1" | tr 'A-Z/_.' 'a-z---')
               { { [ -s "$_d/pulls" ] && pr_heads "$1" <"$_d/pulls" | jq -r .sha
                   [ -s "$_d/commit" ] && jq -r .sha "$_d/commit"
                 } | awk 'NR == FNR { final[$0] = 1; next } !($0 in final)' "$_d/final.old" - \
                   | awk -v slug="$_slug" 'NR == FNR { live[$0] = 1; next } !(("ci-" slug "-" substr($0, 1, 12)) in live)' "$pf/live" -
-                [ -s "$_d/history" ] && jq -r --argjson now "$(date +%s)" \
-                    '.[1] // empty | select(($now - (.commit.committer.date | fromdate)) < 86400) | .sha' "$_d/history" \
+                [ -s "$_d/history" ] && jq -r --argjson now "$(date +%s)" --arg w "$(cat "$_d/walked.old" 2>/dev/null)" \
+                    '.[1] // empty | select(($now - (.commit.committer.date | fromdate)) < 86400) | .sha | select(. != $w)' "$_d/history" \
                   | awk -v slug="$_slug" 'NR == FNR { runs[$0] = 1; next } !(("ci-" slug "-" substr($0, 1, 12)) in runs)' "$pf/runs" -
               } >"$_d/reads" 2>/dev/null || true
+            }
+            # heads_table REPO DIR PULLS BRANCH COMMIT: the heads the loop looks
+            # at, into DIR/heads.txt, one a line, with what the loop asks of
+            # each worked out at once (#34): a full pass forked jq, tr, cut,
+            # grep and sha1sum several times a head. PULLS is the open PRs'
+            # file, COMMIT the default branch's head's ("" for an empty repo).
+            # Each line is
+            #   SHA REF NAME KEY LIVE FINAL FAST TAKEN SUBSET VMOPEN RAISE OLDS H
+            # NAME is the run's, KEY its argo-ci/head; LIVE, FINAL, FAST,
+            # TAKEN, SUBSET and VMOPEN are 1 or 0: whether NAME is a live run
+            # (not Failed or Errored), the cache holds SHA as final, its PR
+            # has the Urgent label, NAME is a finished takeover or subset run,
+            # or the parent of an unfinished vm run. RAISE is 1 when FAST and
+            # NAME or its vm run is unfinished (raise_fast has work). OLDS is
+            # supersede's list, H the head's {sha, ref, labels}. Also
+            # DIR/keys, "REF KEY" for every open PR (the first 100) and the
+            # default branch, as the orphans below count them.
+            heads_table() {
+              _r=$1 _d=$2 _pl=$3 _b=$4 _cm=$5
+              _slug=$(printf '%s' "$_r" | tr 'A-Z/_.' 'a-z---')
+              { [ -s "$_pl" ] && jq -r '.[] | "pull/\(.number)"' "$_pl"; printf '%s\n' "$_b"; } >"$_d/refs"
+              rm -rf "$_d/k" && mkdir "$_d/k"
+              _i=0
+              while IFS= read -r _ref; do printf '%s %s' "$_r" "$_ref" >"$_d/k/$_i"; _i=$((_i + 1)); done <"$_d/refs"
+              rm -f "$_d/heads.txt"
+              (cd "$_d/k" && sha1sum *) >"$_d/k.sums" \
+                && awk 'NR == FNR { ref[NR - 1] = $0; next } { print ref[$2], $1 }' "$_d/refs" "$_d/k.sums" >"$_d/keys" \
+                || return 1
+              if [ -s "$_pl" ]; then pr_heads "$_r" <"$_pl" >"$_d/heads.json" || return 1; else : >"$_d/heads.json"; fi
+              [ -z "$_cm" ] || jq -c --arg b "$_b" '{sha: .sha, ref: $b, labels: []}' "$_cm" >>"$_d/heads.json" || return 1
+              jq -rn --arg slug "$_slug" --arg fl "${FAST_LABEL:-}" --rawfile live "$pf/live" --rawfile fin "$_d/final.old" \
+                  --rawfile taken "$pf/taken" --rawfile subset "$pf/subset" --rawfile vm "$pf/vmopen" --rawfile unf "$pf/unfinished" '
+                  def set: split("\n") | map(select(length > 0) | {(.): true}) | add // {};
+                  def bit: if . then "1" else "0" end;
+                  ($live | set) as $L | ($fin | set) as $F | ($taken | set) as $T | ($subset | set) as $S
+                  | ($vm | set) as $V | ($unf | set) as $U
+                  | inputs | ("ci-" + $slug + "-" + .sha[0:12]) as $n
+                  | ($fl != "" and any(.labels[]?; . == $fl)) as $fast
+                  | [.sha, .ref, $n, ($L[$n] | bit), ($F[.sha] | bit), ($fast | bit), ($T[$n] | bit), ($S[$n] | bit),
+                     ($V[$n] | bit), (($fast and ($U[$n] or $U[$n + "-vm"])) | bit), tojson] | join(" ")' \
+                  <"$_d/heads.json" >"$_d/heads.cols" || return 1
+              awk -v keys="$_d/keys" -v open="$pf/open" '
+                    BEGIN { while ((getline l < keys) > 0) { split(l, f, " "); key[f[1]] = f[2] }
+                            while ((getline l < open) > 0) { split(l, f, " "); n[f[1]]++; o[f[1], n[f[1]]] = l } }
+                    { k = key[$2]; s = ""
+                      for (i = 1; i <= n[k]; i++) {
+                        split(o[k, i], f, " ")
+                        # A started run told to stop already needs nothing more
+                        # (supersede_one leaves it): it is not listed.
+                        if (f[2] != $3 && f[6] != $3 && !(f[4] == "false" && f[5] == "true"))
+                          s = s (s == "" ? "" : ",") "{\"name\":\"" f[2] "\",\"rv\":\"" f[3] "\",\"queued\":" f[4] ",\"stopped\":" f[5] "}"
+                      }
+                      print $1, $2, $3, k, $4, $5, $6, $7, $8, $9, $10, (s == "" ? "-" : "[" s "]"), $11 }' \
+                "$_d/heads.cols" >"$_d/heads.tmp" && mv "$_d/heads.tmp" "$_d/heads.txt"
+            }
+            # repo_quiet DIR: the repo has nothing new and nothing carried
+            # over (#34): its repo, PR list and head came back unchanged (304)
+            # and it has no commit whose Statuses are due a read, no older run
+            # to stop, no run to raise for the Urgent label, no takeover run
+            # whose head is not cached final yet or subset run whose head the
+            # direct route reads again, and under
+            # 100 open PRs (past them, the loop reads more pages).
+            repo_quiet() {
+              [ -e "$1/repo.same" ] && [ -e "$1/pulls.same" ] && { [ -e "$1/commit.same" ] || [ -e "$1/empty" ]; } \
+                && [ -e "$1/heads.txt" ] && ! [ -s "$1/reads" ] \
+                && jq -e 'length < 100' "$1/pulls" >/dev/null 2>&1 \
+                && awk -v d="${DIRECT_ROUTE_LOGIN:+1}" '$12 != "-" || $11 == "1" || (d == "1" && (($8 == "1" && $6 != "1") || $9 == "1")) { bad = 1 }
+                    END { exit bad }' "$1/heads.txt"
             }
             # Each prefetch notes when it ended, so the prefetch phase ends
             # with the last of them, not when reads_done (maybe waiting for
             # a pool slot for another repo's reads) got to its note.
-            prefetch_job() { prefetch_repo "$1"; repo_reads "$1"; date +%s >"$(pf_dir "$1")/t-pf"; }
+            prefetch_job() {
+              prefetch_repo "$1"
+              repo_reads "$1"
+              _pd=$(pf_dir "$1")
+              if [ -s "$_pd/pulls" ] && [ -s "$_pd/branch" ] && { [ -s "$_pd/commit" ] || [ -e "$_pd/empty" ]; }; then
+                if heads_table "$1" "$_pd" "$_pd/pulls" "$(cat "$_pd/branch")" "$([ -e "$_pd/empty" ] || echo "$_pd/commit")"; then
+                  ! repo_quiet "$_pd" || : >"$_pd/quiet"
+                fi
+              fi
+              date +%s >"$_pd/t-pf"
+            }
             # read_st REPO SHA: SHA's Statuses into its repo's prefetch dir;
             # nothing once past 150 s, as a read may wait for a slot.
             read_st() {
@@ -1244,6 +1446,42 @@ spec:
               _d=$(pf_dir "$1")
               TOKEN=$(cat "$_d/token" 2>/dev/null) && statuses_of "$1" "$2" >"$_d/st-$2.tmp" 2>/dev/null \
                 && mv "$_d/st-$2.tmp" "$_d/st-$2"
+            }
+            # The pull host's finals an idle poll passes unread (phfinal.ok)
+            # are read again on a full pass, side by side in the pool as main
+            # read them, never one at a time in the loop (#34 backup review
+            # of d89940a: 30 of them made a push wait 22.7 s against 11.2 s
+            # on main). Once the poll is known to be full ($pf/full), the
+            # first to take a repo's ph-claim puts its reads in the pool:
+            # reads_done, for a repo whose prefetch it hears end after that
+            # (the repo is then handed to the loop once they land, like its
+            # other reads), or ph_start, for the repos already prefetched.
+            # read_ph REPO SHA: read_st, then the mark phd-SHA however the
+            # read went, which ph_wait waits for.
+            read_ph() { read_st "$1" "$2" || :; : >"$(pf_dir "$1")/phd-$2"; }
+            # ph_start: the poll is full; the pull-host finals of the repos
+            # already prefetched go in the pool, each marked phs-SHA.
+            ph_start() {
+              : >"$pf/full"
+              [ -n "${DIRECT_ROUTE_LOGIN:-}" ] || return 0
+              [ -n "$me_cached" ] || { me_cached=$(cat "$pf/me" 2>/dev/null) || me_cached=
+                who="$me_cached${DIRECT_ROUTE_LOGIN:+ $DIRECT_ROUTE_LOGIN}"; }
+              [ -n "$me_cached" ] || return 0
+              for _r in $repos; do
+                _d=$(pf_dir "$_r")
+                [ -e "$_d/t-pf" ] && [ -s "$_d/phfinal.ok" ] && mkdir "$_d/ph-claim" 2>/dev/null || continue
+                while read -r _c; do
+                  over 150 && break
+                  : >"$_d/phs-$_c"; pool_run read_ph "$_r" "$_c"
+                done <"$_d/phfinal.ok"
+              done
+            }
+            # ph_wait: in look_repo, the pull-host final $sha that ph_start
+            # put in the pool has been read (or its read failed: the loop
+            # then reads it itself, as before).
+            ph_wait() {
+              [ -e "$pfd/phs-$sha" ] || return 0
+              while ! [ -e "$pfd/phd-$sha" ] && ! over 300; do sleep 0.05 2>/dev/null || sleep 1; done
             }
             # The loop looked at each repo only once every repo's reads had
             # landed, so one slow GitHub answer held up all of them: of the
@@ -1285,6 +1523,15 @@ spec:
                         pool_note="R $_r"; pool_run read_st "$_r" "$_c"; pool_note=
                         _n=$((_n + 1))
                       done <"$_d/reads"
+                    fi
+                    # The poll is full: its pull-host finals too (read_ph).
+                    if [ -n "${me_cached:-}" ] && [ -e "$pf/full" ] && [ -s "$_d/phfinal.ok" ] \
+                        && mkdir "$_d/ph-claim" 2>/dev/null; then
+                      while read -r _c; do
+                        over 150 && break
+                        pool_note="R $_r"; pool_run read_ph "$_r" "$_c"; pool_note=
+                        _n=$((_n + 1))
+                      done <"$_d/phfinal.ok"
                     fi
                     echo "$_n" >"$_d/left"
                     _reads=$((_reads + _n))
@@ -1339,15 +1586,17 @@ spec:
             # and whether every repo was read in full (see orphans below). A
             # repo with Checks that CI can't see isn't read, so its runs
             # must not count as orphans either.
-            keys='[]'
-            names='[]'
+            : >"$pf/keys"
+            : >"$pf/names"
             seen_all=1
             [ "$found" = 0 ] || seen_all=0
             side_probed=
             looked=0
-            while read -r repo <&8 && [ "$repo" != . ]; do
-              looked=$((looked + 1))
-              if over 270; then echo "out of time: $repo and the repos after it wait for the next poll" >&2; seen_all=0; break; fi
+            # look_repo REPO: the loop's work on one repo. It sets stop once
+            # the poll is out of time, and the loop below takes no more repos.
+            look_repo() {
+              repo=$1
+              if over 270; then echo "out of time: $repo and the repos after it wait for the next poll" >&2; seen_all=0; stop=1; return 0; fi
               # Per repo: the App may be installed on several accounts.
               pfd=$(pf_dir "$repo")
               # This repo's runs made in the last hour (the start bound): its
@@ -1355,7 +1604,7 @@ spec:
               started_n=$(printf '%s\n' "$recent_names" \
                 | grep -c "^ci-$(printf '%s' "$repo" | tr 'A-Z/_.' 'a-z---')-[0-9a-f]\{12\}\$" || true)
               if [ -s "$pfd/token" ]; then TOKEN=$(cat "$pfd/token")
-              else TOKEN=$(installation_token "$repo") || { echo "skip $repo: no token" >&2; seen_all=0; continue; }
+              else TOKEN=$(installation_token "$repo") || { echo "skip $repo: no token" >&2; seen_all=0; return 0; }
               fi
               tok_repo=$repo
               [ -n "$me_cached" ] || { me_cached=$(cat "$pf/me" 2>/dev/null) || me_cached=
@@ -1365,18 +1614,19 @@ spec:
                 who="$me_cached${DIRECT_ROUTE_LOGIN:+ $DIRECT_ROUTE_LOGIN}"
               fi
               me=$me_cached
-              [ -n "$me" ] || { echo "skip $repo: can't tell which account CI posts as" >&2; seen_all=0; continue; }
+              [ -n "$me" ] || { echo "skip $repo: can't tell which account CI posts as" >&2; seen_all=0; return 0; }
               if [ -s "$pfd/branch" ]; then branch=$(cat "$pfd/branch")
               else branch=$(gh_api GET "/repos/$repo" | jq -r .default_branch) && [ -n "$branch" ] \
-                || { echo "skip $repo: can't read it" >&2; seen_all=0; continue; }
+                || { echo "skip $repo: can't read it" >&2; seen_all=0; return 0; }
               fi
               if [ -s "$pfd/pulls" ]; then pulls=$(cat "$pfd/pulls")
               else pulls=$(gh_api GET "/repos/$repo/pulls?state=open&per_page=100") \
-                || { echo "skip $repo: can't list its PRs" >&2; seen_all=0; continue; }
+                || { echo "skip $repo: can't list its PRs" >&2; seen_all=0; return 0; }
               fi
+              npulls=$(printf '%s' "$pulls" | jq length)
               # A second page isn't read: with 100 open PRs, some may be
               # missing, so their runs must not count as orphans.
-              [ "$(printf '%s' "$pulls" | jq length)" -lt 100 ] || seen_all=0
+              [ "$npulls" -lt 100 ] || seen_all=0
               if record_on; then
                 printf '%s' "$pulls" | jq -r --arg r "$repo" '.[]
                     | select(((.head.repo.full_name // "") | ascii_downcase) != ($r | ascii_downcase))
@@ -1385,7 +1635,7 @@ spec:
                 # Past the first 100 the poller never reads the list; read it
                 # for this alone, a page at a time, while there is time.
                 pg=2
-                while [ "$(printf '%s' "$pulls" | jq length)" -ge 100 ] && [ "$pg" -le 6 ] && ! over 250; do
+                while [ "$npulls" -ge 100 ] && [ "$pg" -le 6 ] && ! over 250; do
                   more=$(gh_api GET "/repos/$repo/pulls?state=open&per_page=100&page=$pg") || break
                   printf '%s' "$more" | jq -r '.[] | "\(.number) \(.head.sha)"' >/tmp/late.list
                   notoffered "$repo" past_first_100 "past the first 100 open pull requests, which are all CI reads" </tmp/late.list
@@ -1393,38 +1643,56 @@ spec:
                   pg=$((pg + 1))
                 done
               fi
-              keys=$(printf '%s' "$pulls" | jq -c --arg r "$repo" --arg b "$branch" --argjson k "$keys" \
-                '$k + ([.[] | "\($r) pull/\(.number)"] + ["\($r) \($b)"])')
+              # The heads, worked out in the prefetch (heads_table), or here
+              # from what the loop read itself.
+              if ! [ -e "$pfd/heads.txt" ]; then
+                printf '%s' "$pulls" >"$pfd/pulls.loop"
+                _cm=
+                if [ -e "$pfd/empty" ]; then :
+                elif [ -s "$pfd/commit" ]; then _cm=$pfd/commit
+                elif gh_api GET "/repos/$repo/commits/$branch" >"$pfd/commit.loop"; then _cm=$pfd/commit.loop
+                fi
+                heads_table "$repo" "$pfd" "$pfd/pulls.loop" "$branch" "$_cm" \
+                  || { echo "skip $repo: couldn't list its heads" >&2; seen_all=0; return 0; }
+              fi
+              # The argo-ci/head keys of its open PRs and default branch, for
+              # the orphans below.
+              awk '{ print $2 }' "$pfd/keys" >>"$pf/keys"
               # One compact JSON object per line, split on whitespace below,
               # so nothing in it may hold a space: of a PR's labels, only
               # the Urgent label (no spaces in fast-label) is kept.
-              echo "poll: $repo, $(printf '%s' "$pulls" | jq length) open PRs, $((  $(date +%s) - poll_start ))s in" >&2
+              echo "poll: $repo, $npulls open PRs, $((  $(date +%s) - poll_start ))s in" >&2
               # The PRs pr_heads skips, each said once: the cache keeps the
               # numbers said until the PR is updated or closed.
               printf '%s' "$pulls" | pr_stale "$repo" >"$pfd/stale.list"
               said=$(jq -c '.stale // []' "$(pf_cache "$repo")" 2>/dev/null) || said='[]'
-              while read -r sn su; do
-                printf '%s' "$said" | jq -e --argjson n "$sn" 'index($n)' >/dev/null \
-                  || echo "skip $repo#$sn: no push in $STALE_PR_DAYS days (updated $su); a push or a comment starts it" >&2
-              done <"$pfd/stale.list"
+              [ -s "$pfd/stale.list" ] && jq -rRn --argjson said "$said" --arg r "$repo" --arg d "$STALE_PR_DAYS" '
+                  inputs | split(" ") | select((.[0] | tonumber) as $n | $said | index($n) | not)
+                  | "skip \($r)#\(.[0]): no push in \($d) days (updated \(.[1])); a push or a comment starts it"' \
+                <"$pfd/stale.list" >&2 || true
               awk '{ print $1 }' "$pfd/stale.list" | jq -sc . >"$pfd/stale"
-              # The heads this poll finds final, for the cache's "final".
+              # The heads this poll finds final, for the cache's "final", and
+              # those the pull host summed up, for its "phfinal".
               : >"$pfd/final"
-              heads=$(
-                printf '%s' "$pulls" | pr_heads "$repo"
-                if [ -e "$pfd/empty" ]; then :
-                elif [ -s "$pfd/commit" ]; then cat "$pfd/commit"
-                else gh_api GET "/repos/$repo/commits/$branch"
-                fi | jq -c --arg b "$branch" '{sha: .sha, ref: $b, labels: []}'
-              )
-              for h in $heads; do
+              : >"$pfd/phfinal"
+              # keep_final: a head passed unread as final stays final.
+              keep_final() { echo "$sha" >>"$pfd/final"; }
+              # The pull host's finals an idle poll passed unread: a full
+              # pass reads every one of them again, so they all share this
+              # pass's read time (ph_read) and fall due together, one full
+              # pass for them all every ph_final_ttl seconds (#34 spec
+              # review of f69c14d: each kept its own read time, so heads
+              # finished at different minutes each forced a full poll).
+              # (None when the prefetch never got that far.)
+              ph_ok=$( { tr '\n' ' ' <"$pfd/phfinal.ok"; } 2>/dev/null) || ph_ok=
+              ph_ok=" $ph_ok "
+              # One line a head (heads_table): its run's NAME, its KEY (the
+              # same for every run of this PR or branch, a label value), and
+              # what the branches below ask of it.
+              while read -r sha ref name key f_live f_final f_fast f_taken f_subset f_vm f_raise olds h <&6; do
                 if over 300; then echo "out of time: the rest of $repo's commits wait for the next poll" >&2; seen_all=0; break; fi
-                sha=$(printf '%s' "$h" | jq -r .sha)
-                ref=$(printf '%s' "$h" | jq -r .ref)
-                name="ci-$(printf '%s' "$repo" | tr 'A-Z/_.' 'a-z---')-$(printf '%s' "$sha" | cut -c1-12)"
-                names=$(printf '%s' "$names" | jq -c --arg n "$name" '. + [$n]')
-                # The same for every run of this PR or branch (a label value).
-                key=$(printf '%s %s' "$repo" "$ref" | sha1sum | cut -c1-40)
+                case "$ph_ok" in *" $sha "*) f_final=0; ph_wait ;; esac
+                echo "$name" >>"$pf/names"
                 # Run once per commit: skip it if CI itself has posted on it,
                 # or if it already has a run. The "Queued" status below
                 # doesn't count, nor its direct-route form "cluster: claimed
@@ -1447,23 +1715,23 @@ spec:
                 # unread. #838: once its run is deleted, a day after it ends,
                 # a quiet head cost a read every poll.
                 cur= bak= owner=
-                if ! printf '%s\n' "$live_names" | grep -qxF "$name"; then
-                  if grep -qxF "$sha" "$pfd/final.old"; then
-                    echo "$sha" >>"$pfd/final"
+                if [ "$f_live" = 0 ]; then
+                  if [ "$f_final" = 1 ]; then
+                    keep_final
                     supersede
                     raise_fast
                     continue
                   fi
                   cur=$(if [ -s "$pfd/st-$sha" ]; then cat "$pfd/st-$sha"; else statuses_of "$repo" "$sha"; fi) || cur=
-                elif [ -n "${DIRECT_ROUTE_LOGIN:-}" ] && printf '%s\n' "$taken_names" | grep -qxF "$name"; then
+                elif [ -n "${DIRECT_ROUTE_LOGIN:-}" ] && [ "$f_taken" = 1 ]; then
                   # A finished takeover run is kept for a day, and its head
                   # went down the "CI has posted" branch unread: read it, so a
                   # late post from the pull host is put back (finding F3),
                   # until the head is cached final.
-                  if grep -qxF "$sha" "$pfd/final.old"; then echo "$sha" >>"$pfd/final"
+                  if [ "$f_final" = 1 ]; then keep_final
                   else cur=$(if [ -s "$pfd/st-$sha" ]; then cat "$pfd/st-$sha"; else statuses_of "$repo" "$sha"; fi) || cur=
                   fi
-                elif [ -n "${DIRECT_ROUTE_LOGIN:-}" ] && printf '%s\n' "$subset_names" | grep -qxF "$name"; then
+                elif [ -n "${DIRECT_ROUTE_LOGIN:-}" ] && [ "$f_subset" = 1 ]; then
                   cur=$(if [ -s "$pfd/st-$sha" ]; then cat "$pfd/st-$sha"; else statuses_of "$repo" "$sha"; fi) || cur=
                 fi
                 # With the direct route on, cur is split: bak holds the pull
@@ -1490,16 +1758,17 @@ spec:
                 # handler broke, never answers its Checks, so the gate keeps
                 # saying subset, and without the floor it would be re-made
                 # every poll.
-                # Its head is read every poll while the run is kept, as every
-                # head the pull host owns is, and is never cached final: a
-                # rerun on the pull host that hands Checks over again would go
-                # unseen.
+                # Its head is read every poll while the run is kept, and is
+                # never cached final: a rerun on the pull host that hands
+                # Checks over again would go unseen. (A head the pull host
+                # summed up with no run of the cluster's left is cached
+                # final: the gate below.)
                 # A pull-only repo (direct-route-pull-only-repos) deletes it
                 # only on subset (a fresh hand-over). On stale or stalled no
                 # takeover run would replace it there (the pull-only guard
                 # below), so deleting it would only lose the run, its logs and
                 # the page its Check Statuses link to.
-                if [ -n "$owner" ] && [ "$owner" != cluster ] && printf '%s\n' "$subset_names" | grep -qxF "$name"; then
+                if [ -n "$owner" ] && [ "$owner" != cluster ] && [ "$f_subset" = 1 ]; then
                   gate=$(printf '%s' "$bak" | route_gate "$cur" "$owner" "$pfd/mine.json" "$(date +%s)") || gate=
                   case "$gate" in
                     stale | stalled)
@@ -1510,7 +1779,7 @@ spec:
                   esac
                   case "$gate" in
                     subset | stale | stalled)
-                      if printf '%s\n' "$vm_open" | grep -qxF "$name"; then
+                      if [ "$f_vm" = 1 ]; then
                         echo "direct route: $name: $owner's claim is $gate; waits for its vm run to finish" >&2
                       elif ! r=$(kube "$url/$name"); then
                         echo "direct route: couldn't read $name ($gate); next poll" >&2
@@ -1536,7 +1805,7 @@ spec:
                 lost=0
                 # Never on a commit the pull host owns: its claim is not CI's run.
                 if [ -n "$cur" ] && { [ -z "$owner" ] || [ "$owner" = cluster ]; } \
-                    && ! printf '%s\n' "$vm_open" | grep -qxF "$name" \
+                    && ! [ "$f_vm" = 1 ] \
                     && printf '%s' "$cur" | jq -e --argjson now "$(date +%s)" '
                     (map(select(.context == "argo-ci/all")) | .[0]) as $a
                     | $a != null and $a.state == "pending"
@@ -1547,7 +1816,7 @@ spec:
                 # Not on a commit the pull host owns: the cluster's Statuses on it
                 # are those of a run of only some Checks, and the pull host's
                 # claim still decides (the gate below).
-                if printf '%s\n' "$live_names" | grep -qxF "$name" \
+                if [ "$f_live" = 1 ] \
                     || { [ "$lost" = 0 ] && [ -n "$cur" ] && { [ -z "$owner" ] || [ "$owner" = cluster ]; } && printf '%s' "$cur" \
                       | jq -e '((map(select(.context == "argo-ci/all")) | .[0].description // "") != "Queued again: its run was lost")
                         and any(.[]; .context != "argo-ci/all"
@@ -1674,7 +1943,7 @@ spec:
                     # branch above), so it waits for it to finish.
                     case "$gate" in
                       subset | stale | stalled)
-                        if printf '%s\n' "$vm_open" | grep -qxF "$name"; then
+                        if [ "$f_vm" = 1 ]; then
                           echo "direct route: $name: ${owner:-the pull host}'s claim is $gate; waits for its vm run to finish" >&2
                           supersede
                           continue
@@ -1698,12 +1967,41 @@ spec:
                       # while its vm run is unfinished.
                       fresh)
                         only=
-                        if ! printf '%s\n' "$vm_open" | grep -qxF "$name"; then
+                        if ! [ "$f_vm" = 1 ]; then
                           only=$(printf '%s\n%s' "$bak" "$cur" | jq -sc add | route_lost "$DIRECT_ROUTE_LOGIN" "$(date +%s)" | tr '\n' ' ' | sed 's/ *$//')
                         fi
                         [ -n "$only" ] || { supersede; continue; }
                         why=
                         echo "direct route: $name: the run of only $only was lost (pending 10 minutes, no run left); running them again" >&2 ;;
+                      # done: the commit's newest argo-ci/all is final, mostly
+                      # the pull host's own result. With no run of the
+                      # cluster's left (none reaches this gate), it is cached
+                      # in the pull host's own list ("phfinal"), so later
+                      # polls pass it unread and can be idle (#34): an Install
+                      # with the direct route on had every poll full while
+                      # such a head was open. Not for good, as a head CI
+                      # itself finished: the pull host can rerun it with no
+                      # run here, and that rerun may hand Checks over or let
+                      # its claim go stale. So it is read again once its PR
+                      # is updated, or ph_final_ttl seconds after this read
+                      # (#34 review of 176adf6d). Never "error": the pull
+                      # host retries those itself, maybe with no PR update.
+                      done)
+                        if printf '%s\n%s' "$bak" "$cur" | jq -se 'add | map(select(.context == "argo-ci/all"))
+                            | (max_by(.id) // {}).state // "" | IN("success", "failure")' >/dev/null 2>&1; then
+                          # The PR list the loop read (the prefetch's, or
+                          # its own plain call when the prefetch had none).
+                          # A PR head whose PR it does not hold is not
+                          # cached: with no updated_at, it would never match
+                          # the next poll's list (#34 spec review of f69c14d).
+                          _up=$(printf '%s' "$pulls" | jq -r --arg s "$sha" '[.[]? | select(.head.sha == $s) | .updated_at // ""] | max // ""' 2>/dev/null) || _up=
+                          case "$ref:$_up" in
+                            pull/*:) ;;
+                            *) jq -nc --arg s "$sha" --arg u "$_up" --argjson r "$ph_read" '{sha: $s, updated: $u, read: $r}' >>"$pfd/phfinal" ;;
+                          esac
+                        fi
+                        supersede
+                        continue ;;
                       *) supersede; continue ;;
                     esac
                     # A pull-only repo (direct-route-pull-only-repos): its
@@ -1789,7 +2087,7 @@ spec:
                     # make a finished commit run again.
                     if { [ -z "${DIRECT_ROUTE_LOGIN:-}" ] || ! route_repo "$repo"; } && [ -n "$cur" ] \
                         && ! printf '%s' "$cur" | jq -e 'any(.[]; .context == "argo-ci/all")' >/dev/null 2>&1 \
-                        && ! printf '%s\n' "$live_names" | grep -qxF "$name"; then
+                        && [ "$f_live" = 0 ]; then
                       TARGET_URL= set_status "$repo" "$sha" pending argo-ci/all "Queued" >&2 \
                         || echo "hold $name: couldn't mark it queued" >&2
                     fi
@@ -1914,7 +2212,7 @@ spec:
                   --arg notice "$notice" --arg pushed "$pushed" --arg takeover "$tko" --arg only "$only" --arg made "$made" \
                   '. + [$h + {repo: $repo, name: $name, key: $key, priority: $priority, attempt: $attempt,
                       notice: $notice, pushed: $pushed, takeover: $takeover, only: $only, made: $made}]')
-              done
+              done 6<"$pfd/heads.txt"
               # Head reconcile, history (#401): commits merged between two
               # polls were never a head, so they never got a run or a Status.
               # Walk the newest ten default-branch commits from the second
@@ -1932,19 +2230,91 @@ spec:
                 [ -n "$newest" ] || { newest=$c; continue; }
                 cname="ci-$(printf '%s' "$repo" | tr 'A-Z/_.' 'a-z---')-$(printf '%s' "$c" | cut -c1-12)"
                 printf '%s\n' "$run_names" | grep -qxF "$cname" && break
+                # The commit where the walk last stopped on CI's own Statuses
+                # or the pull host's (the cache's "walked"): they are still
+                # there, so it stops there again, unread (#34).
+                if [ "$c" = "$(cat "$pfd/walked.old" 2>/dev/null)" ]; then echo "$c" >"$pfd/walked"; break; fi
                 # Anything but a clean "CI never posted here" ends the walk, so
                 # a failed read can't end a commit that has a result.
                 # Every page, as ci_statuses reads them: CI's result may be
                 # past the first hundred statuses of other bots.
                 sts=$(if [ -s "$pfd/st-$c" ]; then cat "$pfd/st-$c"; else statuses_of "$repo" "$c"; fi) || break
-                [ "$(printf '%s' "$sts" | jq -r 'if type == "array" then length else "unreadable" end')" = 0 ] || break
+                # The pull host's Statuses (the direct route) are never taken
+                # away either: a commit only it posted on is recorded too.
+                _sn=$(printf '%s' "$sts" | jq -r --arg me "$me" --arg b "${DIRECT_ROUTE_LOGIN:-}" 'if type != "array" then "unreadable"
+                    elif any(.[]; .creator.login == $me or ($b != "" and .creator.login == $b)) then "mine" else length end')
+                [ "$_sn" != mine ] || echo "$c" >"$pfd/walked"
+                [ "$_sn" = 0 ] || break
                 nname="ci-$(printf '%s' "$repo" | tr 'A-Z/_.' 'a-z---')-$(printf '%s' "$newest" | cut -c1-12)"
                 TARGET_URL="$RUN_URL/$nname" set_status "$repo" "$c" error argo-ci/all \
                   "Superseded by $(printf '%s' "$newest" | cut -c1-12): never ran" >&2 \
                   || { echo "reconcile: couldn't end $c" >&2; break; }
                 echo "reconcile $repo: $c was merged between polls; ended as superseded by $newest" >&2
               done
+            }
+            # Repos are looked at as their reads land. While every repo so far
+            # is quiet (repo_quiet), no run has changed since the last full
+            # pass (runs_fp) and the cleanup has no work, they wait: if every
+            # repo turns out quiet, and no run is an orphan, the poll is idle
+            # and ends below without the loop, not_offered, cleanup and
+            # write_back (#34). The first repo that is not quiet makes it a
+            # full pass: that repo is looked at at once, then those that
+            # waited, and the rest as they land, as before.
+            stop= waiting= path=full
+            # The read time every pull-host final this pass reads is cached
+            # with ("phfinal", keep_final above): one for them all.
+            ph_read=$(date +%s)
+            if [ -n "$runs_fp_old" ] && [ "$runs_fp" = "$runs_fp_old" ] && [ "$cleanup_due" = false ]; then
+              if [ $(( $(date +%s) - full_old )) -lt 600 ]; then path=idle
+              else echo "full pass: the last full pass is over 10 minutes old" >&2; fi
+            fi
+            [ "$path" = idle ] || ph_start
+            while [ -z "$stop" ] && read -r repo <&8 && [ "$repo" != . ]; do
+              looked=$((looked + 1))
+              if [ "$path" = idle ] && [ -e "$(pf_dir "$repo")/quiet" ]; then
+                waiting="$waiting $repo"
+                continue
+              fi
+              if [ "$path" = idle ]; then
+                path=full
+                echo "full pass: $repo has something new" >&2
+                ph_start
+              fi
+              look_repo "$repo"
+              for r in $waiting; do
+                [ -z "$stop" ] || break
+                look_repo "$r"
+              done
+              waiting=
             done
+            # Every repo quiet: one more look, for orphans (the cleanup's
+            # first part), which only the keys and run names of every repo
+            # tell. Any, or a repo never handed over, and the waiting repos
+            # are looked at after all.
+            if [ "$path" = idle ]; then
+              cat "$pf"/*/keys 2>/dev/null | awk '{ print $2 }' >"$pf/idle-keys"
+              cat "$pf"/*/heads.txt 2>/dev/null | awk '{ print $3 }' >"$pf/idle-names"
+              if [ "$looked" -lt "$(printf '%s\n' $repos | grep -c .)" ] || printf '%s' "$runs" | jq -e \
+                  --rawfile k "$pf/idle-keys" --rawfile n "$pf/idle-names" '
+                  def set: split("\n") | map(select(length > 0) | {(.): true}) | add // {};
+                  ($k | set) as $K | ($n | set) as $N
+                  | any(.[]; (.labels["argo-ci/head"] // "") != "" and ($K[.labels["argo-ci/head"]] | not)
+                      and ($N[.name] | not) and ($N[.labels["argo-ci/parent"] // ""] | not)
+                      and .labels["workflows.argoproj.io/completed"] != "true" and (.skip | not)
+                      # One started and told to stop already is left (as below).
+                      and (((.labels["workflows.argoproj.io/phase"] // "Pending") != "Pending"
+                        and .labels["argo-ci/stopped"] != null) | not))' >/dev/null; then
+                path=full
+                echo "full pass: a run may be an orphan, or a repo was not handed over" >&2
+                ph_start
+                for r in $waiting; do
+                  [ -z "$stop" ] || break
+                  look_repo "$r"
+                done
+              fi
+            fi
+            echo "$path" >/tmp/path
+            echo "poll path: $path" >&2
             # The starts' side work and the older runs ended (supersede) are
             # still in the pool, and maybe reads the loop never got to: wait
             # for them, then close it.
@@ -1971,7 +2341,10 @@ spec:
             _ts=$(cat "$pf/t-statuses" 2>/dev/null) || _ts=
             phase_at prefetch "${_tp:-${_ts:-$_t}}"
             phase_at statuses "${_ts:-$_t}"
-            phase_end loop
+            # An idle poll has no loop, not_offered, cleanup or write_back
+            # phase: their outputs keep "none", so they are not sampled, and
+            # ci_poller_polls_total counts the poll by its path.
+            [ "$path" = idle ] || phase_end loop
             # What GitHub answered the prefetch's cached reads (#893): 304 is an
             # ETag hit (#838), which costs no rate limit. And how many repos had
             # a token, and of those how many have no open PR.
@@ -1996,10 +2369,14 @@ spec:
             # The open PRs the 30-day quiet skip (#838) named this poll.
             stale_prs=0
             for repo in $repos; do
-              _n=$(jq 'length' "$(pf_dir "$repo")/stale" 2>/dev/null) || _n=0
+              _d=$(pf_dir "$repo")
+              # An idle poll's loop never ran: count them from the PR list.
+              [ -e "$_d/stale" ] || [ ! -s "$_d/pulls" ] || pr_stale "$repo" <"$_d/pulls" | awk '{ print $1 }' | jq -sc . >"$_d/stale" || true
+              _n=$(jq 'length' "$_d/stale" 2>/dev/null) || _n=0
               stale_prs=$((stale_prs + ${_n:-0}))
             done
             echo "$stale_prs" >/tmp/stale-prs
+            if [ "$path" = full ]; then
             # Not Offered: the open PRs of a repo CI can see but has no Check
             # for. Nothing else reads them, so this is only for the Run
             # Record, and it waits for the time that is left.
@@ -2028,9 +2405,10 @@ spec:
             # now under another key (a PR head pushed to the default branch
             # as it is keeps its PR's key). A stopped run still queued is
             # deleted too, as supersede does: Argo would keep it in the queue.
-            if [ "$seen_all" = 1 ] && [ "$keys" != '[]' ] && ! over 270; then
-              live=$(printf '%s' "$keys" | jq -r '.[]' | while IFS= read -r k; do
-                printf '%s' "$k" | sha1sum | cut -c1-40; done | jq -Rsc 'split("\n") | map(select(length > 0))')
+            if [ "$seen_all" = 1 ] && [ -s "$pf/keys" ] && ! over 270; then
+              # The keys are hashed already (heads_table).
+              live=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$pf/keys")
+              names=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$pf/names")
               for o in $(printf '%s' "$runs" | jq -c --argjson live "$live" --argjson names "$names" '.[]
                   | select((.labels["argo-ci/head"] // "") != ""
                     and (.labels["argo-ci/head"] as $k | $live | index($k) | not)
@@ -2091,6 +2469,7 @@ spec:
                 && echo "closed $old's Statuses: ci-janitor terminated it ($_why)" >&2
             done
             phase_end cleanup
+            fi
             # Expire the flaky list (its exits and deadlines), then write back
             # what changed: new and changed entries, and null for dropped
             # ones. Never fails the poll.
@@ -2104,6 +2483,7 @@ spec:
                   || echo "couldn't write the flaky list; next poll" >&2
               fi
             fi
+            if [ "$path" = full ]; then
             # The first sightings (direct route), written back as the flaky
             # list is: changed and new keys, and null for dropped ones.
             if [ -n "$seen_old" ] && [ -n "$seen_new" ] \
@@ -2123,7 +2503,17 @@ spec:
             # and are read in full. Answers are what GitHub said, whatever
             # the loop did with them, so a poll cut short still writes.
             if [ -n "$cache_old" ]; then
-              cache_new=$(for repo in $repos; do
+              # The runs fingerprint first, so the size cap never drops it.
+              # None when the Run Record was meant to get this pass's events
+              # and did not (down, or an event lost): with no fingerprint the
+              # next poll is full, so its Not Offered events go out again.
+              _rfp=$runs_fp
+              [ -z "$record_want" ] || record_on || { _rfp=; echo "run-record: events lost this pass; the next poll is a full pass" >&2; }
+              cache_new=$({ [ -z "$_rfp" ] || jq -nc --arg v "$_rfp" '{key: "_runs", value: $v}'
+                # When this full pass ran: the next polls are idle only for
+                # 10 minutes after it.
+                jq -nc --arg v "$(date +%s)" '{key: "_full", value: $v}'
+                for repo in $repos; do
                   d=$(pf_dir "$repo") cf=$(pf_cache "$repo")
                   if [ -s "$d/repo" ]; then
                     { for part in repo pulls commit history; do
@@ -2139,13 +2529,18 @@ spec:
                       done
                       if [ -e "$d/final" ]; then jq -Rsc '{final: (split("\n") | map(select(length > 0)) | unique)}' "$d/final"
                       else jq -c '{final: (.final // [])}' "$cf" 2>/dev/null; fi
+                      if [ -e "$d/phfinal" ]; then jq -sc '{phfinal: unique_by(.sha)}' "$d/phfinal"
+                      else jq -c '{phfinal: (.phfinal // [])}' "$cf" 2>/dev/null; fi
                       if [ -s "$d/stale" ]; then jq -c '{stale: .}' "$d/stale"
                       else jq -c '{stale: (.stale // [])}' "$cf" 2>/dev/null; fi
+                      # The history walk's last stop on CI's own Statuses.
+                      if [ -s "$d/walked" ]; then jq -Rc '{walked: (split("\n")[0])}' "$d/walked"
+                      else jq -c 'if .walked then {walked} else {} end' "$cf" 2>/dev/null; fi
                     } | jq -sc --arg k "$(printf '%s' "$repo" | tr / .)" '{key: $k, value: (add | tojson)}'
                   elif [ -s "$cf" ]; then
                     jq -Rc --arg k "$(printf '%s' "$repo" | tr / .)" '{key: $k, value: .}' "$cf"
                   fi
-                done | jq -sc 'reduce .[] as $e ({}; if ([.[] | length] | add // 0) + ($e.value | length) > 524288 then .
+                done; } | jq -sc 'reduce .[] as $e ({}; if ([.[] | length] | add // 0) + ($e.value | length) > 524288 then .
                     else .[$e.key] = $e.value end)') || cache_new=
               if [ -n "$cache_new" ] && [ "$(printf '%s' "$cache_new" | jq -cS .)" != "$(printf '%s' "$cache_old" | jq -cS .)" ]; then
                 printf '%s' "$cache_old" >"$pf/cache.old"
@@ -2156,6 +2551,7 @@ spec:
               fi
             fi
             phase_end write_back
+            fi
             jq -sc . /tmp/stopped.jsonl >/tmp/stopped
             printf '%s\n' "$out" | jq -c 'unique_by(.name)'
 

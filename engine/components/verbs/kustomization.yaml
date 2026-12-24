@@ -4,8 +4,10 @@
 # them on by listing this folder under `components:` and lists, in its own
 # ci-verbs-config patch, the apps that may be restarted and the namespaces
 # that may be read. It brings, together:
-#   - CronWorkflow ci-verbs (verbs.yaml): every 3 minutes, reads the comments
-#     of the Watched Repos from the last 2 hours, checks who wrote each and
+#   - CronWorkflow ci-verbs (verbs.yaml): on the Overlay's verbs-schedule
+#     (every 3 minutes by default, overlay-values.yaml), reads the comments
+#     of the Watched Repos from the last 2 hours (or twice the schedule's
+#     period, when that is longer), checks who wrote each and
 #     what it asks, and starts the verb's Workflow once per comment;
 #   - one WorkflowTemplate and one ServiceAccount per verb (templates.yaml,
 #     rbac.yaml): stop-run, restart, get, logs, diff and apply (apply is
@@ -25,3 +27,10 @@ resources:
   - verbs.yaml
 configurations:
   - kustomizeconfig.yaml
+# ci-verbs' schedule (the Overlay's verbs-schedule; its default is in
+# overlay-values.yaml). Here, not in the Engine's vars, so an Install
+# without this component has no var it never fills.
+vars:
+  - name: VERBS_SCHEDULE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.verbs-schedule}

@@ -100,6 +100,12 @@ def description(rnd):
     return rnd.choice(NAMES) + rnd.choice([': ', ': ', ':', ': : ']) + rnd.choice(RESTS)
 
 
+def epoch(ts):
+    """A GitHub time as epoch seconds, read as UTC as jq's fromdate reads it."""
+    from datetime import datetime, timezone
+    return datetime.strptime(ts, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
+
+
 def statuses(rnd, n_max=6, logins=('ci[bot]', 'pull-host-1[bot]')):
     ids = rnd.sample(range(1, 40), rnd.randint(0, n_max))
     out = [{'id': i, 'context': rnd.choice(['argo-ci/all'] * 3 + ['argo-ci/a', 'argo-ci/b']),
@@ -163,13 +169,30 @@ class RouteGateTests(unittest.TestCase):
         return [o for o, _ in batch(['route_gate'],
                                     'printf "%s" "$1" | route_gate "$2" "$3" /tmp/route-gate-mine.$$ "$4"', cases)]
 
+    def held_commit(self, rnd):
+        """A commit the pull host claimed 16 to 79 minutes ago and still refreshes,
+        with a few Check posts, and at times a final or a takeover, in between."""
+        first, last = rnd.randint(16, 79), rnd.randint(0, 14)
+        posts = [(m, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 'pull-host-1[bot]')
+                 for m in {*range(first, last, -5), last}]
+        for _ in range(rnd.randint(0, 3)):
+            posts.append((rnd.randint(0, first), rnd.choice(['argo-ci/a', 'argo-ci/b']),
+                          rnd.choice(['pending', 'success', 'failure']), 'x',
+                          rnd.choice(['pull-host-1[bot]', 'ci[bot]'])))
+        if rnd.random() < 0.3:
+            state, desc = rnd.choice([('failure', 'Not passed: a'), ('pending', 'cluster: took over from pull-host-1')])
+            posts.append((rnd.randint(last + 1, first), 'argo-ci/all', state, desc, 'ci[bot]'))
+        posts.sort(key=lambda p: -p[0])   # oldest first, so a higher id is newer
+        return [self.st(i, c, state, desc, m, login) for i, (m, c, state, desc, login) in enumerate(posts, 1)][::-1]
+
     def test_inv_d3_gate_rules(self):
         rnd = random.Random(SEED)
-        now = 1795924800  # 2026-11-29T01:20:00Z
+        now = self.NOW
         cases, meta = [], []
-        for _ in range(CASES):
-            both = [dict(s, created_at=f'2026-11-29T00:{rnd.randint(0, 59):02d}:00Z')
-                    for s in statuses(rnd, 8, ('pull-host-1[bot]', 'ci[bot]'))]   # ids unique, as GitHub's are
+        drawn = [[dict(s, created_at=self.at(rnd.randint(1, 80)))
+                  for s in statuses(rnd, 8, ('pull-host-1[bot]', 'ci[bot]'))] for _ in range(CASES)]
+        # Drawn alone, almost no commit has a young claim on an old streak.
+        for both in drawn + [self.held_commit(rnd) for _ in range(CASES // 2)]:   # ids unique, as GitHub's are
             bak = [s for s in both if s['creator']['login'] == 'pull-host-1[bot]']
             mine = [s for s in both if s['creator']['login'] == 'ci[bot]']
             if not bak:   # the poller calls route_gate only when the pull host has posted
@@ -177,6 +200,7 @@ class RouteGateTests(unittest.TestCase):
             owner = rnd.choice(['cluster', 'pull-host-1', ''])
             cases.append([json.dumps(bak), json.dumps(mine), owner, str(now)])
             meta.append((bak, mine, owner))
+        young = set()
         for (bak, mine, owner), got in zip(meta, self.gate(cases)):
             ctx = json.dumps({'bak': bak, 'mine': mine, 'owner': owner})
             self.assertIn(got, {'ours', 'done', 'stale', 'subset', 'fresh'}, ctx)
@@ -192,12 +216,116 @@ class RouteGateTests(unittest.TestCase):
                 # INV-D3a: a final (or absent) argo-ci/all is never taken over.
                 self.assertEqual(got, 'done', ctx)
             bak_all = [s for s in bak if s['context'] == 'argo-ci/all']
-            if bak_all and got == 'stale':
-                # INV-D3b: never stale while the pull host's newest claim is under 30 minutes old.
-                from datetime import datetime, timezone
-                # UTC, as jq's fromdate reads it, whatever the machine's zone.
-                t = datetime.strptime(bak_all[0]['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
-                self.assertGreaterEqual(now - t, 1800, ctx)
+            if bak_all and got != 'done' and now - epoch(bak_all[0]['created_at']) < 900:
+                # INV-D3b: while the pull host's newest claim is under 15 minutes old, the commit is
+                # taken over exactly when its claim streak is 30 minutes old and no Check result,
+                # the pull host's or CI's own, came for 15.
+                frm = max([s['id'] for s in bak + mine if s['context'] == 'argo-ci/all' and (
+                    s['state'] != 'pending' or ': took over from ' in (s['description'] or ''))] or [0])
+                streak = [epoch(s['created_at']) for s in bak_all if s['state'] == 'pending' and s['id'] > frm]
+                results = [epoch(s['created_at']) for s in bak + mine if s['context'] != 'argo-ci/all'
+                           and s['state'] != 'pending' and s['id'] > frm]
+                due = bool(streak) and now - min(streak) >= 1800 and now - max(results + [min(streak)]) >= 900
+                self.assertEqual(got in ('stale', 'stalled'), due, ctx)
+                young.add(due)
+        self.assertEqual(young, {True, False}, 'no commit with a young claim was drawn on one side of the rule')
+
+    NOW = 1795915200  # 2026-11-29T01:20:00Z, the now every gate test but INV-D5's passes
+
+    def at(self, minutes_ago):
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(self.NOW - minutes_ago * 60, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    def st(self, i, context, state, desc, minutes_ago, login='pull-host-1[bot]'):
+        return {'id': i, 'context': context, 'state': state, 'description': desc,
+                'creator': {'login': login}, 'created_at': self.at(minutes_ago)}
+
+    def one(self, bak, mine=(), owner='pull-host-1'):
+        bak = sorted(bak, key=lambda s: -s['id'])
+        return self.gate([[json.dumps(bak), json.dumps(sorted(mine, key=lambda s: -s['id'])), owner, str(self.NOW)]])[0]
+
+    def test_a_queued_commit_kept_alive_by_refreshes_is_taken_over(self):
+        # A pull host refreshed the claim every 5 minutes while the Checks sat queued on a
+        # stalled lane; the last result landed 40 minutes ago.
+        bak = [self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed 00:00:00Z', 45),
+               self.st(2, 'argo-ci/a', 'success', 'nothing changed', 40)]
+        bak += [self.st(3 + k, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 40 - 5 * k) for k in range(8)]
+        self.assertEqual(self.one(bak), 'stale')
+
+    def test_a_long_commit_that_keeps_posting_results_is_left_alone(self):
+        bak = [self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 45),
+               self.st(2, 'argo-ci/a', 'success', 'passed', 10),
+               self.st(3, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 2)]
+        self.assertEqual(self.one(bak), 'fresh')
+
+    def test_a_pending_post_on_a_check_is_not_a_result(self):
+        # Only a final state on a Check shows the lane moving; a pending post
+        # (Waiting for its shards) can come from a commit that never starts.
+        bak = [self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 45),
+               self.st(2, 'argo-ci/a', 'success', 'passed', 40),
+               self.st(3, 'argo-ci/b', 'pending', 'Waiting for its shards', 5),
+               self.st(4, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 2)]
+        self.assertEqual(self.one(bak), 'stale')
+
+    def test_a_young_claim_is_left_alone(self):
+        bak = [self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 20),
+               self.st(2, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 3)]
+        self.assertEqual(self.one(bak), 'fresh')
+
+    def test_a_rerun_after_a_final_counts_its_streak_from_the_final(self):
+        bak = [self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 180),
+               self.st(2, 'argo-ci/a', 'failure', 'failed', 170),
+               self.st(3, 'argo-ci/all', 'failure', '1 of 1 failed', 170),
+               self.st(4, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 10),
+               self.st(5, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 4)]
+        self.assertEqual(self.one(bak), 'fresh')
+
+    def test_a_claim_with_no_refresh_for_15_minutes_is_stale(self):
+        bak = [self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 16)]
+        self.assertEqual(self.one(bak), 'stale')
+
+    def test_inv_d5_stalled_rules(self):
+        # INV-D5: stalled exactly when nothing before it applies and the
+        # commit's newest posts are an unbroken run of the pull host's "<name>: claimed" refreshes
+        # on argo-ci/all whose oldest is 90 minutes old; any post of CI's own breaks the run
+        # Times spread over three hours, so every answer occurs.
+        from datetime import datetime, timezone
+        rnd = random.Random(SEED + 5)
+        base = self.NOW - 4800  # 2026-11-29T00:00:00Z
+        now = base + 3 * 3600
+        ts = lambda s: datetime.strptime(s['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
+        cases, meta = [], []
+        for _ in range(CASES):
+            both = statuses(rnd, 8, ('pull-host-1[bot]', 'ci[bot]'))
+            for s in both:
+                if s['context'] == 'argo-ci/all' and rnd.random() < 0.5:
+                    s['state'], s['description'] = 'pending', 'pull-host-1: claimed 00:00:00Z'
+            stamps = sorted((rnd.randint(0, 3 * 3600) for _ in both), reverse=True)
+            for s, t in zip(both, stamps):   # newest first, as GitHub lists them: a higher id is newer
+                s['created_at'] = datetime.fromtimestamp(base + t, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            bak = [s for s in both if s['creator']['login'] == 'pull-host-1[bot]']
+            # Half the commits have no post of CI's own, which would break most runs.
+            keep = rnd.random() < 0.5
+            mine = [s for s in both if s['creator']['login'] == 'ci[bot]' and keep]
+            if not bak:   # the poller calls route_gate only when the pull host has posted
+                continue
+            owner = rnd.choice(['pull-host-1', ''])
+            cases.append([json.dumps(bak), json.dumps(mine), owner, str(now)])
+            meta.append(sorted(bak + mine, key=lambda s: s['id'], reverse=True))
+        seen = set()
+        for both, got in zip(meta, self.gate(cases)):
+            seen.add(got)
+            ctx = json.dumps(both)
+            run = []   # the commit's newest posts while they are the pull host's claim refreshes
+            for s in both:
+                c = claim_of(s)
+                if s['creator']['login'] != 'pull-host-1[bot]' or s['state'] != 'pending' or not c or c[1]:
+                    break
+                run.append(s)
+            due = bool(run) and now - ts(run[-1]) >= 5400
+            if got in ('stalled', 'fresh'):
+                self.assertEqual(got == 'stalled', due, ctx)
+        self.assertTrue({'stalled', 'fresh', 'stale', 'done'} <= seen, seen)
 
 
 class RoutePutbackTests(unittest.TestCase):
@@ -305,6 +433,13 @@ class SummaryTests(unittest.TestCase):
         got = self.summarise([[run, parent, 'CI broke: see the run', raw] for run, parent, raw in cases])
         for (run, parent, raw), (state, msg) in zip(cases, got):
             self.check(run, parent, [], state, msg, raw=raw)
+
+    def test_inv_s2_anything_but_a_list_is_ci_broke(self):
+        raws = ['', '{"message": "Bad credentials"}', '[{"state": "success"}', '[] []', 'null', '"x"',
+                '[1, 2]', '[[]]', '[{"context": "argo-ci/a", "state": "success"}] trailing']
+        got = self.summarise([['Succeeded', '', 'CI broke: see the run', r] for r in raws])
+        for raw, (state, msg) in zip(raws, got):
+            self.check('Succeeded', '', None, state, msg, raw=raw)
 
 
 class PriorityTests(unittest.TestCase):

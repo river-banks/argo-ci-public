@@ -2,7 +2,7 @@
 # Runs the Product's unit tests that need no Docker, each the way it needs to
 # be run: the flat Python tests from tests/, the folders whose run.sh
 # runs them in this shell, and the past-bug properties. The Docker tests
-# (render, poller, setup, VM Lane) have their own run.sh; see README.md.
+# (render, setup, VM Lane) have their own run.sh; see README.md.
 #
 #   tests/run-unit.sh
 set -uo pipefail
@@ -24,6 +24,7 @@ step "run record" tests/argo_ci_run_record/run.sh
 step "pane" tests/argo_ci_pane/run.sh
 step "shards" tests/argo_ci_shards/run.sh
 step "performance" env ARGO_CI_PERFORMANCE_HERE=1 tests/argo_ci_performance/run.sh
+step "poller, rerun and janitor" env ARGO_CI_POLLER_HERE=1 tests/argo_ci_poller/run.sh
 # The past-bug properties need Hypothesis at the version they were written
 # for; without it they are skipped, not failed.
 if python3 -c 'import sys, hypothesis, yaml; sys.exit(hypothesis.__version__ != "6.122.3")' 2>/dev/null; then

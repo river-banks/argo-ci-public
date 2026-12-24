@@ -1062,5 +1062,78 @@ class TokenAlwaysRevoked(unittest.TestCase):
         self.assertNotEqual(code, 0, err)
         self.assertEqual(revoked, [f'tok{i}' for i in range(n)], f'exit {code}\n{err}')
 
+
+# --- a commit's vm Checks with the VM Lane off ---------------------------------
+
+def _record_events():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('record_events_harness_vm', props.HERE.parent / 'test_ci_record_events.py')
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+
+    class Scripts(dict):
+        # Older Engines had no record.sh or dep-reason.sh; their steps never sourced them.
+        def __missing__(self, key):
+            return ''
+
+    m.SCRIPTS = Scripts(props.docs(props.engine('scripts.yaml'))[0]['data'])
+    clone = props.template('repo-ci.yaml', 'clone')
+    # Older clone steps installed their tools with apk; there is none here.
+    m.CLONE = dict(clone, script=dict(clone['script'], source='apk() { :; }\n' + clone['script']['source']))
+    return m
+
+
+_check_names = st.text('abcdefghijklmnopqrstuvwxyz', min_size=2, max_size=8).filter(
+    lambda n: n not in ('docs', 'all', 'fast', 'setup'))
+# A Check's paths: none (always needed), ones the pull request changes, ones it doesn't.
+_check_paths = st.sampled_from(['', 'docs/**', '**.go'])
+
+
+class VmLaneOffProperties(unittest.TestCase):
+    """With the VM Lane off, a vm Check a commit needs fails on its own."""
+
+    @settings(max_examples=15)
+    @given(st.dictionaries(_check_names, st.tuples(st.sampled_from(['plain', 'vm']), _check_paths),
+                           min_size=1, max_size=4),
+           st.sampled_from(['', 'off', 'on']))
+    def test_each_vm_check_a_commit_needs_gets_its_own_failure_while_the_lane_is_off(self, checks, vm_lane):
+        # 215 (c94e6c1a): with the VM Lane off the setup step skipped every
+        # vm Check and posted one argo-ci/vm-lane Status for them all, which
+        # argo-ci/all left out: a commit whose only failing Check needed a
+        # VM could sum to green without it ever running. Now each vm Check
+        # the commit needs (its paths checked first) gets its own failed
+        # "VM lane not available" Status and does not start, so argo-ci/all
+        # can't pass without it; a vm Check whose paths the commit doesn't
+        # touch gets nothing. With the lane on, every needed vm Check starts
+        # and none is told the lane is not there.
+        h = _record_events()
+        # plain and vm: the Lanes every Engine since the VM Lane has had.
+        files = {f'octo-org.octo-repo.{n}.sh': h.check_file(lane=lane, paths=paths) for n, (lane, paths) in checks.items()}
+        files['octo-org.octo-repo.docs.sh'] = h.check_file(paths='docs/**')
+        rx = h.Receiver()
+        try:
+            r, status, ran = h.run_clone(rx.url, files, {'docs/guide.md': 'changed'},
+                                         {'README.md': 'x', 'pyproject.toml': '[project]'}, vm_lane=vm_lane)
+        finally:
+            rx.close()
+        self.assertEqual(r.returncode, 0, (r.stderr + r.stdout)[-2000:])
+        on = vm_lane == 'on'
+        started = {c['name'] for c in ran}
+        said = [l.split('|', 2) for l in status]
+        for n, (lane, paths) in checks.items():
+            mine = [(state, text) for state, ctx, text in said if ctx == f'argo-ci/{n}']
+            needed = paths != '**.go'
+            if lane == 'vm' and needed and not on:
+                self.assertEqual(mine, [('failure', 'VM lane not available')],
+                                 f'{n}: a needed vm Check with the lane off\nstatuses {status}\n{r.stdout[-1500:]}')
+                self.assertNotIn(n, started, f'{n} started though the VM Lane is off')
+            else:
+                self.assertNotIn(('failure', 'VM lane not available'), mine, f'{n} ({lane}, {paths!r}, lane {vm_lane!r})')
+            if lane == 'vm' and needed and on:
+                self.assertIn(n, started, f'{n}: a needed vm Check with the lane on did not start\n{r.stdout[-1500:]}')
+            if not needed:
+                self.assertNotIn(n, started, f'{n} started though the commit does not touch its paths')
+
+
 if __name__ == '__main__':
     unittest.main()

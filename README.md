@@ -34,8 +34,8 @@ A minimal Overlay's `kustomization.yaml`:
 
 ```yaml
 resources:
-  - https://github.com/river-banks/argo-ci-engine//engine?ref=v0.3.3
-  - https://github.com/river-banks/argo-ci-engine//run-record?ref=v0.3.3
+  - https://github.com/river-banks/argo-ci-engine//engine?ref=v0.3.4
+  - https://github.com/river-banks/argo-ci-engine//run-record?ref=v0.3.4
   - ci-github-app.yaml   # however the Install makes that Secret
 ```
 
@@ -61,7 +61,8 @@ tests/argo_ci_properties/prove.py       each past-bug property fails before its 
                                         (the properties themselves run in run-unit.sh; Hypothesis 6.122.3)
 tests/argo_ci_render/run.sh             renders the Engine alone and each sample Overlay, runs every rule
                                         (ARGO_CI_RENDER_HERE=1 installs the tools in this shell instead of Docker)
-tests/argo_ci_poller/run.sh             poller, rerun and janitor against fakes (Docker)
+tests/argo_ci_poller/run.sh             poller, rerun and janitor against fakes (Docker, or
+                                        ARGO_CI_POLLER_HERE=1 to run in this shell, as run-unit.sh does)
 tests/argo_ci_run_record/run.sh         Run Record API against a real Postgres
 tests/argo_ci_pane/run.sh               the Pane's page (Node 22 or newer)
 tests/argo_ci_setup/run.sh              the CI App wizard (Docker)

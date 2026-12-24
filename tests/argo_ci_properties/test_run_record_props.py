@@ -309,5 +309,103 @@ class RouterDependencyProperties(unittest.TestCase):
         self.assertEqual(json.loads(out['deps']), {'kubernetes-api': want},
                          f'make {make} {message!r}, get {get}\n{r.stdout[-1500:]}')
 
+
+# --- what the github step tells the Run Record against what it posts ----------
+
+_events_spec = importlib.util.spec_from_file_location('record_events_harness', props.HERE.parent / 'test_ci_record_events.py')
+record_events = importlib.util.module_from_spec(_events_spec)
+_events_spec.loader.exec_module(record_events)
+record_events.SCRIPTS = _Scripts(props.docs(props.engine('scripts.yaml'))[0]['data'])
+
+
+def _github_template():
+    # The github step moved from repo-ci.yaml to ci-report.yaml.
+    for name in ('ci-report.yaml', 'repo-ci.yaml'):
+        try:
+            return props.template(name, 'github')
+        except (FileNotFoundError, KeyError):
+            continue
+    raise KeyError('no github template in ci-report.yaml or repo-ci.yaml')
+
+_words = st.text(st.characters(min_codepoint=32, max_codepoint=126, blacklist_characters='{}\\'), max_size=40)
+report_rc = st.one_of(st.just('0'), st.integers(1, 255).map(str), st.sampled_from(['', 'x', '1a', '-1']))
+report_why = st.one_of(st.just(''), _words,
+                       st.text('0123456789abcdef', min_size=7, max_size=40).map(lambda h: 'superseded by ' + h),
+                       _words.map(lambda w: 'Did not run: ' + w))
+
+
+def entry_for(state, description):
+    """The Entry a Check's Status means: (type, report_only, reason_code)."""
+    if state == 'error':
+        if description.startswith('superseded by '):
+            return 'stopped', None, 'newer_commit'
+        return 'broke', False, None
+    if state == 'failure':
+        return 'failed', False, None
+    if description.startswith('Report only, not enforced: Failed'):
+        return 'failed', True, None
+    if description.startswith('Report only, not enforced: '):
+        return 'broke', False, None
+    if description.startswith('Flaky (quarantined)'):
+        return 'failed', True, None
+    return 'passed', None, None
+
+
+class EntrySaysItsStatusProperties(unittest.TestCase):
+    """Whatever a Check's report posts to GitHub, the Run Record is told the
+    same result, once."""
+
+    @settings(max_examples=40)
+    @given(report_rc, report_why, st.sampled_from(['enforce', 'report']), st.booleans(),
+           st.one_of(st.just(''), st.integers(1, 3600).map(str)),
+           st.sampled_from(['pull/7', 'pull/7/head', 'heads/main', 'main']), st.sampled_from(['1', '1', '0', '']))
+    def test_every_reported_status_is_one_entry_with_the_same_result(self, rc, why, ring_mode, flaky, started, ref,
+                                                                       send):
+        # 6608de43 (#645): the Engine had the sender (record.sh) but no step
+        # called it, so the Run Record never heard a Check's result while
+        # GitHub showed its Status: no Entry said anything. Now each Status the report
+        # posts is sent as an event from the code that posts it: exactly one
+        # result for the Check (after at most one Running, when its pod's
+        # start is known), whose type is the Status's real meaning: a pass
+        # is passed; a failure is failed, report_only when a soft Ring or the
+        # Flaky list turned it into a success; a Check that never ran is
+        # broke, or stopped for a newer commit when the stale gate said so.
+        # Only a pull request has an Entry, and with sending off no call is
+        # made at all.
+        record_events.GITHUB = _github_template()
+        rx = record_events.Receiver()
+        try:
+            r, lines, _ = record_events.run_github(
+                rx.url, 'report', send=send, ref=ref, ring_mode=ring_mode, flaky='1' if flaky else '', check='lint',
+                rc=rc, why=why, started=str(record_events.CREATED + int(started)) if started else '')
+            got = record_events.events(rx)
+        finally:
+            rx.close()
+        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        mine = [l.split('|', 2) for l in lines if l.split('|', 2)[1:2] == ['argo-ci/lint']]
+        self.assertTrue(mine, f'no Status for the Check\n{r.stdout[-1500:]}')
+        if send != '1':
+            self.assertEqual(rx.requests, [], 'record-send is off, yet the Run Record was called')
+            return
+        if not ref.startswith('pull/'):
+            self.assertEqual(got, [], f'a branch commit has no Entry, yet {got!r} was sent')
+            return
+        state, _, description = mine[-1]
+        want_type, want_ro, want_code = entry_for(state, description)
+        results = [e for e in got if e.get('check') == 'lint' and e.get('type') != 'running']
+        running = [e for e in got if e.get('check') == 'lint' and e.get('type') == 'running']
+        self.assertEqual(len(results), 1, f'Status {state} {description!r}: want one result event, got {got!r}')
+        [e] = results
+        self.assertEqual(e['type'], want_type, f'Status {state} {description!r}, Entry {e!r}')
+        if want_ro is not None:
+            self.assertIs(e.get('report_only'), want_ro, f'Status {state} {description!r}, Entry {e!r}')
+        if want_code is not None:
+            self.assertEqual(e.get('reason_code'), want_code, f'Status {state} {description!r}, Entry {e!r}')
+        self.assertEqual((e.get('head'), str(e.get('pr'))), (record_events.SHA, '7'), repr(e))
+        self.assertLessEqual(len(running), 1, repr(got))
+        if running:
+            self.assertLess(got.index(running[0]), got.index(e), f'Running came after the result: {got!r}')
+
+
 if __name__ == '__main__':
     unittest.main()

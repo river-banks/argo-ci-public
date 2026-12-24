@@ -10,9 +10,7 @@
 # Performance, Failures, Investigate and Resolution, then Resources (the
 # performance loop, spec #356; Startup and cache waits for its metrics), then Host (any
 # pull-agent host, ADR 0015), then Activity and savings (what ran, and what
-# the same minutes would cost on GitHub-hosted runners), then Speed before and
-# after (ADR 0023: reads the Install's argo_ci:baseline:* and argo_ci:tweak:*
-# rules, which the Overlay holds). Failures keeps
+# the same minutes would cost on GitHub-hosted runners). Failures keeps
 # History's uid and file name, so alert links and bookmarks still land. Each
 # becomes a ConfigMap the Grafana dashboard sidecar picks up (label
 # grafana_dashboard: "1") into the "Argo CI" folder; the datasource and
@@ -76,10 +74,6 @@ configMapGenerator:
     namespace: $(CI_NAMESPACE)
     files:
       - argo-ci-savings.json=dashboards/savings.json
-  - name: argo-ci-dashboard-speed-before-after
-    namespace: $(CI_NAMESPACE)
-    files:
-      - argo-ci-speed-before-after.json=dashboards/speed-before-after.json
 generatorOptions:
   labels:
     grafana_dashboard: "1"

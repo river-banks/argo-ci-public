@@ -51,3 +51,6 @@ argo_workflows_ci_poller_github_requests_total
 argo_workflows_ci_poller_repos
 # Open PRs the last poll skipped as quiet (stale-pr-days, #838).
 argo_workflows_ci_poller_stale_prs
+# Find steps by path (#34): idle (nothing new and nothing carried over, so
+# no loop, not_offered, cleanup or write_back) or full.
+argo_workflows_ci_poller_polls_total

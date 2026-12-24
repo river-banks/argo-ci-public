@@ -2,28 +2,21 @@
 by ci-reconciler): over many sweeps with time passing between them, what it
 always ends up doing and what it never does.
 
-The fake Kubernetes is tests/argo_ci_poller/test_janitor.py's (its cluster,
-handler and object builders). Here it listens on localhost on a high port
-with its own certificate, so no root, no port 443 and no /etc/hosts entry
-are needed; the script's API address, service account folder and
-/ci-scripts are pointed at it and at temp folders. Between sweeps the
-Workflow PATCHes the script made are applied (JSON merge patch), deleted
-pods go, and every timestamp moves back, as if minutes had passed.
+The fake Kubernetes and the Box the script runs in (its paths and ports,
+moved to where any user can have them: tests/argo_ci_poller/podbox.py) are
+tests/argo_ci_poller/test_janitor.py's (its cluster, handler and object
+builders). Between sweeps the Workflow PATCHes the script made are applied
+(JSON merge patch), deleted pods go, and every timestamp moves back, as if
+minutes had passed.
 
 Each property names the bug it would have caught (bugs.tsv); prove.py runs
 it on the code from just before that bug's fix and expects it to fail."""
 import importlib.util
 import json
-import os
 import re
-import shutil
-import socket
-import subprocess
 import sys
-import tempfile
 import unittest
 from datetime import datetime, timedelta
-from pathlib import Path
 
 from hypothesis import assume, example, given, settings, strategies as st
 
@@ -33,44 +26,20 @@ sys.path.insert(0, str(props.HERE.parent / 'argo_ci_poller'))
 _spec = importlib.util.spec_from_file_location('janitor_harness', props.HERE.parent / 'argo_ci_poller/test_janitor.py')
 J = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(J)
-import fakes  # noqa: E402
 
 cluster = J.cluster
-TMP = Path(tempfile.mkdtemp(prefix='janitor-props-'))
-SA = TMP / 'sa'
-SCRIPTS = TMP / 'ci-scripts'
-PORT = None
 ISO = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
 EPOCH_MARKS = ('argo-ci/orphan-since', 'argo-ci/stalled-since', 'argo-ci/clear')
 
 
+# The fakes and their Box, new for each module that sweeps (this one,
+# test_pods_props and test_queue_props can all run in one process).
+setUpModule, tearDownModule = J.setUpModule, J.tearDownModule
+
+
 def deps_file():
-    """The sweep's `deps` output (janitor.yaml's /tmp/deps), in TMP. Read
-    when used: test_pods_props and test_queue_props swap TMP."""
-    return TMP / 'deps'
-
-
-def tearDownModule():
-    # The fake service account token and key: never leave them behind.
-    shutil.rmtree(TMP, ignore_errors=True)
-
-
-def setUpModule():
-    global PORT
-    SA.mkdir()
-    SCRIPTS.mkdir()
-    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                    '-keyout', str(TMP / 'kube.key'), '-out', str(SA / 'ca.crt'), '-subj', '/CN=localhost',
-                    '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], check=True, capture_output=True)
-    (SA / 'token').write_text(fakes.SA_TOKEN)
-    (SA / 'namespace').write_text(J.CI_NS)
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        PORT = s.getsockname()[1]
-    fakes.serve(J.handler(), PORT, str(SA / 'ca.crt'), str(TMP / 'kube.key'))
-    (TMP / 'bin').mkdir()
-    (TMP / 'bin/sleep').write_text('#!/bin/sh\nexit 0\n')
-    (TMP / 'bin/sleep').chmod(0o755)
+    """The sweep's `deps` output (janitor.yaml's /tmp/deps)."""
+    return J.box.path('/tmp/deps')
 
 
 def janitor():
@@ -86,13 +55,10 @@ def janitor():
     return spec, script, text
 
 
-def sweep(**parameters):
+def sweep(prometheus='', **parameters):
     """One run of the janitor with its CronWorkflow's parameters and these
     overrides (wedge check off, as test_janitor.py's sweeps do)."""
-    for name in ('record.sh', 'dep-reason.sh'):
-        data = props.docs(props.engine('scripts.yaml'))[0]['data']
-        if name in data:
-            (SCRIPTS / name).write_text(data[name])
+    J.mount_scripts(props.docs(props.engine('scripts.yaml'))[0]['data'])
     spec, script, text = janitor()
     params = {p['name']: J.fill(str(p.get('value', ''))) for p in spec.get('arguments', {}).get('parameters', [])}
     params.update({'wedge-after': 'off', 'dry-run': 'false'})
@@ -102,20 +68,10 @@ def sweep(**parameters):
         m = re.fullmatch(r'\{\{workflow\.parameters\.([\w-]+)\}\}', str(e.get('value', '')))
         env[e['name']] = params.get(m[1], '') if m else J.fill(str(e.get('value', ''))) \
             if str(e.get('value', '')).startswith('$(') else 'ci-janitor-props'
-    # The pod installs curl and jq; here they are on PATH. Every version's
-    # install line goes, however it was worded.
-    text = re.sub(r'^.*\bapk add\b.*$', ':', text, flags=re.M)
-    text = (text.replace('https://kubernetes.default.svc', f'https://localhost:{PORT}')
-            .replace('/var/run/secrets/kubernetes.io/serviceaccount', str(SA))
-            .replace('/ci-scripts/', f'{SCRIPTS}/')
-            .replace('/tmp/deps', str(deps_file())))
     # A pod starts with no notes and no deps output of its own.
-    for f in (TMP / 'notes', deps_file()):
+    for f in (J.box.path('/tmp/dep-notes'), deps_file()):
         f.unlink(missing_ok=True)
-    # The janitor pod is stock Alpine: busybox ash where it is installed (#827).
-    r = subprocess.run(props.shells()[0], input=J.fill(text), text=True, capture_output=True, timeout=300,
-                       env={'PATH': f'{TMP}/bin:{os.environ["PATH"]}', 'HOME': str(TMP), **env,
-                            'PROMETHEUS_URL': '', 'RECORD_RETRY_DELAY': '0', 'DEP_NOTES': str(TMP / 'notes')})
+    r = J.box.run(J.fill(text), timeout=300, **{**env, 'PROMETHEUS_URL': prometheus, 'RECORD_RETRY_DELAY': '0'})
     if r.returncode != 0:
         # An error, not a failed property: a janitor that crashed proves nothing.
         raise RuntimeError(f'janitor exited {r.returncode}:\n{r.stderr[-3000:]}')

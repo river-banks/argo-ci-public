@@ -93,6 +93,19 @@ data:
   poller-interval-seconds: "120"
   janitor-interval-seconds: "600"
   pull-agent-interval-seconds: "60"
+  # $(POLLER_SCHEDULE), $(RERUN_SCHEDULE) and $(VERBS_SCHEDULE): the cron
+  # schedules of github-poller, ci-rerun and ci-verbs (one five-field cron
+  # line each, in the controller's time zone). poller-interval-seconds must
+  # follow poller-schedule: twice its period (a poll that runs over its slot
+  # skips the next), so "*/2 * * * *" wants "240". ci-rerun and ci-verbs
+  # have no interval of their own in ArgoCIComponentStale. github-poller's
+  # start repo moves one a poll by poller-schedule's period, so keep it
+  # "* * * * *" or "*/N * * * *". verbs-schedule is supported up to every
+  # 6 hours: ci-verbs reads twice its period of comments, 2 to 12 hours, and
+  # an unknown line gets 12 (a verb's Workflow, its record, lasts 24 hours).
+  poller-schedule: "* * * * *"
+  rerun-schedule: "*/3 * * * *"
+  verbs-schedule: "*/3 * * * *"
   # $(TIER_URGENT), $(TIER_CI_MAIN) and $(TIER_NORMAL): the numbers of the
   # three Priority Tiers (ADR 0014), as Argo priorities. Urgent is the
   # highest and Normal the lowest; Urgent > CI Main > Normal > 0. The

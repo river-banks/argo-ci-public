@@ -59,8 +59,9 @@ metadata:
   name: ci-rerun
   namespace: $(CI_NAMESPACE)
 spec:
+  # The Overlay's rerun-schedule (README.md, Overlay contract).
   schedules:
-    - "*/3 * * * *"
+    - "$(RERUN_SCHEDULE)"
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 60
   successfulJobsHistoryLimit: 1
@@ -374,9 +375,11 @@ spec:
             # are never looked up, each login at most once, and at most 5
             # per poll, so comment spam can't spend CI's GitHub calls.
             # asked AGE: only a comment at least AGE seconds old (default 0).
+            # The comments come from one read of the whole repo's (#34,
+            # pr_comments), not one read per PR.
             asked() {
               [ -n "$pr" ] && printf '%s' "$h" | jq -e --arg t "$newest" '.updated > $t' >/dev/null || return 0
-              gh_api GET "/repos/$repo/issues/$pr/comments?per_page=100&since=$newest" \
+              pr_comments \
                 | jq -r --arg t "$newest" --argjson age "${1:-0}" --argjson now "$(date +%s)" '[.[]
                     | select(.created_at > $t
                       and ($age == 0 or (.created_at | fromdate) <= $now - $age)
@@ -397,6 +400,44 @@ spec:
                     echo "$cid"
                     break
                   done; } || true
+            }
+            # pr_comments: the comments on PR $pr since $newest, as one JSON
+            # list. Every comment of the repo since the oldest $newest of its
+            # PRs that may hold a new one (rc_since, worked out from the
+            # Statuses read up front) is read once a sweep, newest first, a
+            # page of 100 at a time, before the repo's heads are looked at and
+            # only when a PR needs it (#34): a sweep made one read per PR. The
+            # loop's "covered" says the read holds every comment this PR can
+            # need. Otherwise (its Statuses were not read up front, the read
+            # failed, or it stopped at 1000 comments before reaching this
+            # PR's $newest) it reads the PR's own comments, as before.
+            pr_comments() {
+              if [ "${covered:-0}" = 1 ]; then
+                jq -sc --arg n "/issues/$pr" 'map(select((.issue_url // "") | endswith($n)))' "$prefetch/comments"
+                return
+              fi
+              gh_api GET "/repos/$repo/issues/$pr/comments?per_page=100&since=$newest"
+            }
+            # repo_comments: that read, into $prefetch/comments, one comment a
+            # line. Past 10 pages it stops and keeps what it read: rc_oldest
+            # is then the updated_at of the oldest comment read, and every
+            # comment updated after it was read, so a PR whose $newest is at
+            # or after it is still covered (#34: it read ten pages and threw
+            # them all away). Returns 1 if a read failed.
+            repo_comments() {
+              : >"$prefetch/comments"
+              rc_oldest=
+              _p=1
+              while [ "$_p" -le 10 ]; do
+                _c=$(gh_api GET "/repos/$repo/issues/comments?since=$rc_since&sort=updated&direction=desc&per_page=100&page=$_p") || return 1
+                printf '%s' "$_c" | jq -c '.[]' >>"$prefetch/comments" || return 1
+                [ "$(printf '%s' "$_c" | jq length)" -ge 100 ] || return 0
+                _p=$((_p + 1))
+              done
+              rc_oldest=$(jq -rs 'map(.updated_at // .created_at) | min // empty' "$prefetch/comments") || return 1
+              [ -n "$rc_oldest" ] || return 1
+              echo "$repo: over 1000 comments since $rc_since; a PR whose last run is older than $rc_oldest reads its own" >&2
+              return 0
             }
             # ack REPO REF WHY TEXT: answers a /argo-ci rerun comment on the
             # PR. A commit status wakes no one; a PR comment does, through
@@ -603,9 +644,8 @@ spec:
               prefetch=$(mktemp -d)
               cp "$pfd"/st/* "$prefetch"/ 2>/dev/null || true
               n=0
-              for h in $heads; do
+              for sha in $(printf '%s\n' "$heads" | jq -r .sha); do
                 over 150 && break
-                sha=$(printf '%s' "$h" | jq -r .sha)
                 [ -s "$prefetch/$sha" ] && continue
                 { ci_statuses "$repo" "$sha" "$(who_for "$repo")" >"$prefetch/$sha.tmp" 2>"$prefetch/$sha.err" \
                     && mv "$prefetch/$sha.tmp" "$prefetch/$sha"; } &
@@ -614,11 +654,60 @@ spec:
               done
               wait
               cat "$prefetch"/*.err 2>/dev/null | head -c 1000 | sed "s|^|statuses $repo: |" >&2 || true
-              for h in $heads; do
+              # Per head read up front, one jq over all their Statuses files:
+              # its $newest as the loop works it out, and argo-ci/all's state
+              # ("empty": no Status; "none": no argo-ci/all). Joined with the
+              # heads (one line each: SHA REF PR UPDATED H, "-" for none),
+              # each line judged by its own PR's updated_at, so two PRs on one
+              # commit are each judged as theirs (#34):
+              #   - asks: the PR was updated after $newest, so it may hold a
+              #     new comment; rc_since (pr_comments) is the oldest $newest
+              #     of those;
+              #   - settled: nothing below can re-run it, so the loop passes
+              #     over it without a fork: no Status, or no PR update after
+              #     $newest and argo-ci/all passed, failed or missing (or any
+              #     state on a direct-route repo, where only a comment
+              #     re-runs). The rest go through it as before.
+              # Into "judged": SETTLED ASKS NEWEST SHA REF PR H.
+              rc_state= rc_oldest=
+              printf '%s\n' "$heads" | jq -r 'select(. != null) | "\(.sha) \(.ref) \(.pr // "-") \(.updated // "" | if . == "" then "-" else . end) \(tojson)"' \
+                >"$prefetch/heads.txt"
+              (cd "$prefetch" && ls | grep -xE '[0-9a-f]{40}' | xargs -r jq -r 'select(type == "array")
+                    | input_filename + " " + (if length == 0 then "- empty" else
+                      ((([.[] | select(.context == "argo-ci/all" and .state == "pending") | .created_at] | max)
+                        // (map(.created_at) | max)) // "-") + " "
+                      + (([.[] | select(.context == "argo-ci/all")] | max_by(.id) // {}) | .state // "none") end)') \
+                >"$prefetch/st.txt" 2>/dev/null || : >"$prefetch/st.txt"
+              rc_since=$(awk -v st="$prefetch/st.txt" -v judged="$prefetch/judged" -v route="$(route_repo "$repo" && echo 1)" '
+                    BEGIN { while ((getline l < st) > 0) { split(l, f, " "); nw[f[1]] = f[2]; state[f[1]] = f[3] } }
+                    { asks = 0; settled = 0; n = "-"
+                      if ($1 in nw) {
+                        n = nw[$1]
+                        asks = ($3 != "-" && n != "-" && $4 > n)
+                        settled = (state[$1] == "empty" || (!asks && (route == "1" || state[$1] == "success" \
+                          || state[$1] == "failure" || state[$1] == "none")))
+                      }
+                      if (asks && (m == "" || n < m)) m = n
+                      print settled, asks, n, $1, $2, $3, $5 >judged }
+                    END { print m }' "$prefetch/heads.txt") || rc_since=
+              # The read itself, here: asked runs in a subshell, which can't
+              # keep what it read for the next head.
+              if [ -n "$rc_since" ]; then
+                if repo_comments; then rc_state=ok; else rc_state=no; fi
+              fi
+              # Each head's line for the loop: SETTLED COVERED SHA REF PR H,
+              # COVERED when the repo's read holds every comment its PR can
+              # need (pr_comments).
+              if [ -s "$prefetch/judged" ]; then
+                awk -v ok="$rc_state" -v oldest="$rc_oldest" '{ print $1, (($2 == 1 && ok == "ok" && (oldest == "" || $3 >= oldest)) ? 1 : 0), $4, $5, $6, $7 }' \
+                  "$prefetch/judged" >"$prefetch/loop.txt"
+              else
+                awk '{ print 0, 0, $1, $2, $3, $5 }' "$prefetch/heads.txt" >"$prefetch/loop.txt"
+              fi
+              while read -r settled covered sha ref pr h <&6; do
                 if over 230; then echo "out of time: the rest of $repo's commits wait for the next poll" >&2; break; fi
-                sha=$(printf '%s' "$h" | jq -r .sha)
-                ref=$(printf '%s' "$h" | jq -r .ref)
-                pr=$(printf '%s' "$h" | jq -r '.pr // empty')
+                [ "$settled" = 0 ] || continue
+                [ "$pr" != - ] || pr=
                 if [ -s "$prefetch/$sha" ]; then st=$(cat "$prefetch/$sha")
                 else st=$(ci_statuses "$repo" "$sha" "$(who_for "$repo")") || { echo "skip $repo $ref: can't read statuses" >&2; continue; }
                 fi
@@ -857,6 +946,6 @@ spec:
                 echo "started $name" >&2
                 [ "$recent_names" = unknown ] || recent_names=$(printf '%s\n%s' "$recent_names" "$name")
                 ack "$repo" "$ref" "$why" "$(printf 'Argo CI re-run started on %s. The result is posted here when it finishes.\n\n%s' "$(printf '%s' "$sha" | cut -c1-7)" "$RUN_URL/$name")"
-              done
+              done 6<"$prefetch/loop.txt"
             done
             [ "$found" = 0 ] || { echo "a repo with Checks is not watched: see \"not watched\" above" >&2; exit 1; }

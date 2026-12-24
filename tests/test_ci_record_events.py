@@ -62,9 +62,11 @@ def fill(text, inputs, workflow):
 
 
 def run_github(receiver_url, action, send='1', ref='pull/7', statuses=(), workflow=None, ring_mode='enforce', flaky='',
-               real_join=False, statuses_raw=None, statuses_fail=False, flaky_entries=None, login_fail=False, **inputs):
+               real_join=False, statuses_raw=None, statuses_fail=False, flaky_entries=None, login_fail=False,
+               point=lambda text: text, **inputs):
     """Runs the github template's script once; returns (result, status log lines, failures count).
-    flaky_entries: the Flaky list's files, {"<owner>.<repo>.<check>": entry}."""
+    flaky_entries: the Flaky list's files, {"<owner>.<repo>.<check>": entry}.
+    point: moves the scripts' /tmp elsewhere (argo_ci_poller/podbox.py's Box.point)."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         (tmp / 'ci-scripts').mkdir()
@@ -74,9 +76,9 @@ def run_github(receiver_url, action, send='1', ref='pull/7', statuses=(), workfl
             (tmp / 'ci-flaky' / key).write_text(json.dumps(entry))
         stubs = STUBS.replace('shard_join() { return 0; }\n', '') if real_join else STUBS
         github = SCRIPTS['github.sh'] + stubs + ('flaky_in() { return 0; }\n' if flaky else '')
-        (tmp / 'ci-scripts/github.sh').write_text(github)
-        (tmp / 'ci-scripts/record.sh').write_text(SCRIPTS['record.sh'])
-        (tmp / 'ci-scripts/dep-reason.sh').write_text(SCRIPTS['dep-reason.sh'])
+        (tmp / 'ci-scripts/github.sh').write_text(point(github))
+        (tmp / 'ci-scripts/record.sh').write_text(point(SCRIPTS['record.sh']))
+        (tmp / 'ci-scripts/dep-reason.sh').write_text(point(SCRIPTS['dep-reason.sh']))
         # statuses_raw: what a broken read hands back instead of a JSON list;
         # statuses_fail: the read itself fails (ci_statuses returns 1).
         (tmp / 'statuses.json').write_text(json.dumps(list(statuses)) if statuses_raw is None else statuses_raw)
@@ -100,7 +102,7 @@ def run_github(receiver_url, action, send='1', ref='pull/7', statuses=(), workfl
             env['STATUSES_FAIL'] = '1'
         if login_fail:  # ci_login (GET /app) fails and prints nothing.
             env['LOGIN_FAIL'] = '1'
-        source = fill(GITHUB['script']['source'], params, wf).replace('/ci-scripts/', f'{tmp}/ci-scripts/')
+        source = point(fill(GITHUB['script']['source'], params, wf)).replace('/ci-scripts/', f'{tmp}/ci-scripts/')
         r = subprocess.run(['sh', '-c', source], capture_output=True, text=True, env=env, timeout=60)
         log = tmp / 'status.log'
         lines = log.read_text().splitlines() if log.exists() else []

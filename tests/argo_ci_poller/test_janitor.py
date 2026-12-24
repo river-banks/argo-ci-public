@@ -1,7 +1,8 @@
 """ci-janitor's real script against a fake Kubernetes.
 
-run.sh runs this in a container. Each test sets up the runs, pods and
-volumes the cluster holds, runs engine/janitor/janitor.sh as its CronWorkflow
+run.sh runs this, in a container or in your shell; podbox.py moves the
+pod's paths and ports to where any user can have them. Each test sets up
+the runs, pods and volumes the cluster holds, runs engine/janitor/janitor.sh as its CronWorkflow
 gives it (its env from the workflow's parameters), and judges it by what
 reached Kubernetes: the Workflows patched or deleted, the pods and volumes
 deleted, the Deployment patched. It never looks inside the script.
@@ -13,10 +14,8 @@ it is about.
 """
 from datetime import datetime, timedelta, timezone
 import json
-import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,16 +29,17 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import fakes  # noqa: E402
+import podbox  # noqa: E402
 
 ENGINE = HERE.parents[1] / 'engine'
-SA = Path('/var/run/secrets/kubernetes.io/serviceaccount')
 CI_NS, WF_NS, CONTROLLER = 'argo-ci', 'argo-workflows', 'argo-workflows-workflow-controller'
 LOCK = 'argo-ci/ConfigMap/ci-limits/repo-ci'
 VM_LOCK = 'argo-ci/ConfigMap/ci-limits/vm'
 WAITING = f'Waiting for {LOCK} lock'
 RESTARTED_AT = 'kubectl.kubernetes.io/restartedAt'
-keys = Path(tempfile.mkdtemp())
-bin_dir = Path(tempfile.mkdtemp())
+# The pod's paths and the fakes' ports, set by setUpModule.
+box = None
+RECORD_PORT = PROM_PORT = None
 
 
 def iso(minutes_ago):
@@ -92,10 +92,8 @@ class Cluster:
 
 cluster = Cluster()
 record = fakes.RunRecord()
-RECORD_PORT = 8081
 # What the Overlay's record-send and record-url hold for the sweep being run.
 RECORD = {'send': '0', 'url': ''}
-PROM_PORT = 19090
 # What the fake Prometheus answers: repo -> median seconds of a vm check, or
 # None for an error.
 history = {}
@@ -221,24 +219,25 @@ def handler():
 
 
 def setUpModule():
-    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                    '-keyout', str(keys / 'kube.key'), '-out', str(keys / 'kube.crt'),
-                    '-subj', '/CN=kubernetes.default.svc',
-                    '-addext', 'subjectAltName=DNS:kubernetes.default.svc'],
-                   check=True, capture_output=True)
-    fakes.serve(handler(), 443, str(keys / 'kube.crt'), str(keys / 'kube.key'))
-    fakes.serve(prometheus(), PROM_PORT)
-    fakes.serve(fakes.record_handler(record), RECORD_PORT)
-    scripts = yaml.safe_load((ENGINE / 'scripts.yaml').read_text())['data']
-    Path('/ci-scripts').mkdir(exist_ok=True)
-    (Path('/ci-scripts') / 'record.sh').write_text(scripts['record.sh'])
-    (Path('/ci-scripts') / 'dep-reason.sh').write_text(scripts['dep-reason.sh'])
-    (Path('/ci-scripts') / 'dep-reason.sh').write_text(scripts['dep-reason.sh'])
-    (bin_dir / 'sleep').write_text('#!/bin/sh\nexit 0\n')
-    (bin_dir / 'sleep').chmod(0o755)
-    SA.mkdir(parents=True, exist_ok=True)
-    (SA / 'token').write_text(fakes.SA_TOKEN)
-    shutil.copy(keys / 'kube.crt', SA / 'ca.crt')
+    global box, RECORD_PORT, PROM_PORT
+    box = podbox.Box('janitor-test', ['/ci-scripts'])
+    box.serve_kube(handler())
+    PROM_PORT = box.serve(prometheus())
+    RECORD_PORT = box.serve(fakes.record_handler(record))
+    mount_scripts(yaml.safe_load((ENGINE / 'scripts.yaml').read_text())['data'])
+    box.fake_sleep()
+
+
+def tearDownModule():
+    box.close()
+
+
+def mount_scripts(scripts):
+    """Of ci-scripts' files (older Engines have fewer), those the janitor reads."""
+    box.path('/ci-scripts').mkdir(exist_ok=True)
+    for name in ('record.sh', 'dep-reason.sh'):
+        if name in scripts:
+            (box.path('/ci-scripts') / name).write_text(box.point(scripts[name]))
 
 
 def fill(text):
@@ -263,10 +262,8 @@ def sweep(dry_run=False, prometheus=None, **parameters):
     for e in spec['templates'][0]['script']['env']:
         m = re.fullmatch(r'\{\{workflow\.parameters\.([\w-]+)\}\}', e['value'])
         env[e['name']] = params[m[1]] if m else fill(e['value']) if e['value'].startswith('$(') else 'ci-janitor-test'
-    script = (ENGINE / 'janitor/janitor.sh').read_text().replace('timeout 60 apk add --no-cache -q curl jq >/dev/null', ':')
-    result = subprocess.run(['sh'], input=fill(script), text=True, capture_output=True, timeout=300,
-                            env={'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'HOME': '/root', **env,
-                                 'PROMETHEUS_URL': prometheus or '', 'RECORD_RETRY_DELAY': '0'})
+    result = box.run(fill((ENGINE / 'janitor/janitor.sh').read_text()), timeout=300,
+                     **{**env, 'PROMETHEUS_URL': prometheus or '', 'RECORD_RETRY_DELAY': '0'})
     assert result.returncode == 0, f'janitor failed ({result.returncode}):\n{result.stderr}'
     return result.stdout + result.stderr
 
@@ -370,14 +367,14 @@ class JanitorTests(unittest.TestCase):
     def test_the_sweep_notes_what_the_kubernetes_api_answered(self):
         # Health signals (#476): the run's `deps` output, which ci-watch
         # publishes as argo_ci_dependency_up{component="janitor"}.
-        deps = Path('/tmp/deps')
+        deps = box.path('/tmp/deps')
         for refused, reason in [(None, 'ok'),
                                 ((400, 'admission webhook "x.kyverno.svc" denied the request: policy'), 'admission_denied'),
                                 ((403, 'forbidden: User cannot patch workflows'), 'forbidden_403')]:
             with self.subTest(reason=reason):
                 cluster.reset()
                 deps.unlink(missing_ok=True)
-                Path('/tmp/dep-notes').unlink(missing_ok=True)
+                box.path('/tmp/dep-notes').unlink(missing_ok=True)
                 workflow('ci-hung', started=310)
                 if refused:
                     cluster.refuse.update(PATCH=refused, DELETE=refused)
@@ -385,8 +382,8 @@ class JanitorTests(unittest.TestCase):
                 self.assertEqual(json.loads(deps.read_text()), {'kubernetes-api': reason})
 
     def test_run_past_stop_after_is_stopped_and_marked(self):
-        workflow('ci-hung', started=310)
-        workflow('ci-fine', started=100)
+        workflow('ci-hung', started=110)
+        workflow('ci-fine', started=90)
         sweep()
         self.assertEqual(list(cluster.patches()), ['ci-hung'])
         body = cluster.patches()['ci-hung']
@@ -394,8 +391,8 @@ class JanitorTests(unittest.TestCase):
         self.assertIn('argo-ci/janitor-stopped', body['metadata']['annotations'])
 
     def test_run_past_delete_after_is_deleted(self):
-        workflow('ci-ancient', started=490)
-        workflow('ci-fine', started=100)
+        workflow('ci-ancient', started=190)
+        workflow('ci-fine', started=90)
         sweep()
         self.assertEqual(cluster.deleted('workflows'), ['ci-ancient'])
         self.assertEqual(cluster.patches(), {})
@@ -694,7 +691,7 @@ class JanitorTests(unittest.TestCase):
     def test_urgent_run_stops_the_lowest_latest_started_holder(self):
         waiting('ci-fast', 5, priority=10)
         holder('ci-five', 90, priority=5)
-        holder('ci-zero-old', 120, priority=0)
+        holder('ci-zero-old', 95, priority=0)
         holder('ci-zero-new', 30, priority=0)
         sweep()
         self.assertEqual(list(cluster.patches()), ['ci-zero-new'])
@@ -739,7 +736,7 @@ class JanitorTests(unittest.TestCase):
     def starved_world(self, pending_age=10):
         workflow('ci-fast', started=12, priority=10)
         pod('ci-fast-pod', 'ci-fast', phase='Pending', age=pending_age, nocpu=True)
-        for name, started, priority in [('ci-five', 90, 5), ('ci-zero-old', 120, 0), ('ci-zero-new', 30, 0)]:
+        for name, started, priority in [('ci-five', 90, 5), ('ci-zero-old', 95, 0), ('ci-zero-new', 30, 0)]:
             workflow(name, started=started, priority=priority)
             pod(name + '-pod', name)
 
@@ -1093,8 +1090,8 @@ class JanitorTests(unittest.TestCase):
 
     # Dry run.
     def test_dry_run_reports_and_writes_nothing(self):
-        workflow('ci-hung', started=310)
-        workflow('ci-ancient', started=490)
+        workflow('ci-hung', started=110)
+        workflow('ci-ancient', started=190)
         waiting('ci-queued-stopped', 90, shutdown='Stop')
         waiting('ci-fast', 5, priority=10)
         holder('ci-low', 30, priority=0)
@@ -1115,16 +1112,18 @@ def reconcile(janitor=None, **env):
     settings = {e['name']: fill(e['value']) for e in container['env']}
     settings.update(WEDGE_AFTER='off', INTERVAL='60', PORT='', ONCE='true')
     settings.update(env)
-    work = Path(tempfile.mkdtemp())
+    work = Path(tempfile.mkdtemp(dir=box.root))
     if janitor is None:
         janitor = work / 'janitor.sh'
-        janitor.write_text(fill((ENGINE / 'janitor/janitor.sh').read_text()))
+        janitor.write_text(box.point(fill((ENGINE / 'janitor/janitor.sh').read_text())))
     settings.update(JANITOR=str(janitor), WWW=str(work / 'www'))
-    settings.setdefault('DEP_LIB', str(ENGINE / 'watch/dep-reason.sh'))
+    for name, path in [('reconciler.sh', 'reconciler/reconciler.sh'), ('dep-reason.sh', 'watch/dep-reason.sh')]:
+        (work / name).write_text(box.point((ENGINE / path).read_text()))
+    settings.setdefault('DEP_LIB', str(work / 'dep-reason.sh'))
     # The healer has its own test (tests/argo_ci_heal).
     settings.setdefault('HEAL', '')
-    result = subprocess.run(['sh', str(ENGINE / 'reconciler/reconciler.sh')], text=True, capture_output=True, timeout=300,
-                            env={'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'HOME': '/root', **settings})
+    result = subprocess.run(['sh', str(work / 'reconciler.sh')], text=True, capture_output=True, timeout=300,
+                            env=box.env(**settings))
     metrics = (work / 'www/metrics.txt').read_text() if (work / 'www/metrics.txt').exists() else ''
     return result.returncode, metrics, result.stdout + result.stderr
 
@@ -1550,7 +1549,7 @@ class ReconcilerTests(unittest.TestCase):
     def test_a_good_sweep_is_published_before_the_healer_pass(self):
         # A slow healer pass must not hold back the sweep's timestamp and
         # fire ArgoCIReconcilerStale (Claude review of #1109).
-        work = Path(tempfile.mkdtemp())
+        work = Path(tempfile.mkdtemp(dir=box.root))
         heal = work / 'heal.sh'
         heal.write_text(f'#!/bin/sh\ncp "$WWW/metrics.txt" {work}/seen.txt\n')
         code, metrics, out = reconcile(HEAL=str(heal))
@@ -1560,7 +1559,7 @@ class ReconcilerTests(unittest.TestCase):
         self.assertIn('argo_ci_reconciler_sweeps_total{result="ok"} 1', seen)
 
     def test_failed_sweep_exports_no_timestamp(self):
-        broken = Path(tempfile.mkdtemp()) / 'janitor.sh'
+        broken = Path(tempfile.mkdtemp(dir=box.root)) / 'janitor.sh'
         broken.write_text('echo boom >&2\nexit 1\n')
         code, metrics, out = reconcile(janitor=broken)
         self.assertEqual(code, 0, out)
@@ -1569,7 +1568,7 @@ class ReconcilerTests(unittest.TestCase):
         self.assertIn('sweep failed', out)
 
     def test_a_sweep_that_skipped_a_rule_is_not_a_good_one(self):
-        degraded = Path(tempfile.mkdtemp()) / 'janitor.sh'
+        degraded = Path(tempfile.mkdtemp(dir=box.root)) / 'janitor.sh'
         degraded.write_text('echo "argo-ci: can\'t list pods; skipping rule 1b" >&2\nexit 0\n')
         code, metrics, out = reconcile(janitor=degraded)
         self.assertEqual(code, 0, out)
@@ -1583,7 +1582,7 @@ class ReconcilerTests(unittest.TestCase):
         self.assertIn('argo_ci_reconciler_sweeps_total{result="failed"} 1', metrics)
 
     def test_a_sweep_past_its_limit_is_a_failed_one(self):
-        slow = Path(tempfile.mkdtemp()) / 'janitor.sh'
+        slow = Path(tempfile.mkdtemp(dir=box.root)) / 'janitor.sh'
         slow.write_text('exec /bin/sleep 30\n')
         code, metrics, _ = reconcile(janitor=slow, SWEEP_LIMIT='1', PATH='/usr/bin:/bin')
         self.assertEqual(code, 0)
@@ -1598,7 +1597,7 @@ class RecordTests(unittest.TestCase):
         cluster.reset()
         record.reset()
         RECORD.update(send='1', url=f'http://127.0.0.1:{RECORD_PORT}')
-        Path('/tmp/record-failures').unlink(missing_ok=True)
+        box.path('/tmp/record-failures').unlink(missing_ok=True)
         self.addCleanup(RECORD.update, send='0', url='')
 
     def entries(self, run='ci-ancient'):
@@ -1681,7 +1680,7 @@ class RecordTests(unittest.TestCase):
         workflow('ci-fine', started=100)
         sweep()
         self.assertEqual(cluster.deleted('workflows'), ['ci-ancient'])
-        self.assertEqual(Path('/tmp/record-failures').read_text().strip(), '1')
+        self.assertEqual(box.path('/tmp/record-failures').read_text().strip(), '1')
 
     def test_the_failure_count_is_an_output_and_a_metric_of_the_sweep(self):
         spec = yaml.safe_load((ENGINE / 'janitor.yaml').read_text())['spec']['workflowSpec']

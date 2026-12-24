@@ -76,6 +76,12 @@ vars:
   - name: POLLER_INTERVAL
     objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
     fieldref: {fieldpath: data.poller-interval-seconds}
+  - name: POLLER_SCHEDULE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.poller-schedule}
+  - name: RERUN_SCHEDULE
+    objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
+    fieldref: {fieldpath: data.rerun-schedule}
   - name: JANITOR_INTERVAL
     objref: {apiVersion: v1, kind: ConfigMap, name: argo-ci-overlay}
     fieldref: {fieldpath: data.janitor-interval-seconds}
