@@ -25,7 +25,7 @@ import props
 
 def find_source():
     """The github-poller find step's script."""
-    return props.template('github-poller.yaml', 'find')['script']['source']
+    return props.poller_find()
 
 
 def one_line(src, name):

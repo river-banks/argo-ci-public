@@ -1,0 +1,2 @@
+namespace: argo-ci
+workflows-namespace: argo

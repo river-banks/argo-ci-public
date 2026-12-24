@@ -104,6 +104,15 @@ def template(name, template_name):
     raise KeyError(f'{template_name} in {name}')
 
 
+def poller_find():
+    """The script of github-poller's find step: poller/find.sh, or in a tree
+    from before #42 the template's own source."""
+    try:
+        return engine('poller/find.sh').read_text()
+    except FileNotFoundError:
+        return template('github-poller.yaml', 'find')['script']['source']
+
+
 def function(src, name):
     """The text of shell function NAME in SRC, from `name() {` to the `}`
     line at the same indent."""

@@ -90,7 +90,7 @@ def poll():
         env[e['name']] = P.fill(params[m[1]] if m else str(e.get('value', '')), '')
     for o in t.get('outputs', {}).get('parameters', []):
         P.box.path(o['valueFrom']['path']).unlink(missing_ok=True)
-    r = P.box.run(P.fill(t['script']['source'], NS),
+    r = P.box.run(P.fill(props.poller_find(), NS),
                   **{'GITHUB_API': f'http://127.0.0.1:{P.GITHUB_PORT}', 'RECORD_RETRY_DELAY': '0', **env})
     if r.returncode != 0:
         raise RuntimeError(f'find exited {r.returncode}:\n{r.stderr[-4000:]}')

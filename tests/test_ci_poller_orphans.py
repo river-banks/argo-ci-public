@@ -120,8 +120,7 @@ def run_meta(name, ref, priority=1, phase=None, sha=None, **labels):
 
 def poll(state):
     import yaml
-    source = yaml.safe_load((ROOT / 'engine/github-poller.yaml').read_text())
-    source = next(t for t in source['spec']['workflowSpec']['templates'] if t['name'] == 'find')['script']['source']
+    source = (ROOT / 'engine/poller/find.sh').read_text()
     for var, value in [('CI_NAMESPACE', 'argo-ci'), ('ARGO_UI', 'https://ui')]:
         source = source.replace('$(' + var + ')', value)
     state = {'requests': [], **state}

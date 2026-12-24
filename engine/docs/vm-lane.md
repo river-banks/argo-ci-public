@@ -166,7 +166,9 @@ error.
 
 The image is `docker:28.5.1-cli` (Alpine) with bash, GNU tools, curl, jq
 and git; `. /ci-checks/tools.sh ...` adds pinned tools
-(`checks-lib/tools.sh`). Most Actions jobs assume an Ubuntu runner. Rather
+(`checks-lib/tools.sh`). On a host whose golden VM image is Debian, it takes
+packages (psql, pip) from apt-get instead of apk.
+Most Actions jobs assume an Ubuntu runner. Rather
 than rebuild that in Alpine, a VM Check runs the job's commands in the image
 the job used (`python:3.12`, `node:22`, Playwright's), inside the VM's
 Docker:

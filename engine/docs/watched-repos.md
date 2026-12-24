@@ -98,6 +98,6 @@ Checks it has and the baseline files it lacks.
 That is all: once Argo CD syncs the Overlay, the next poll watches the
 repo. Removing a repo's Checks stops it being watched.
 
-Nothing in `repo-ci.yaml`, `repo-ci-vm.yaml`, `github-poller.yaml` or
-`rerun.yaml` names a repo. `tests/argo_ci_poller/run.sh` checks this
+Nothing in `repo-ci.yaml`, `repo-ci-vm.yaml`, `github-poller.yaml`,
+`poller/find.sh` or `rerun.yaml` names a repo. `tests/argo_ci_poller/run.sh` checks this
 against a fake GitHub.

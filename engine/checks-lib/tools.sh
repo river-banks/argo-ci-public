@@ -6,8 +6,9 @@
 #
 #   . /ci-checks/tools.sh shellcheck python kubectl helm yq
 #
-# The image is Alpine (docker:28.5.1-cli). Every download is checked against
-# its sha256 before it is installed (kind: Go checks the module's sum).
+# The image is Alpine (docker:28.5.1-cli), or a host's Debian golden VM image.
+# Every download is checked against its sha256 before it is installed (kind:
+# Go checks the module's sum).
 #
 # Tools that a job runs inside another image (ci_run, below) go in /ci/bin,
 # which every container of the check can see. It is first on PATH here.
@@ -54,15 +55,33 @@ export PATH="/ci/bin:$PATH"
 # sandbox check, non-root), which is first on PATH.
 ci_dest=/usr/local/bin
 [ -w "$ci_dest" ] || ci_dest=/ci/bin
-# apk installs only as root in Alpine; a sandbox check's image must
-# already have what it would install.
-ci_apk() { # PACKAGE... (the command to look for is the first)
-  if [ "$(id -u)" -eq 0 ] && command -v apk >/dev/null 2>&1; then
-    apk add --no-cache -q "$@" >/dev/null
-  else
+# Packages by the image's own manager, as root: apk in Alpine, apt-get in
+# Debian (a host's golden VM image). A sandbox check is not root: its image
+# must already have what this would install.
+ci_pkg() { # APK_PACKAGES APT_PACKAGES (each one word, space separated)
+  local IFS=' ' # the check's own may not split on a space
+  if [ "$(id -u)" -ne 0 ]; then
     echo "tools.sh: not root, so the check's image must have $1" >&2
     return 1
+  elif command -v apk >/dev/null 2>&1; then
+    # shellcheck disable=SC2086  # a list of packages
+    apk add --no-cache -q $1 >/dev/null
+  elif command -v apt-get >/dev/null 2>&1; then
+    # The image build clears the apt lists, so refresh them first. TMPDIR: a
+    # check's own is on the /ci share, where apt can't verify a signature
+    # (see ci_run).
+    # shellcheck disable=SC2086
+    TMPDIR=/tmp apt-get update -qq >/dev/null &&
+      TMPDIR=/tmp DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $2 >/dev/null
+  else
+    echo "tools.sh: no supported package manager (apk or apt-get) to install $1" >&2
+    return 1
   fi
+}
+
+# A command the check may lack, from its package.
+ci_need() { # COMMAND APK_PACKAGES APT_PACKAGES
+  command -v "$1" >/dev/null 2>&1 || ci_pkg "$2" "$3"
 }
 
 # A sandbox check's Services start in no set order beside it. TCP only: a
@@ -98,6 +117,7 @@ ci_port_open() { # PORT
 # 504 now and then) is retried, up to 8 tries over about four minutes. A file
 # that downloads but fails its sha256 is never retried: the pin is wrong.
 ci_fetch() { # URL SHA256 FILE
+  command -v curl >/dev/null 2>&1 || ci_pkg curl "curl ca-certificates" || return 1
   ci_f=1
   while :; do
     if curl -fsSLo "$3" "$1"; then
@@ -242,34 +262,23 @@ ci_kind_create() { # NAME [KIND CREATE FLAG...]
   return 1
 }
 
-# python3 with pip. Alpine (the cluster vm image) gets both from apk; the Debian golden image on
-# pull-host-1 ships python3 without pip, so a root check there adds python3-pip from apt.
-ci_python() {
-  if command -v apk >/dev/null 2>&1; then
-    ci_apk python3 py3-pip
-  elif [ "$(id -u)" -eq 0 ] && command -v apt-get >/dev/null 2>&1; then
-    # The image build clears the apt lists, so refresh them first.
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 python3-pip >/dev/null
-  else
-    echo "tools.sh: not root, so the check's image must have python3 with pip" >&2
-    return 1
-  fi
-}
-
 ci_tool() {
   case "$1" in
     # 0.9.0 is the version on GitHub's ubuntu-24.04 runners, so the same
     # files pass or fail as they did on Actions.
+    # unxz: Debian's tar needs xz-utils for -J; Alpine's busybox has both.
     shellcheck)
-      ci_fetch https://github.com/koalaman/shellcheck/releases/download/v0.9.0/shellcheck-v0.9.0.linux.x86_64.tar.xz \
+      ci_need unxz xz xz-utils &&
+        ci_fetch https://github.com/koalaman/shellcheck/releases/download/v0.9.0/shellcheck-v0.9.0.linux.x86_64.tar.xz \
         700324c6dd0ebea0117591c6cc9d7350d9c7c5c287acbad7630fa17b1d4d9e2f /tmp/shellcheck.tar.xz &&
         tar -xJf /tmp/shellcheck.tar.xz -C /tmp &&
         install -m 0755 /tmp/shellcheck-v0.9.0/shellcheck "$ci_dest/shellcheck" ;;
-    # Alpine 3.22's python3 is 3.12, the version the Actions jobs set up.
+    # Alpine 3.22's python3 is 3.12, the version the Actions jobs set up. As
+    # root, pip too: the Debian golden image ships python3 without it.
     python)
-      { command -v python3 >/dev/null 2>&1 || ci_apk python3 py3-pip; } &&
-        { [ "$(id -u)" -ne 0 ] || python3 -m pip --version >/dev/null 2>&1 || ci_python; } &&
+      { ci_need python3 "python3 py3-pip" "python3 python3-pip" &&
+        { [ "$(id -u)" -ne 0 ] || python3 -m pip --version >/dev/null 2>&1 ||
+          ci_pkg "python3 py3-pip" "python3 python3-pip"; }; } &&
         export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore ;;
     kubectl)
       ci_fetch https://dl.k8s.io/release/v1.32.0/bin/linux/amd64/kubectl \
@@ -286,7 +295,8 @@ ci_tool() {
         install -m 0755 /tmp/yq "$ci_dest/yq" ;;
     # Static uv and uvx, from the musllinux wheel on PyPI.
     uv)
-      ci_fetch https://files.pythonhosted.org/packages/19/5a/b57c401bf3032a382b745396a6fbb5a09f77b9f31e7d6217c7e320cf3148/uv-0.13.0-py3-none-musllinux_1_1_x86_64.whl \
+      ci_need unzip unzip unzip &&
+        ci_fetch https://files.pythonhosted.org/packages/19/5a/b57c401bf3032a382b745396a6fbb5a09f77b9f31e7d6217c7e320cf3148/uv-0.13.0-py3-none-musllinux_1_1_x86_64.whl \
         5cb956988442f5b1ca281344818a6b9fa296a799d7024cc53ae571d464150ca2 /tmp/uv.whl &&
         unzip -o -q -j /tmp/uv.whl uv-0.13.0.data/scripts/uv uv-0.13.0.data/scripts/uvx -d /ci/bin &&
         chmod 0755 /ci/bin/uv /ci/bin/uvx ;;
@@ -304,7 +314,7 @@ ci_tool() {
         tar -xzf /tmp/crane.tgz -C /tmp crane &&
         install -m 0755 /tmp/crane "$ci_dest/crane" ;;
     psql)
-      command -v psql >/dev/null 2>&1 || ci_apk postgresql-client ;;
+      ci_need psql postgresql-client postgresql-client ;;
     # glibc build: for ci_run images (Debian, Ubuntu), not this Alpine shell.
     lychee)
       ci_fetch https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz \
@@ -317,7 +327,8 @@ ci_tool() {
     # empty "source" commit on a clean checkout would exit 1).
     git-repo)
       [ -e /ci/src/.git ] && return 0
-      git -C /ci/src init -q &&
+      ci_need git git git &&
+        git -C /ci/src init -q &&
         git -C /ci/src add -A &&
         git -C /ci/src -c user.name=argo-ci -c user.email=argo-ci@localhost commit -qm source ;;
     *)

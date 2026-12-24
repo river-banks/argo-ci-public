@@ -1,7 +1,7 @@
 # ci-poller-cache: github-poller's last answers from GitHub, one key per
 # Watched Repo (owner.name), each a JSON object: the repo's default branch,
 # its open PRs and its default branch's head and history, cut to what a
-# poll reads, with the ETag of each answer (github-poller.yaml says the
+# poll reads, with the ETag of each answer (poller/find.sh says the
 # shape). Each poll asks GitHub with those ETags; a repo with nothing new
 # answers 304, which costs none of the hour's calls, and the poll carries
 # on from the cached answer. The poller keeps it under 512 KiB. Losing it

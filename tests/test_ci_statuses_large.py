@@ -95,7 +95,7 @@ class LargeHistory(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
 
     def test_the_poller_uses_route_gate(self):
-        text = (ENGINE / 'github-poller.yaml').read_text()
+        text = (ENGINE / 'poller/find.sh').read_text()
         self.assertIn('| route_gate "$cur" "$owner"', text)
         self.assertNotIn('--argjson mine', text)
 

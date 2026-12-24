@@ -98,10 +98,10 @@ def poll_interval_seconds():
 
 def rotation_snippet():
     """The poll step's line that starts at a different repo each poll."""
-    text = props.engine('github-poller.yaml').read_text()
+    text = props.poller_find()
     m = re.search(r"^[ \t]*repos=\$\(printf '%s\\n' \$repos \| awk .*?'\)$", text, re.M | re.S)
     if not m:
-        raise KeyError('no repo rotation in github-poller.yaml')
+        raise KeyError('no repo rotation in the find step')
     return m.group(0)
 
 
@@ -143,7 +143,7 @@ TAKEN = re.compile(r"""^\s*if printf '%s(\\n)?' "\$(runs|run_names)" \| """
 def taken_name_branch():
     """The poller's shell between "this commit's run name is taken" and the
     supersede it falls through to: empty before #257."""
-    lines = props.engine('github-poller.yaml').read_text().splitlines()
+    lines = props.poller_find().splitlines()
     starts = [i for i, l in enumerate(lines) if TAKEN.match(l)]
     assert len(starts) == 1, 'the name-taken branch moved; update this test'
     end = next(i for i in range(starts[0] + 1, len(lines)) if lines[i].strip() == 'supersede')

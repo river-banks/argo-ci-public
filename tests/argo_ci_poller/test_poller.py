@@ -91,7 +91,16 @@ def cron(manifest, name=None):
     for e in template['script'].get('env', []):
         m = re.fullmatch(r'\{\{workflow\.parameters\.([\w-]+)\}\}', e['value'])
         env[e['name']] = fill(params[m[1]] if m else e['value'], '')
-    return template['script']['source'], env, mounts
+    return script_text(template), env, mounts
+
+
+def script_text(template):
+    """What TEMPLATE's script runs: its source, or the file under engine/ that
+    source hands over to (find's /poller/find.sh is engine/poller/find.sh).
+    An Engine from before #42 (cpu.py --engine) has find's inline."""
+    source = template['script']['source']
+    m = re.fullmatch(r'exec sh /(poller/[\w.-]+)', source.strip())
+    return (ENGINE / m[1]).read_text() if m else source
 
 
 def fill(text, namespace):
@@ -291,6 +300,19 @@ class MountTests(unittest.TestCase):
                 with self.subTest(manifest=manifest, path=path):
                     got = mounts.get(path, {}).get(kind, {})
                     self.assertEqual(got.get('secretName' if kind == 'secret' else 'name'), name)
+
+    def test_finds_script_is_the_file_its_configmap_serves(self):
+        # Inline, it made the template too big for its pod's environment (#42).
+        spec = yaml.safe_load((ENGINE / 'github-poller.yaml').read_text())['spec']['workflowSpec']
+        find = next(t for t in spec['templates'] if t['name'] == 'find')
+        self.assertEqual(find['script']['source'].strip(), 'exec sh /poller/find.sh')
+        _, _, mounts = cron('github-poller.yaml', 'find')
+        self.assertEqual(mounts['/poller']['configMap']['name'], 'ci-poller-script')
+        generators = yaml.safe_load((ENGINE / 'kustomization.yaml').read_text())['configMapGenerator']
+        [made] = [g for g in generators if g['name'] == 'ci-poller-script']
+        self.assertEqual(made['files'], ['find.sh=poller/find.sh'])
+        # Argo fills in {{...}} only inside a template, never in a mounted file.
+        self.assertNotIn('{{', (ENGINE / 'poller/find.sh').read_text())
 
 
 class PollerTests(unittest.TestCase):

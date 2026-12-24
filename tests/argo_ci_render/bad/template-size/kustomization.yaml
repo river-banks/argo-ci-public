@@ -1,0 +1,16 @@
+# Breaks template-size: github-poller's find script is back inside its
+# template, as in v0.3.4, where the template was too big for the pod's
+# environment and every poll errored before its pod started (#42).
+resources:
+  - ../../../../engine
+replacements:
+  - source:
+      kind: ConfigMap
+      name: ci-poller-script
+      fieldPath: data.[find.sh]
+    targets:
+      - select:
+          kind: CronWorkflow
+          name: github-poller
+        fieldPaths:
+          - spec.workflowSpec.templates.[name=find].script.source

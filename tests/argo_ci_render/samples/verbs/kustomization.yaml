@@ -1,0 +1,8 @@
+# An Install with the Verbs on and nothing they may touch yet: the
+# component's own defaults, so every rule sees its templates.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../engine
+components:
+  - ../../../../engine/components/verbs

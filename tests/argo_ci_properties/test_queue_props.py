@@ -215,10 +215,10 @@ def start_priority(repo, ref, ci_repo):
     if fn:
         script = stubs + fn + 'run_priority "$1" "$2" deadbeef "[]"\n'
     else:
-        text = props.engine('github-poller.yaml').read_text()
+        text = props.poller_find()
         m = re.search(r'case "\$ref" in pull/\*\) priority=.*?esac', text)
         if not m:
-            raise KeyError('no start priority in github-poller.yaml')
+            raise KeyError('no start priority in the find step')
         script = 'repo=$1 ref=$2\n' + m.group(0) + '\necho "$priority"\n'
     r = props.sh(script, repo, ref, env={**os.environ, **TIERS, 'FAST_LABEL': '', 'FAST_PATHS': ''})
     if r.returncode != 0 or not r.stdout.strip().lstrip('-').isdigit():

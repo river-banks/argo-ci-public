@@ -276,6 +276,13 @@ configMapGenerator:
       - reconciler.sh=reconciler/reconciler.sh
       - heal.sh=heal/heal.sh
       - dep-reason.sh=watch/dep-reason.sh
+  # github-poller's find script (github-poller.yaml). Hashed, so a poll never
+  # runs one release's template with another's script; kustomizeconfig.yaml
+  # puts the hashed name in the CronWorkflow.
+  - name: ci-poller-script
+    namespace: $(CI_NAMESPACE)
+    files:
+      - find.sh=poller/find.sh
   # ci-janitor's script (janitor.yaml). Each sweep is a new pod, so a change
   # needs no hash to take effect.
   - name: ci-janitor-script

@@ -15,6 +15,14 @@ images:
   # The Nightly Scan's clone (nightly-scan.yaml).
   - kind: CronWorkflow
     path: spec/workflowSpec/templates/initContainers/image
+# A ConfigMap's name with its hash, in a CronWorkflow's volumes
+# (github-poller's ci-poller-script).
+nameReference:
+  - kind: ConfigMap
+    version: v1
+    fieldSpecs:
+      - kind: CronWorkflow
+        path: spec/workflowSpec/volumes/configMap/name
 varReference:
   - path: metadata/namespace
   - kind: RoleBinding
