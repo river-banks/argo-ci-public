@@ -36,8 +36,8 @@ ALPINE, DEBIAN, NEITHER = {"apk": APK}, {"apt-get": APT}, {}
 
 
 class ToolsPackages(unittest.TestCase):
-    def source(self, tool, uid, manager, has=(), shell="sh", **env):
-        """Source tools.sh for `tool`. Returns (exit code, package manager calls, stderr)."""
+    def source(self, tool, uid, manager, has=(), shell="sh", before="", **env):
+        """Source tools.sh for `tool`, after running `before`. Returns (exit code, package manager calls, stderr)."""
         with tempfile.TemporaryDirectory() as root:
             fakes = os.path.join(root, "bin")
             os.makedirs(fakes)
@@ -61,7 +61,7 @@ class ToolsPackages(unittest.TestCase):
                 os.makedirs(os.path.join(root, "ci", d))
             for f in ("uv", "uvx"):
                 pathlib.Path(root, "ci", "bin", f).touch()
-            script = f'set -- {tool}\n. "{src}"\necho sourced\n'
+            script = f'{before}\nset -- {tool}\n. "{src}"\necho sourced\n'
             r = subprocess.run(
                 [shutil.which(shell), "-c", script], capture_output=True, text=True, timeout=60,
                 env={"PATH": fakes, "FAKES": fakes, "REC": str(rec), "TMPDIR": f"{root}/ci/tmp", **env},
@@ -129,6 +129,16 @@ class ToolsPackages(unittest.TestCase):
         self.assertEqual(self.source("python", 0, {**DEBIAN, **no_pip})[:2], (0, self.apt("python3 python3-pip")))
         # Non-root: python3 alone is enough, as before.
         self.assertEqual(self.source("python", 1001, {**DEBIAN, **no_pip})[:2], (0, []))
+
+    def test_a_check_with_a_strict_ifs_still_gets_every_package(self):
+        # The fakes make pip only from an argument that is its package alone.
+        strict = "IFS='\n\t'"
+        for shell in ("sh", "bash"):
+            for manager in (ALPINE, DEBIAN):
+                with self.subTest(shell=shell, manager=list(manager)):
+                    checks = strict + '\ntrap \'[ -e "$FAKES/pip" ] && [ "$IFS" = "\n\t" ] && echo ok >&2\' EXIT'
+                    code, calls, err = self.source("python", 0, manager, shell=shell, before=checks)
+                    self.assertEqual((code, err), (0, "ok\n"), calls)
 
     def test_a_failed_apt_get_update_fails_the_tool(self):
         code, calls, err = self.source("psql", 0, DEBIAN, UPDATE_RC="100")

@@ -59,6 +59,7 @@ ci_dest=/usr/local/bin
 # Debian (a host's golden VM image). A sandbox check is not root: its image
 # must already have what this would install.
 ci_pkg() { # APK_PACKAGES APT_PACKAGES (each one word, space separated)
+  local IFS=' ' # the check's own may not split on a space
   if [ "$(id -u)" -ne 0 ]; then
     echo "tools.sh: not root, so the check's image must have $1" >&2
     return 1
