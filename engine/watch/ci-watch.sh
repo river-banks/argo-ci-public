@@ -444,6 +444,19 @@ scrape() {
         | group_by(.cron) | map(max_by(.at) + {okat: ([.[] | select(.phase == "Succeeded") | .at] | max // 0),
             fails: ([.[] | select(.phase != "Succeeded") | {name, at, fail}] | sort_by(-.at))})') || return 1
   fi
+  # What each control loop's latest finished run saw left of an
+  # installation's hourly GitHub calls (its `calls-left` output, #54). One
+  # over an hour old says nothing: the hour has started again. A read that
+  # fails leaves the series out for this cycle.
+  callsleft=$(kube_pages "$wf?labelSelector=workflows.argoproj.io/completed%3Dtrue,workflows.argoproj.io/cron-workflow%20in%20%28github-poller,ci-rerun,ci-verbs%29" '
+      [(.items // [])[] | select((.status.finishedAt // "") != "")
+        | (.status.finishedAt | fromdate) as $at | select($now - $at < 3600)
+        | {loop: (.metadata.labels["workflows.argoproj.io/cron-workflow"] // ""), at: $at,
+           left: ([(.status.nodes // {})[] | (.outputs.parameters // [])[] | select(.name == "calls-left")
+             | .value | (try fromjson catch {}) | objects | to_entries[]] | group_by(.key) | map({key: .[0].key, value: (map(.value) | min)}) | from_entries)}
+        | select(.left != {})]' --argjson now "$now" \
+    | jq -sc 'add // [] | group_by(.loop) | map(max_by(.at))') || callsleft='[]'
+  [ -n "$callsleft" ] || callsleft='[]'
   # Remember each cron's last succeeded run (the newest ever seen).
   [ -s "$LAST_OK" ] || echo '{}' >"$LAST_OK"
   lastok=$(jq -c --argjson runs "$cronruns" '. as $prev
@@ -594,7 +607,7 @@ $(kube_pages "$wf?labelSelector=$sel&fieldSelector=metadata.name%3D$n" "$keep" -
 
   printf '%s' "$rows" | jq -r --argjson now "$now" --argjson runs "$runs" --argjson started "$started" \
     --argjson idle "$idle" --argjson unplaced "$unplaced" --argjson crons "$crons" --argjson ooms "$ooms" \
-    --argjson svc "$svcstate" --argjson cronruns "$cronruns" --argjson lastok "$lastok" --argjson streaks "$streaks" --argjson comps "$(printf '%s' "$CRON_COMPONENTS" | jq -Rc '[splits(" +") | select(. != "") | split("=") | {key: .[0], value: .[1]}] | from_entries')" \
+    --argjson svc "$svcstate" --argjson cronruns "$cronruns" --argjson callsleft "$callsleft" --argjson lastok "$lastok" --argjson streaks "$streaks" --argjson comps "$(printf '%s' "$CRON_COMPONENTS" | jq -Rc '[splits(" +") | select(. != "") | split("=") | {key: .[0], value: .[1]}] | from_entries')" \
     --argjson limits "$limits" --argjson decisions "$decisions" --argjson vmquiet "$vmquiet" --argjson lockwaits "$lockwaits" '
     def m(name; help): "# HELP \(name) \(help)\n# TYPE \(name) gauge";
     def c(name; help): "# HELP \(name) \(help)\n# TYPE \(name) counter";
@@ -647,6 +660,9 @@ $(kube_pages "$wf?labelSelector=$sel&fieldSelector=metadata.name%3D$n" "$keep" -
     # The router and status reporting, from the step latest finished pod.
     ( $svc | to_entries[] | .key as $c | .value.deps | to_entries[]
       | "argo_ci_dependency_up{component=\"\($c | esc)\",dependency=\"\(.key | esc)\",reason=\"\(.value | esc)\"} \(if .value == "ok" then 1 else 0 end)" ),
+    m("argo_ci_github_calls_left_ratio"; "The lowest share of its hourly GitHub calls an installation of the CI App had left, as this control loop last saw it."),
+    ( $callsleft[] | .loop as $l | .left | to_entries[]
+      | "argo_ci_github_calls_left_ratio{loop=\"\($l | esc)\",installation=\"\(.key | esc)\"} \(.value)" ),
     m("argo_ci_cron_failures_in_a_row"; "Runs of the CronWorkflow that did not succeed since its last success (only the last hour counts; #1063)."),
     ( $comps | keys[] as $k | "argo_ci_cron_failures_in_a_row{cron=\"\($k | esc)\"} \($streaks[$k].n // 0)" ),
     m("argo_ci_cron_last_failure_info"; "1 for the newest run of the CronWorkflow in its current failure streak: the step that failed and the first error line of its log."),

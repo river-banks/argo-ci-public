@@ -128,6 +128,15 @@ spec:
       # requests are resumed from the statuses, so repeating is safe.
       - name: rerun
         activeDeadlineSeconds: 280
+        outputs:
+          parameters:
+            # The lowest share of its hourly GitHub calls each installation had
+            # left (gh_calls_left in scripts.yaml), which ci-watch publishes
+            # as argo_ci_github_calls_left_ratio (#54).
+            - name: calls-left
+              valueFrom:
+                path: /tmp/calls-left
+                default: "{}"
         retryStrategy:
           limit: 1
           retryPolicy: Always
@@ -529,6 +538,31 @@ spec:
             # scripts.yaml). As there, a repo with Checks that CI can't see
             # is named in the log, and the run fails once the rest are done.
             poll_start=$(date +%s)
+            # Its clock for GitHub (#54; gh_empty in scripts.yaml): no call
+            # past 240 s, and no wait for an installation with none left.
+            GH_DEADLINE=$((poll_start + 240))
+            gh_calls_start
+            trap 'gh_calls_left >/tmp/calls-left' EXIT
+            pf=$(mktemp -d)
+            pf_dir() { printf '%s/%s' "$pf" "$(printf '%s' "$1" | tr / _)"; }
+            # What github-poller read last (ci-poller-cache; poller/find.sh
+            # says its shape), a file per repo, while its last full pass is
+            # under 15 minutes old. It spares the reads that can't have
+            # changed (#54): a default branch with no push since, and the
+            # Statuses of a commit that passed or failed ("settled").
+            # Without it every read is made.
+            mkdir "$pf/cache"
+            pf_cache() { printf '%s/cache/%s' "$pf" "$(printf '%s' "$1" | tr / .)"; }
+            kube "https://kubernetes.default.svc/api/v1/namespaces/$ns/configmaps/ci-poller-cache" 2>/dev/null \
+              | jq -r --argjson now "$(date +%s)" '(.data // {}) | select(($now - (._full // "0" | tonumber)) < 900)
+                  | to_entries[] | "\(.key) \(.value)"' 2>/dev/null \
+              | while read -r k v; do printf '%s' "$v" >"$pf/cache/$k"; done || true
+            [ ! -s "$pf/cache/_repos" ] || jq -r '.[]' "$pf/cache/_repos" >"$GH_CALLS/repos" 2>/dev/null || rm -f "$GH_CALLS/repos"
+            # A comment on a settled commit is looked for while its PR was
+            # updated in the last 2 hours, and once an hour whenever it was,
+            # so one that no sweep could answer in time is still found.
+            asks_since=$(date -u -d "@$((poll_start - 7200))" +%Y-%m-%dT%H:%M:%SZ)
+            [ $((poll_start / 180 % 20)) -ne 0 ] || asks_since=
             over() { [ $(( $(date +%s) - poll_start )) -ge "$1" ]; }
             found=0
             repos=$(watched_repos) || found=$?
@@ -540,6 +574,10 @@ spec:
             # time (below) doesn't always leave the same repos for last.
             repos=$(printf '%s\n' $repos | awk -v k="$(( $(date +%s) / 180 ))" \
               '{ r[NR] = $0 } END { for (i = 0; i < NR; i++) print r[(i + k) % NR + 1] }')
+            # Those whose installation has no calls left come last, and are
+            # skipped.
+            repos=$({ for r in $repos; do gh_empty "/repos/$r/" || echo "$r"; done
+              for r in $repos; do ! gh_empty "/repos/$r/" || echo "$r"; done; })
             # Per repo the loop below makes four GitHub calls before it looks
             # at a commit (a token, the default branch, the open PRs, the
             # branch's head) and one more per commit for its statuses, one
@@ -554,17 +592,31 @@ spec:
             # only if there is none. A repo with no commit yet (GitHub
             # answers 409 "Git Repository is empty") has no PR and no
             # branch to re-run, so it is skipped.
-            pf=$(mktemp -d)
-            pf_dir() { printf '%s/%s' "$pf" "$(printf '%s' "$1" | tr / _)"; }
+            #
+            # The default branch and whether anything is open are in the repo
+            # list (repo_row). The PR list is read for every repo that has
+            # something open: only its PRs' updated_at tells of a new comment.
+            # A comment does not move the repo's own updated_at (checked on
+            # GitHub, 25 Dec 2026, #54).
             prefetch_repo() {
               d=$(pf_dir "$1"); mkdir -p "$d"
+              ! gh_empty "/repos/$1/" || return 0
               TOKEN=$(installation_token "$1") || return 0
               [ -n "$TOKEN" ] || return 0
               printf '%s' "$TOKEN" >"$d/token"
-              b=$(gh_api GET "/repos/$1" | jq -r .default_branch) && [ -n "$b" ] || return 0
+              _rw=$(repo_row "$1") || _rw=
+              b=${_rw%% *}
+              [ -n "$b" ] || b=$(gh_api GET "/repos/$1" | jq -r .default_branch) && [ -n "$b" ] || return 0
               printf '%s' "$b" >"$d/branch"
-              gh_api GET "/repos/$1/pulls?state=open&per_page=100" >"$d/pulls.tmp" && mv "$d/pulls.tmp" "$d/pulls"
-              if gh_api GET "/repos/$1/commits/$b" >"$d/commit.tmp" 2>"$d/commit.err"; then
+              case "$_rw" in
+                *" 0") echo '[]' >"$d/pulls" ;;
+                *) gh_api GET "/repos/$1/pulls?state=open&per_page=100" >"$d/pulls.tmp" && mv "$d/pulls.tmp" "$d/pulls" ;;
+              esac
+              # No push since the poller read the branch's head: it is that one.
+              if [ -n "$_rw" ] && jq -ce --arg row "$_rw" 'select((.pulls.row // "" | split(" ")[:2]) == ($row | split(" ")[:2]))
+                  | .commit.body | select(.sha)' "$(pf_cache "$1")" >"$d/commit.tmp" 2>/dev/null; then
+                mv "$d/commit.tmp" "$d/commit"
+              elif gh_api GET "/repos/$1/commits/$b" >"$d/commit.tmp" 2>"$d/commit.err"; then
                 mv "$d/commit.tmp" "$d/commit"
               elif grep -q 'HTTP 409' "$d/commit.err"; then
                 : >"$d/empty"
@@ -574,13 +626,19 @@ spec:
             # repo_heads REPO DIR BRANCH: one compact JSON object a line for
             # each open PR head of REPO and for its default branch, from the
             # files prefetch_repo left in DIR, else from GitHub. Needs $TOKEN.
+            # Not a settled one (above) with no PR update to look into since:
+            # nothing below can re-run it.
             repo_heads() {
-              { if [ -s "$2/pulls" ]; then cat "$2/pulls"; else gh_api GET "/repos/$1/pulls?state=open&per_page=100"; fi; } \
+              _sd=$(jq -c '.settled // {}' "$(pf_cache "$1")" 2>/dev/null) || _sd=
+              [ -n "$_sd" ] || _sd='{}'
+              { { if [ -s "$2/pulls" ]; then cat "$2/pulls"; else gh_api GET "/repos/$1/pulls?state=open&per_page=100"; fi; } \
                 | jq -c --arg r "$1" --arg fl "$FAST_LABEL" '.[] | select((.head.repo.full_name | ascii_downcase) == ($r | ascii_downcase))
                     | {sha: .head.sha, ref: ("pull/" + (.number | tostring)),
                        pr: .number, updated: .updated_at, labels: [.labels[]?.name | select(. == $fl)]}'
               { if [ -s "$2/commit" ]; then cat "$2/commit"; else gh_api GET "/repos/$1/commits/$3"; fi; } \
                 | jq -c --arg b "$3" '{sha: .sha, ref: $b, pr: null, updated: "", labels: []}'
+              } | jq -c --argjson sd "$_sd" --arg since "$asks_since" '($sd[.sha] // "") as $at
+                  | select($at == "" or (.updated > $at and .updated >= $since))'
             }
             n=0
             for repo in $repos; do
@@ -641,6 +699,7 @@ spec:
                 echo "slow: $prev took $(( now - prev_t ))s, poll $(( now - poll_start ))s in" >&2
               fi
               prev=$repo prev_t=$now
+              ! gh_skip "$repo" || continue
               if over 200; then echo "out of time: $repo and the repos after it wait for the next poll" >&2; break; fi
               pfd=$(pf_dir "$repo")
               if [ -e "$pfd/empty" ]; then echo "skip $repo: no commits yet" >&2; continue; fi
@@ -924,6 +983,13 @@ spec:
                 # Its vm run first: argo-ci/all is only final once that has
                 # finished, but one that broke may not have set it. Checked
                 # before the run itself, which leaves the run in /tmp/run.json.
+                # Once the old run is gone, only its new Status says why it is
+                # run again: ci-janitor's marks went with it. So nothing is
+                # deleted without the time (two waits of 30 s) and the calls
+                # to post it, and that post has until the pod's own end.
+                if over 205; then echo "out of time: $name waits for the next sweep" >&2; continue; fi
+                ! gh_skip "$repo" || break
+                GH_DEADLINE=$((poll_start + 275))
                 done_run "$name-vm" || { echo "skip $name: its vm run hasn't finished" >&2; continue; }
                 drop "$name-vm" || continue
                 done_run "$name" || { echo "skip $name: its run hasn't finished" >&2; continue; }

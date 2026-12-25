@@ -61,6 +61,27 @@ spec:
               each reason means.
             dashboard_url: "$(GRAFANA)/d/argo-ci-overview"
             runbook_url: "$(RUNBOOK)#argocidependencydown"
+        # An installation's hourly GitHub calls nearly used up (#54). At 0
+        # nothing starts in its repos until the hour is over. The calls start
+        # again every hour, so this fires in the last part of one.
+        - alert: ArgoCIGitHubCallsLow
+          expr: min by (namespace, installation) (argo_ci_github_calls_left_ratio{namespace="$(CI_NAMESPACE)"}) < 0.1
+          for: 2m
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            cause: "Argo CI has nearly used up its hourly GitHub calls"
+            summary: "Argo CI: {{ $labels.installation }}'s GitHub installation has {{ $value | humanizePercentage }} of its hourly calls left"
+            description: >-
+              The control loops share one hourly number of GitHub calls per
+              installation of the CI App. At 0, no new commit in
+              {{ $labels.installation }}'s repos is noticed until the hour is
+              over; other installations go on.
+              argo_ci_github_calls_left_ratio says which loop saw it;
+              docs/watched-repos.md says what an empty installation does.
+            dashboard_url: "$(GRAFANA)/d/argo-ci-overview"
+            runbook_url: "$(RUNBOOK)#argocigithubcallslow"
         # A component that stopped reporting its dependency, or its last
         # success, reads as unknown, never as fine: an empty query is the
         # same blind spot as a 0. A reconciler held at 0 replicas (an

@@ -68,7 +68,8 @@ class PrStatusTest(unittest.TestCase):
             'statuses': [{'context': c} for c in contexts]})
 
     def scrape(self, at, statuses='[{"context":"argo-ci/all"}]', **more):
-        env = {**os.environ, 'WWW': str(self.www), 'HEADS': str(self.dir / 'heads.json'),
+        env = {**os.environ, 'WWW': str(self.www), 'HEADS': str(self.dir / 'heads.json'), 'SEEN': str(self.dir / 'seen'),
+               'GH_CALLS': str(self.dir / 'calls'),
                'FAKE_REPOS': 'o/app', 'FAKE_API': str(self.api), 'FAKE_STATUSES': statuses,
                'FAKE_NOW': str(at), **more}
         r = subprocess.run(['sh'], input=self.source, env=env, capture_output=True, text=True, timeout=60)
@@ -93,6 +94,22 @@ class PrStatusTest(unittest.TestCase):
         self.assertEqual(heads[2]['first_seen'], T0)
         self.assertEqual(heads[2]['unchecked_seconds'], 900)
         self.assertEqual(heads[1]['unchecked_seconds'], 0)
+
+    def test_a_final_heads_statuses_are_read_again_after_15_minutes_or_a_pr_update(self):
+        # #54: until then what was read stands, so a quiet head costs nothing.
+        self.answer('/repos/o/app/pulls', [self.pull(1, SHA_A, updated=T0 - 3600)])
+        self.status(SHA_A, ['argo-ci/all'])
+        self.scrape(T0)
+        path = self.api / re.sub(r'[^A-Za-z0-9]', '_', '/repos/o/app/commits/%s/status' % SHA_A)
+        path.write_text(path.read_text().replace('success', 'failure'))
+        self.assertEqual(self.scrape(T0 + 180)['heads'][0]['state'], 'success')
+        self.assertEqual(self.scrape(T0 + 900)['heads'][0]['state'], 'failure')
+        path.write_text(path.read_text().replace('failure', 'pending'))
+        self.answer('/repos/o/app/pulls', [self.pull(1, SHA_A, updated=T0 + 1000)])
+        self.assertEqual(self.scrape(T0 + 1080)['heads'][0]['state'], 'pending')
+        # A pending one is read every time.
+        path.write_text(path.read_text().replace('pending', 'success'))
+        self.assertEqual(self.scrape(T0 + 2000)['heads'][0]['state'], 'success')
 
     def test_a_new_head_starts_its_wait_again(self):
         self.answer('/repos/o/app/pulls', [self.pull(2, SHA_A)])

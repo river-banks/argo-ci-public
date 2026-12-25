@@ -229,6 +229,13 @@ spec:
               valueFrom:
                 path: /tmp/deps
                 default: "{}"
+            # The lowest share of its hourly GitHub calls each installation had
+            # left, {"owner": 0.42} (gh_calls_left). ci-watch publishes it as
+            # argo_ci_github_calls_left_ratio{loop="github-poller"} (#54).
+            - name: calls-left
+              valueFrom:
+                path: /tmp/calls-left
+                default: "{}"
             # Where the poll's time went and what GitHub answered (#893), for the
             # metrics below; "none" when the poll ended before writing it.
             - name: phase-setup

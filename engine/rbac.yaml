@@ -444,6 +444,7 @@ subjects:
 # finished repo-ci run and its vm run, and starts it again under the same
 # name. It can't patch or stop runs, read Secrets or touch anything else.
 # list: the start bound counts the runs made in the last hour (#1069).
+# It reads the poller's cache, to skip what can't have changed (#54).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -461,6 +462,10 @@ rules:
     verbs: ["create", "get", "list", "delete"]
   - apiGroups: ["argoproj.io"]
     resources: ["workflowtemplates"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ci-poller-cache"]
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

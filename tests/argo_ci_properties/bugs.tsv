@@ -93,6 +93,8 @@ e6b7f49c	e6b7f49c	upstream	janitor	Rule 2d marked and deleted a poll that was on
 48	ead5b422	here	poller	The cluster took a commit over while the pull host was still running a Check longer than 30 minutes, which stopped it and started every Check again	test_route_subset_props.TakeoverProperties.test_a_commit_whose_newest_renewal_says_a_run_is_going_is_left_to_the_pull_host	
 48	ead5b422	here	poller	The run after a takeover ran again every Check the pull host had already passed on the commit	test_route_subset_props.TakeoverProperties.test_a_takeover_runs_exactly_the_checks_the_pull_host_has_not_passed	
 50	16cad333	here	sandbox lane	One repo's long checks held every Sandbox Lane place, and other repos' checks of a few seconds waited up to an hour behind them	test_routed_lock_props.SandboxShareProperties.test_one_repos_long_checks_leave_the_places_past_its_share	
+54	0eb13b6e	here	poller	While one installation had no GitHub calls left, each call to it waited 60 s twice, and the poll was killed with the other installations' new commits unseen for 11 minutes	test_github_props.EmptyInstallationProperties.test_an_empty_installation_is_never_waited_for_nor_asked_again	
+54	0eb13b6e	here	poller	An installation whose repo list could not be read lost all its repos: logged as not watched, the poll failed, and the cache dropped them	test_github_props.EmptyInstallationProperties.test_a_repo_list_that_cannot_be_read_keeps_the_repos_it_had	
 895	202cbc4a	upstream	tests	test(argo-ci): pin how the poller treats quiet stuck PRs and the cached Urgent label (#895)	-	a test-only commit; no product bug
 2e42ec7d	2e42ec7d	upstream	board	fix(argo-ci): Tweak percentiles count both routes, like the board's headline	-	dashboard or alert rule; the render test and promtool rule tests cover it
 a3acddb0	a3acddb0	upstream	board	Review fix: ArgoCICronFailing's summary names the poller's 15-minute window	-	dashboard or alert rule; the render test and promtool rule tests cover it
@@ -193,3 +195,4 @@ e266e883	e266e883	upstream	Argo CD	argo-ci: longer poller deadline, ExternalSecr
 6	edda4dd5	here	port	Fixes made upstream after the import were missing here	-	a port; each fix it brought has its own upstream row
 12	79a9eaf5	here	test only	The Performance Review tests failed once the real date left the scripted week	-	the fix is to the test
 17	51f2f16e	here	test only	The source init test rewrote its own temp path when that path held a name it looks for	-	the fix is to the test
+54	0eb13b6e	here	poller	No poll was ever idle: the ETag of a PR list changes with the token, and each poll mints new ones	-	a whole poll against the fake GitHub: tests/argo_ci_poller CallsLeftTests.test_quiet_polls_are_idle_and_ask_for_no_repo_and_no_pr_list

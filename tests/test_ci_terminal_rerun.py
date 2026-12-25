@@ -92,6 +92,8 @@ def fake_boundary(kind, args):
             i += 2
         else:
             i += 1
+    if any('/configmaps/' in str(a) for a in args):
+        sys.exit(22)  # no poller cache: every read is made
     if any(str(a).endswith('-vm') for a in args):
         # The run's vm run (repo-ci-vm): most of these runs have none.
         vm = state.get('vm')

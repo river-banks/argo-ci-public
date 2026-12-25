@@ -4,7 +4,10 @@
 # poll reads, with the ETag of each answer (poller/find.sh says the
 # shape). Each poll asks GitHub with those ETags; a repo with nothing new
 # answers 304, which costs none of the hour's calls, and the poll carries
-# on from the cached answer. The poller keeps it under 512 KiB. Losing it
+# on from the cached answer. The PR list is not even asked for unless the
+# repo list says it can have changed (#54). "_repos" is what each
+# installation last listed, for when its list can't be read. ci-rerun reads
+# it too, to leave commits that passed or failed unread. The poller keeps it under 512 KiB. Losing it
 # costs one poll of full reads.
 #
 # Shipped with no data: Argo CD applies it server-side and so leaves the

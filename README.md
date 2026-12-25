@@ -34,8 +34,8 @@ A minimal Overlay's `kustomization.yaml`:
 
 ```yaml
 resources:
-  - https://github.com/river-banks/argo-ci-engine//engine?ref=v0.3.7
-  - https://github.com/river-banks/argo-ci-engine//run-record?ref=v0.3.7
+  - https://github.com/river-banks/argo-ci-engine//engine?ref=v0.3.8
+  - https://github.com/river-banks/argo-ci-engine//run-record?ref=v0.3.8
   - ci-github-app.yaml   # however the Install makes that Secret
 ```
 

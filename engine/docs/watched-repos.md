@@ -33,13 +33,53 @@ No repo drops out of the watched set quietly:
   token: if its `/user/repos` misses a Watched Repo, the cron goes red.
 - If GitHub can't list the repos (a bad App key, a revoked token), or lists
   none at all (every installation lost its token), the poll fails at once.
-- An installation it can't get a token for is skipped, with a line in the
-  log, and the others go on; their repos with Checks then fail the poll as
-  above.
+- An installation it can't get a token for, or whose list can't be read,
+  keeps the repos it last listed for up to 90 minutes (github-poller keeps
+  them in `ci-poller-cache`), and the others go on. With none known, or
+  after that, it is skipped with a line in the log, and its repos with
+  Checks then fail the poll as above. One with no calls left (below) never
+  does.
 - An archived repo with Checks is logged (`not watched: ... is archived`)
   and doesn't fail the poll: archiving is a choice. Remove its Checks.
 
 Names match whatever their case, as GitHub's do.
+
+## An installation with no calls left
+
+GitHub gives each installation of the CI App one number of calls an hour,
+which `github-poller`, `ci-rerun`, `ci-pr-status` and `ci-verbs` share. When
+an answer says 0 are left (`x-ratelimit-remaining`), nothing works in that
+installation until the reset it names, up to an hour on. Then:
+
+- **It is not waited for**, unless the reset is under 10 seconds off. The
+  call fails at once, and so does every later one to it in that pass,
+  unasked. The log says it once: `skip <owner>'s repos: its GitHub
+  installation has no calls left until <time>`.
+- **Other installations go on as normal**, and their repos are looked at
+  first. An App has one installation per account, so it is known by its
+  owner.
+- **Its repos are not lost.** They are not logged as `not watched`, the poll
+  does not fail, and what `ci-poller-cache` holds of them stays, so the poll
+  after the reset reads only what changed. New commits, comments and labels
+  there wait for that poll; none is dropped.
+- **Runs already going finish**, but their Statuses are posts to the same
+  installation: a post that fails waits out at most two minutes, as before.
+
+`ArgoCIGitHubCallsLow` fires for an installation under 10%.
+`argo_ci_github_calls_left_ratio{loop, installation}` has the lowest share
+each loop saw in its latest pass. To get calls back, wait for the reset; to
+use fewer, slow `poller-schedule`, `rerun-schedule` or `verbs-schedule`, or
+install the App on fewer repos.
+
+A loop reads only what can have changed. The repo list gives each repo's
+default branch, last push and number of open issues and PRs, 100 repos a
+call. `github-poller` reads a repo's PR list when one of those moved, on every
+poll for 5 minutes after, and whenever it is 5 minutes old. So a push or a
+new PR is noticed on the next poll, and so is a `ci-priority` label that
+follows one within 5 minutes; a label or a comment on a PR that is otherwise
+quiet, within 5 minutes and a poll. A comment moves nothing in the repo list
+(not even the repo's `updated_at`), so `ci-rerun` reads the PR list of every
+repo with something open on each sweep.
 
 A repo the CI App can see with no Checks gets no run and no Status. Install
 the App on selected repos, not a whole organisation, so a leaked key

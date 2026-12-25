@@ -79,6 +79,15 @@ spec:
     templates:
       - name: verbs
         activeDeadlineSeconds: 240
+        outputs:
+          parameters:
+            # The lowest share of its hourly GitHub calls each installation had
+            # left (gh_calls_left in scripts.yaml), which ci-watch publishes
+            # as argo_ci_github_calls_left_ratio (#54).
+            - name: calls-left
+              valueFrom:
+                path: /tmp/calls-left
+                default: "{}"
         retryStrategy:
           limit: 1
           retryPolicy: Always
@@ -131,6 +140,11 @@ spec:
             set -eu
             apk add --no-cache -q curl jq openssl >/dev/null
             . /ci-scripts/github.sh
+            # No GitHub call past 200 s, and no wait for an installation with
+            # none left (#54; gh_empty in scripts.yaml).
+            GH_DEADLINE=$(($(date +%s) + 200))
+            gh_calls_start
+            trap 'gh_calls_left >/tmp/calls-left' EXIT
             sa=/var/run/secrets/kubernetes.io/serviceaccount
             ns=$(cat "$sa/namespace")
             url="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/$ns/workflows"
@@ -253,6 +267,7 @@ spec:
             case "$app_id" in ''|*[!0-9]*) app_id=-1 ;; esac
             asked_any=0
             for repo in $repos; do
+              ! gh_skip "$repo" || continue
               TOKEN=$(installation_token "$repo") || { echo "skip $repo: no token" >&2; continue; }
               # Up to 5 pages of 100, oldest first.
               comments=""; page=1

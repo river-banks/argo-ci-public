@@ -51,6 +51,11 @@ def library(gh_api_command, real=('run_tier_spec', 'raise_runs')):
         'installation_token() { printf fixture; }\n'
         'ci_login() { printf ci-bot; }\n'
         'watched_repos() { printf "%s\\n" $FAKE_REPOS; return ${FAKE_FOUND:-0}; }\n'
+        # Calls left (#54): never used up, and the repo list says nothing.
+        'GH_CALLS=${GH_CALLS:-/tmp/gh-calls-fake}\n'
+        'gh_calls_start() { :; }\ngh_empty() { return 1; }\ngh_skip() { return 1; }\ngh_closed() { return 1; }\n'
+        'gh_note() { :; }\ngh_calls_left() { echo "{}"; }\nrepo_row() { return 1; }\n'
+        'pulls_due() { moved=0; return 0; }\n'
         'gh_api() { ' + gh_api_command + '; }\n'
         'ci_statuses() { if [ -n "${FAKE_STATUSES_SHA:-}" ] && [ "$2" != "$FAKE_STATUSES_SHA" ]; then printf "[]";'
         ' else printf "%s" "${FAKE_STATUSES:-[]}"; fi; }\n'

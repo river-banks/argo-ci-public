@@ -42,6 +42,20 @@ class Repo:
         self.comments = {}   # PR number -> [comment]
         self.check_runs = []   # check runs posted by the App (POST /check-runs), in order
         self.events = []     # the repo's events feed (/events), newest first
+        self.issues = 0      # open issues, which open_issues_count counts with the open PRs
+        self.pushes, self._heads = 0, None
+
+    def listed(self):
+        """What GitHub's repo lists say of it. pushed_at moves with any head
+        and open_issues_count with a PR; a comment or a label moves neither
+        (checked on GitHub, 25 Dec 2026: updated_at stays too)."""
+        heads = (self.main_sha, sorted(p['sha'] for p in self.pulls))
+        if heads != self._heads:
+            self.pushes, self._heads = self.pushes + 1, heads
+        pushed = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=self.pushes)
+        return {'full_name': self.full_name, 'archived': self.archived, 'default_branch': 'main',
+                'pushed_at': pushed.strftime('%Y-%m-%dT%H:%M:%SZ'), 'updated_at': '2026-01-01T00:00:00Z',
+                'open_issues_count': len(self.pulls) + self.issues}
 
     def committed(self, sha):
         """The commit's committer date, as GitHub writes it: fixed once asked for."""
@@ -66,6 +80,9 @@ class GitHub:
         self.fail_code = {}       # path (no query) -> (HTTP status, message) it is answered with
         self.calls = []           # (method, path, token)
         self.replies = []         # (method, path, HTTP status) of each answer, in order
+        self.limit = 15000        # each installation's calls an hour
+        self.used = {}            # installation id -> how many it has used (a 304 is free)
+        self.resets = {}          # installation id -> when its hour ends (epoch; default an hour on)
         self.posted = []          # (repo, sha, status)
         self.pr_comments = []     # (repo, PR number, body)
         self.refuse_comments = False
@@ -136,12 +153,26 @@ def github_handler(gh):
             # As GitHub does: a GET's answer carries an ETag, and a GET that
             # sends it back as If-None-Match while the answer is the same
             # gets 304 with no body.
-            etag = 'W/"' + hashlib.sha1(data).hexdigest() + '"' if self.command == 'GET' and code == 200 else None
+            # The ETag of a repo and of its PR list changes with the token too
+            # (Vary: Authorization), so a poll with new tokens never gets 304.
+            path = urlsplit(self.path).path
+            vary = self.headers.get('Authorization', '') if re.fullmatch(r'/repos/[^/]+/[^/]+(/pulls)?', path) else ''
+            etag = 'W/"' + hashlib.sha1(data + vary.encode()).hexdigest() + '"' if self.command == 'GET' and code == 200 else None
             if etag and self.headers.get('If-None-Match') == etag:
                 code, data = 304, b''
             with gh.lock:
                 gh.replies.append((self.command, urlsplit(self.path).path, code))
             self.send_response(code)
+            inst = gh.tokens.get(self.headers.get('Authorization', '')[len('Bearer '):], (None,))[0]
+            if inst is not None:
+                with gh.lock:
+                    if code != 304 and gh.used.get(inst, 0) < gh.limit:
+                        gh.used[inst] = gh.used.get(inst, 0) + 1
+                    left = gh.limit - gh.used.get(inst, 0)
+                self.send_header('X-RateLimit-Limit', str(gh.limit))
+                self.send_header('X-RateLimit-Remaining', str(left))
+                self.send_header('X-RateLimit-Reset', str(int(gh.resets.get(inst, time.time() + 3600))))
+                self.send_header('X-RateLimit-Resource', 'core')
             if code != 304:
                 self.send_header('Content-Type', 'application/json')
             if etag:
@@ -167,6 +198,9 @@ def github_handler(gh):
                 stall = gh.stall_once.pop(path, 0)
             if stall:
                 time.sleep(stall)
+            inst = gh.tokens.get(token, (None,))[0]
+            if inst is not None and gh.used.get(inst, 0) >= gh.limit:
+                return self.reply(403, {'message': f'API rate limit exceeded for installation ID {inst}.'})
             if path in gh.fail:
                 return self.reply(401, {'message': 'Bad credentials'})
             if path in gh.fail_code:
@@ -211,7 +245,7 @@ def github_handler(gh):
                     return self.reply(403, {'message': 'not an installation token'})
                 inst = gh.tokens[token][0]
                 names = gh.installations[inst]['repos']
-                items = [{'full_name': n, 'archived': gh.repos[n].archived} for n in names]
+                items = [gh.repos[n].listed() for n in names]
                 return self.reply(200, {'total_count': len(items), 'repositories': page(items, query)})
             if path == '/user':
                 if token != STOPGAP_TOKEN:
@@ -220,7 +254,7 @@ def github_handler(gh):
             if path == '/user/repos':
                 if token != STOPGAP_TOKEN:
                     return self.reply(403, {'message': 'Resource not accessible by integration'})
-                items = [{'full_name': n, 'archived': gh.repos[n].archived if n in gh.repos else False}
+                items = [gh.repos[n].listed() if n in gh.repos else {'full_name': n, 'archived': False}
                          for n in gh.user_repos]
                 return self.reply(200, page(items, query))
 
@@ -282,7 +316,10 @@ def github_handler(gh):
                 latest = {}
                 for s in repo.statuses.get(m[1], []):
                     latest[s['context']] = s
-                return self.reply(200, {'statuses': list(latest.values())})
+                states = {s['state'] for s in latest.values()}
+                return self.reply(200, {'statuses': list(latest.values()), 'total_count': len(latest),
+                                        'state': 'failure' if states & {'failure', 'error'}
+                                        else 'pending' if 'pending' in states or not states else 'success'})
             if rest == '/commits' and getattr(repo, 'empty', False):
                 return self.reply(409, {'message': 'Git Repository is empty.'})
             if rest == '/events':

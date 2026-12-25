@@ -174,6 +174,57 @@ class RateLimitProperties(unittest.TestCase):
             self.assertEqual(out, '', 'a failed call prints no answer')
 
 
+class EmptyInstallationProperties(unittest.TestCase):
+    """What a loop with a time limit does when an installation has no calls left (#54)."""
+
+    def script(self, tail, answers, seed='', shell=None):
+        scripts = props.docs(props.engine('scripts.yaml'))[0]['data']
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'curl').write_text(FAKE_CURL)
+            (tmp / 'curl').chmod(0o755)
+            for i, (code, h, text) in enumerate(answers, 1):
+                (tmp / f'c{i}').write_text(str(code))
+                (tmp / f'h{i}').write_text(''.join(f'{k}: {v}\r\n' for k, v in h.items()))
+                (tmp / f'b{i}').write_text(text)
+            (tmp / 'last').write_text(str(len(answers)))
+            (tmp / 'calls').mkdir()
+            (tmp / 'app').mkdir()
+            for f in ('app-id', 'private-key'):
+                (tmp / 'app' / f).write_text('1')
+            (tmp / 'calls' / 'repos').write_text(seed)
+            r = props.sh(scripts['github.sh'].replace('/github-app/', f'{tmp}/app/')
+                         + '\nsleep() { echo "$1" >> "$STATE/slept"; }\nTOKEN=t\nGH_DEADLINE=$(($(date +%s) + 300))\n' + tail,
+                         shell=shell, env={'PATH': f'{tmp}:/usr/bin:/bin', 'STATE': str(tmp), 'HOME': str(tmp),
+                                           'GH_CALLS': str(tmp / 'calls')})
+            slept = (tmp / 'slept').read_text().split() if (tmp / 'slept').exists() else []
+            return r, slept, int((tmp / 'n').read_text())
+
+    @given(st.integers(60, 3600), st.integers(1, 4), st.sampled_from([403, 429]), st.sampled_from(props.shells()))
+    @settings(max_examples=15)
+    def test_an_empty_installation_is_never_waited_for_nor_asked_again(self, reset, more, code, shell):
+        # 25 Dec 2026: each call waited 60 s twice, one after another, and
+        # the poll was killed with other installations' commits unseen.
+        empty = (code, {'X-RateLimit-Limit': '5000', 'X-RateLimit-Remaining': '0',
+                        'X-RateLimit-Reset': str(int(time.time()) + reset)},
+                 '{"message":"API rate limit exceeded for installation ID 1."}')
+        r, slept, calls = self.script('gh_api GET /repos/Acme/app/pulls; ' * (more + 1)
+                                      + 'gh_api GET /repos/other/app/pulls', [empty, (200, {}, '[]')], shell=shell)
+        self.assertEqual((slept, calls, r.stdout), ([], 2, '[]'), r.stderr)
+
+    @given(st.lists(st.sampled_from(['a', 'b.c', 'D']), min_size=1, unique=True), st.sampled_from(props.shells()))
+    @settings(max_examples=10)
+    def test_a_repo_list_that_cannot_be_read_keeps_the_repos_it_had(self, names, shell):
+        # The failed list dropped them all from the watched repos, the poll
+        # failed as if access was lost, and the cache forgot them.
+        seed = ''.join(f'7 {int(time.time()) - 600} 0 acme/{n} main 2026-01-01T00:00:00Z - 1\n' for n in names)
+        tail = ("app_jwt() { echo jwt; }\ninstall_token() { echo t; }\n"
+                "gh_pages() { case \"$1\" in /app/*) echo '{\"id\": 7, \"account\": {\"login\": \"acme\"}}' ;; *) return 1 ;; esac; }\n"
+                'curl >/dev/null; visible_repos')
+        r, _, _ = self.script(tail, [(200, {}, '')], seed, shell)
+        self.assertEqual(r.stdout.split(), [f'acme/{n}' for n in names], r.stderr)
+
+
 class HealthNoteProperties(unittest.TestCase):
     """What gh_api notes about GitHub for the run's dependency signals."""
 

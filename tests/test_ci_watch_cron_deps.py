@@ -119,6 +119,23 @@ class CronDependencyTests(unittest.TestCase):
         self.assertFalse([line for line in lines if line.startswith('argo_ci_cron_last_success')])
 
 
+class CallsLeftTests(unittest.TestCase):
+    """What each loop's newest run saw left of an installation's hourly calls (#54)."""
+
+    def loop(self, cron, ended, left):
+        run = cron_run(cron, 'Succeeded', ended, {})
+        run['status']['nodes']['find']['outputs']['parameters'].append({'name': 'calls-left', 'value': json.dumps(left)})
+        return run
+
+    def test_each_loop_and_installation_is_one_series_from_the_newest_run(self):
+        lines, _, _ = scrape([self.loop('github-poller', 300, {'acme': 0.9}), self.loop('github-poller', 60, {'acme': 0.05, 'other': 0.8}),
+                              self.loop('ci-rerun', 100, {'acme': 0.2}), self.loop('ci-verbs', 4000, {'acme': 0})])
+        self.assertEqual(sorted(x for x in lines if x.startswith('argo_ci_github_calls_left_ratio')), [
+            'argo_ci_github_calls_left_ratio{loop="ci-rerun",installation="acme"} 0.2',
+            'argo_ci_github_calls_left_ratio{loop="github-poller",installation="acme"} 0.05',
+            'argo_ci_github_calls_left_ratio{loop="github-poller",installation="other"} 0.8'])
+
+
 class LastSuccessTests(unittest.TestCase):
     def test_the_time_of_the_latest_succeeded_run_is_published(self):
         lines, after, _ = scrape([cron_run('github-poller', 'Succeeded', 200, {}), cron_run('github-poller', 'Succeeded', 80, {}),

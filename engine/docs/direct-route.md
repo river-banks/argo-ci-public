@@ -74,6 +74,13 @@ whoever runs it.
 If `ci-first-seen` can't be read, no commit passes the grace that poll. That
 only delays the fallback; guessing could run a commit twice.
 
+When an installation of the CI App has used up its hourly GitHub calls, the
+cluster is no fallback for its repos until GitHub's reset, up to an hour on:
+it claims nothing there and takes nothing over, and the poll after the reset
+goes on from what it knew. The pull host posts as its own App, with its own
+calls, so it is not held. Repos of other installations are claimed as usual
+([watched-repos.md](watched-repos.md#an-installation-with-no-calls-left)).
+
 ## What a takeover keeps
 
 A takeover comes when the pull host is slow or gone, which is when running

@@ -3,6 +3,30 @@
 rule_files: [health.yaml]
 evaluation_interval: 1m
 tests:
+  # ArgoCIGitHubCallsLow: one alert an installation, whichever loop saw it.
+  - name: an installation's hourly calls nearly used up
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_github_calls_left_ratio{namespace="argo-ci",loop="github-poller",installation="acme"}'
+        values: '0.5 0.2 0.05x10'
+      - series: 'argo_ci_github_calls_left_ratio{namespace="argo-ci",loop="ci-rerun",installation="acme"}'
+        values: '0.5 0.2 0.08x10'
+      - series: 'argo_ci_github_calls_left_ratio{namespace="argo-ci",loop="github-poller",installation="other"}'
+        values: '0.9x12'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArgoCIGitHubCallsLow
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, installation: acme}
+  - name: enough calls left
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_github_calls_left_ratio{namespace="argo-ci",loop="github-poller",installation="acme"}'
+        values: '0.4x12'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArgoCIGitHubCallsLow
+        exp_alerts: []
   # ArgoCIDependencyDown: a dependency down for 5 minutes, with its reason.
   - name: ci-watch can't reach the Kubernetes API
     interval: 1m

@@ -16,7 +16,13 @@ data:
   #                      ci_statuses and set_status need it.
   #   Who we are         ci_login: the App's bot login. Statuses count only
   #                      when it posted them.
-  #   Which repos        watched_repos, visible_repos. watched_repos returns
+  #   Calls left         $GH_DEADLINE (epoch seconds, set by the caller) turns
+  #                      it on: gh_empty, gh_skip, gh_closed, gh_note,
+  #                      gh_calls_left. No call waits for an installation
+  #                      whose calls are used up past what the caller has.
+  #   Which repos        watched_repos, visible_repos, repo_row (what the
+  #                      repo list says of a repo), pulls_due (whether its PR
+  #                      list can have changed). watched_repos returns
   #                      1 if the repos can't be listed, and 2 after printing
   #                      the rest if a repo with Checks is not visible, so a
   #                      caller never takes a partial read for a full one.
@@ -165,17 +171,120 @@ data:
       esac
     }
 
+    # --- The hour's calls (#54) ---
+    # An installation of the App has one hourly number of calls, shared by
+    # every loop. Once GitHub says 0 are left, nothing works there until the
+    # reset, up to an hour on; other installations are not touched. A loop
+    # that sets $GH_DEADLINE (epoch seconds: when it must be done asking) gets:
+    #   - no wait for such a reset past $GH_PATIENCE seconds (10) or past
+    #     $GH_DEADLINE: the call fails at once, and so does every later call to
+    #     that installation until its reset, without asking;
+    #   - no call at all once $GH_DEADLINE has passed;
+    #   - the lowest share of calls left each installation showed
+    #     (gh_calls_left), for ci-watch to publish.
+    # A step that sets none waits as gh_api always has (its two capped waits).
+    # An App has one installation per account, so an installation is known by
+    # its account, the owner in a repo's name; the stopgap token is "token".
+    # What is learnt is kept in files in $GH_CALLS, as the loops ask in
+    # background jobs: empty-OWNER holds the reset, seen one "OWNER LEFT
+    # LIMIT" line an answer, repos what visible_repos last listed.
+    GH_CALLS=${GH_CALLS:-/tmp/gh-calls}
+
+    # gh_calls_start: forget what an earlier pass learnt.
+    gh_calls_start() { rm -rf "$GH_CALLS" && mkdir -p "$GH_CALLS"; }
+
+    # gh_owner PATH: whose calls a call to PATH uses, into $_go; empty for
+    # none (the App's own calls). The caller of /installation/... says whose
+    # token it holds in $GH_OWNER.
+    gh_owner() {
+      case "$1" in
+        /repos/*/*) _go=${1#/repos/}; _go=${_go%%/*} ;;
+        /installation/*) _go=${GH_OWNER:-} ;;
+        /user*) _go=token ;;
+        *) _go= ;;
+      esac
+      [ -n "$_go" ] || return 0
+      { [ -s /github-app/app-id ] && [ -s /github-app/private-key ]; } || _go=token
+      case "$_go" in *[A-Z]*) _go=$(printf '%s' "$_go" | tr 'A-Z' 'a-z') ;; esac
+      case "$_go" in *[!a-z0-9_-]*) _go= ;; esac
+    }
+
+    # gh_empty PATH: 0 if the installation PATH asks has no calls left, and
+    # its reset (into $_gr) is further off than this caller waits.
+    gh_empty() {
+      [ -n "${GH_DEADLINE:-}" ] || return 1
+      gh_owner "$1"
+      [ -n "$_go" ] && [ -s "$GH_CALLS/empty-$_go" ] || return 1
+      read -r _gr <"$GH_CALLS/empty-$_go" || return 1
+      _gn=$(date +%s)
+      _gw=$((GH_DEADLINE - _gn))
+      [ "$_gw" -le "${GH_PATIENCE:-10}" ] || _gw=${GH_PATIENCE:-10}
+      [ "$_gr" -gt "$_gn" ] && [ $((_gr - _gn)) -gt "$_gw" ]
+    }
+
+    # gh_closed PATH: 0 if a call to PATH must not be made now.
+    gh_closed() {
+      [ -n "${GH_DEADLINE:-}" ] || return 1
+      [ "$(date +%s)" -lt "$GH_DEADLINE" ] || return 0
+      gh_empty "$1"
+    }
+
+    # gh_skip REPO: 0 if REPO's installation is empty, saying so once an
+    # installation.
+    gh_skip() {
+      gh_empty "/repos/$1/" || return 1
+      if mkdir "$GH_CALLS/said-$_go-$_gr" 2>/dev/null; then
+        echo "skip $_go's repos: its GitHub installation has no calls left until $(date -u -d "@$_gr" +%H:%M:%SZ)" >&2
+      fi
+      return 0
+    }
+
+    # gh_note PATH HEADERS: what the answer in the file HEADERS says is left.
+    gh_note() {
+      [ -n "${GH_DEADLINE:-}" ] && [ -s "$2" ] || return 0
+      gh_owner "$1"
+      [ -n "$_go" ] || return 0
+      [ -d "$GH_CALLS" ] || mkdir -p "$GH_CALLS" 2>/dev/null || return 0
+      tr -d '\r' <"$2" | awk -v o="$_go" -v dir="$GH_CALLS" '
+        { k = tolower($1) }
+        k == "x-ratelimit-limit:" { l = $2 }
+        k == "x-ratelimit-remaining:" { r = $2 }
+        k == "x-ratelimit-reset:" { t = $2 }
+        k == "x-ratelimit-resource:" { c = $2 }
+        END {
+          if (r !~ /^[0-9]+$/ || l !~ /^[0-9]+$/ || l + 0 == 0 || (c != "" && c != "core")) exit
+          print o, r, l >>(dir "/seen")
+          if (r + 0 == 0 && t ~ /^[0-9]+$/) print t >(dir "/empty-" o)
+        }' || true
+    }
+
+    # gh_calls_left: the lowest share of its hourly calls each installation
+    # had left in any answer of this pass, as {"owner": 0.42}.
+    gh_calls_left() {
+      awk 'NF == 3 { s = $2 / $3; if (!($1 in m) || s < m[$1]) m[$1] = s }
+        END { printf "{"; for (o in m) { printf "%s\"%s\": %.4f", (n++ ? ", " : ""), o, m[o] }; print "}" }' \
+        "$GH_CALLS/seen" 2>/dev/null || echo '{}'
+    }
+
     # gh_api METHOD PATH [JSON]. Needs $TOKEN. Prints the answer; on a
     # failure logs the HTTP code and GitHub's message, not just curl's.
     # GitHub's secondary rate limit (403 or 429, seen in bursts of status
     # posts on 2026-10-16) is waited out: Retry-After, else the reset time
     # if the hour's calls are used up, else a minute; at most a minute a
-    # time and three tries, so a step stays inside its deadline.
+    # time and three tries, so a step stays inside its deadline. With
+    # $GH_DEADLINE set, it fails at once instead when the wait can't help
+    # (gh_closed, above).
     gh_header() { tr -d '\r' < "$_gh_d/h" | awk -v k="$1" 'tolower($1) == k ":" {v = $2} END {print v}'; }
     gh_api() {
       _gh_d=$(mktemp -d)
       _gh_try=1
       while :; do
+        if gh_closed "$2"; then
+          # An empty installation is said once, by gh_skip.
+          gh_empty "$2" || echo "GitHub $1 $2: not asked: out of time" >&2
+          rm -rf "$_gh_d"
+          return 22
+        fi
         if [ -n "${3:-}" ]; then
           _gh_code=$(curl -sS $CURL_LIMITS -X "$1" -H "Authorization: Bearer $TOKEN" \
             -H "Accept: application/vnd.github+json" \
@@ -187,6 +296,7 @@ data:
             -H "X-GitHub-Api-Version: 2022-11-28" \
             -D "$_gh_d/h" -o "$_gh_d/b" -w '%{http_code}' "$API$2") && _gh_rc=0 || { _gh_rc=$?; _gh_code=000; }
         fi
+        gh_note "$2" "$_gh_d/h"
         case "$_gh_code" in 2??)
           dep_seen github-api ok
           cat "$_gh_d/b"; rm -rf "$_gh_d"; return 0 ;;
@@ -202,9 +312,14 @@ data:
           elif printf '%s' "$_gh_msg" | grep -qi 'rate limit'; then _gh_wait=60
           fi ;;
         esac
-        if [ -n "$_gh_wait" ] && [ "$_gh_try" -lt 3 ]; then
+        if [ -n "$_gh_wait" ]; then
           [ "$_gh_wait" -gt 0 ] 2>/dev/null || _gh_wait=1
           [ "$_gh_wait" -le 60 ] || _gh_wait=60
+          # No wait that ends past the caller's own time, nor for an
+          # installation whose calls are used up.
+          if gh_empty "$2" || { [ -n "${GH_DEADLINE:-}" ] && [ $(($(date +%s) + _gh_wait)) -ge "$GH_DEADLINE" ]; }; then _gh_wait=; fi
+        fi
+        if [ -n "$_gh_wait" ] && [ "$_gh_try" -lt 3 ]; then
           echo "GitHub $1 $2: HTTP $_gh_code (${_gh_msg:-rate limited}, ${_gh_left:-?} calls left); waiting ${_gh_wait}s" >&2
           sleep "$_gh_wait"
           _gh_try=$((_gh_try + 1))
@@ -255,33 +370,93 @@ data:
     # it is never watched). Fails if GitHub
     # can't list them, or if it lists none at all (every installation lost
     # its token, the App is on no account, the token reaches nothing), so
-    # a total loss of access fails the poll. An installation it can't get a
-    # token for, or read the repos of, is skipped with a message. Sets
+    # a total loss of access fails the poll. Sets
     # $TOKEN, so call it in a subshell: $(visible_repos).
+    #
+    # What the list says of each repo is kept in $GH_CALLS/repos, a line each
+    # (repo_row reads it):
+    #   INSTALLATION READ ARCHIVED OWNER/NAME BRANCH PUSHED UPDATED OPEN
+    # READ is when the list was read, ARCHIVED 1 or 0, BRANCH the default
+    # branch, PUSHED and UPDATED the repo's times, OPEN its open issues and
+    # PRs; "-" for what GitHub left out. An installation it can't get a token
+    # for, or read the repos of, keeps the lines already there if they are
+    # under 90 minutes old (#54: a failed list is not a lost repo, and a used
+    # up hour is over by then); with none it is skipped with a message.
     visible_repos() {
+      mkdir -p "$GH_CALLS"
+      installs=
       if [ -s /github-app/app-id ] && [ -s /github-app/private-key ]; then
         jwt=$(app_jwt)
         TOKEN=$jwt
         installs=$(gh_pages /app/installations .) \
           || { echo "GitHub App: can't list its installations" >&2; return 1; }
-        seen=$(for id in $(printf '%s\n' "$installs" | jq -r .id); do
+        rows=$(for id in $(printf '%s\n' "$installs" | jq -r '"\(.id):\(.account.login // "")"'); do
+          GH_OWNER=${id#*:} id=${id%%:*}
           # Reads only which repos it covers.
           TOKEN=$(install_token "$jwt" "$id" '{"permissions":{"metadata":"read"}}') || TOKEN=""
-          [ -n "$TOKEN" ] || { echo "GitHub App: no token for installation $id; its repos are skipped" >&2; continue; }
+          [ -n "$TOKEN" ] || { known_repos "$id" "no token for installation $id"; continue; }
           got=$(gh_pages /installation/repositories .repositories) \
-            || { echo "GitHub App: can't list installation $id's repos; skipped" >&2; continue; }
-          printf '%s\n' "$got" | jq -r 'if .archived then "archived " + .full_name else .full_name end'
+            || { known_repos "$id" "can't list installation $id's repos"; continue; }
+          printf '%s\n' "$got" | repo_rows "$id"
         done)
       elif [ -s /github-app/token ]; then
         TOKEN=$(cat /github-app/token)
-        got=$(gh_pages /user/repos .) || { echo "can't list the stopgap token's repos" >&2; return 1; }
-        seen=$(printf '%s\n' "$got" | jq -r 'if .archived then "archived " + .full_name else .full_name end')
+        got=$(gh_pages /user/repos .) || { ! gh_empty /user/repos || return 0; echo "can't list the stopgap token's repos" >&2; return 1; }
+        rows=$(printf '%s\n' "$got" | repo_rows 0)
       else
         echo "no GitHub App values or token in /github-app" >&2
         return 1
       fi
-      [ -n "$seen" ] || { echo "CI can see no repo: check the CI App's installations or the token" >&2; return 1; }
-      printf '%s\n' "$seen"
+      if [ -z "$rows" ]; then
+        # None listed, as an installation has no calls left and nothing is
+        # known of it: not a loss of access. watched_repos goes on from the
+        # Checks' keys, and the caller skips those repos.
+        for id in $(printf '%s\n' "$installs" | jq -r '.account.login // empty'); do
+          GH_OWNER=$id
+          ! gh_empty /installation/repositories || return 0
+        done
+      fi
+      [ -n "$rows" ] || { echo "CI can see no repo: check the CI App's installations or the token" >&2; return 1; }
+      printf '%s\n' "$rows" >"$GH_CALLS/repos.tmp" && mv "$GH_CALLS/repos.tmp" "$GH_CALLS/repos"
+      printf '%s\n' "$rows" | awk '{ print ($3 == "1" ? "archived " : "") $4 }'
+    }
+    # repo_rows ID: the repos on stdin, one JSON object a line, as those lines.
+    repo_rows() {
+      jq -r --arg id "$1" --argjson now "$(date +%s)" 'select(.full_name)
+        | [$id, $now, (if .archived then 1 else 0 end), .full_name, .default_branch // "-",
+           .pushed_at // "-", .updated_at // "-", .open_issues_count // "-"] | map(tostring) | join(" ")'
+    }
+    # known_repos ID WHY: installation ID's lines from before, WHY being what
+    # failed. Only which repos it has: what the list said of each is old, and
+    # can't show a push or a new PR, so it reads "-" and every loop asks the
+    # repo itself (repo_row).
+    known_repos() {
+      _kr=$(awk -v id="$1" -v now="$(date +%s)" '$1 == id && now - $2 < 5400 { print $1, $2, $3, $4, "-", "-", "-", "-" }' "$GH_CALLS/repos" 2>/dev/null) || _kr=
+      if [ -n "$_kr" ]; then
+        echo "GitHub App: $2; using the $(printf '%s\n' "$_kr" | grep -c .) repos it had before" >&2
+        printf '%s\n' "$_kr"
+      else
+        echo "GitHub App: $2; its repos are skipped" >&2
+      fi
+    }
+    # repo_row REPO: "BRANCH PUSHED UPDATED OPEN" as the repo list has them,
+    # or nothing (and 1) if it doesn't say.
+    repo_row() {
+      awk -v r="$1" 'tolower($4) == tolower(r) && $5 != "-" && $6 != "-" { print $5, $6, $7, $8; f = 1; exit }
+        END { exit !f }' "$GH_CALLS/repos" 2>/dev/null
+    }
+    # pulls_due ROW OLD READ MOVED MAX: 0 if a repo's PR list must be read
+    # again (#54). ROW is its repo_row now ("" if unknown), OLD the one its
+    # list was last read under, at READ; MOVED is when the row was last seen
+    # to change, set anew in $moved. A new, closed or reopened PR moves OPEN,
+    # a push PUSHED. A label or a comment moves none of them, so the list is
+    # read on every pass for 5 minutes after a move (a label often follows its
+    # PR by seconds), and whenever it is MAX seconds old.
+    pulls_due() {
+      _pn=$(date +%s) moved=${4:-0}
+      if [ -z "$1" ] || [ "$1" != "$2" ]; then moved=$_pn; return 0; fi
+      [ $((_pn - moved)) -ge 300 ] || return 0
+      [ $((_pn - ${3:-0})) -ge "$5" ]
     }
 
     # watched_repos: the Watched Repos, one owner/name a line: every repo
@@ -291,7 +466,9 @@ data:
     # repo that has Checks but that CI can't see is named on stderr
     # ("not watched: ...") and makes it return 2, after printing the rest:
     # the caller polls those, then fails, so a repo never drops out of the
-    # watched set quietly (lost access, a typo in a key).
+    # watched set quietly (lost access, a typo in a key). Not a repo of an
+    # installation with no calls left (gh_empty): its list could not be read,
+    # so nothing says it is lost. It is printed, and the caller skips it.
     #
     # A Check's key is <owner>.<repo>.<check>.sh. An owner has no dots and
     # a Check's name none either (repo-ci skips one that has), but a repo's
@@ -332,6 +509,8 @@ data:
         elif printf '%s\n' "$visible" | grep -qxiF "archived $r"; then
           # Archived on purpose: its Checks can go, but nothing is lost.
           echo "not watched: $r is archived" >&2
+        elif gh_empty "/repos/$r/"; then
+          printf '%s\n' "$r"
         else
           echo "not watched: $r has Checks but CI can't see it" >&2
           unseen=1
