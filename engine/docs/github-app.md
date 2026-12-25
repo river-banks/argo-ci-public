@@ -4,7 +4,10 @@ The CI App is the GitHub App an Install acts as: Contents read, Pull
 requests write (the finish comment that wakes a waiting agent; without it CI
 still sets statuses and logs why it couldn't comment), Commit statuses read and write, Checks write (the `Argo CI` check run, which
 shows what the Run Record knows about a head; without it CI posts nothing
-there and logs why, and the Summary Status still gates the merge), installed on selected repos
+there and logs why, and the Summary Status still gates the merge), and, with
+a direct route, Issues read (a failed Check's log is on an ordinary issue;
+without it the comment on the pull request may have no log,
+[self-heal.md](self-heal.md#github-permissions)), installed on selected repos
 in each organisation the Install serves. Its tokens last one hour and reach
 only the repos it is installed on.
 

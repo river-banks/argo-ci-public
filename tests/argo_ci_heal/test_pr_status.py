@@ -67,10 +67,10 @@ class PrStatusTest(unittest.TestCase):
             'total_count': len(contexts), 'state': 'success',
             'statuses': [{'context': c} for c in contexts]})
 
-    def scrape(self, at, statuses='[{"context":"argo-ci/all"}]'):
+    def scrape(self, at, statuses='[{"context":"argo-ci/all"}]', **more):
         env = {**os.environ, 'WWW': str(self.www), 'HEADS': str(self.dir / 'heads.json'),
                'FAKE_REPOS': 'o/app', 'FAKE_API': str(self.api), 'FAKE_STATUSES': statuses,
-               'FAKE_NOW': str(at)}
+               'FAKE_NOW': str(at), **more}
         r = subprocess.run(['sh'], input=self.source, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads((self.www / 'dispatch.json').read_text())
@@ -121,6 +121,36 @@ class PrStatusTest(unittest.TestCase):
         self.scrape(T0 + 400)
         m = (self.www / 'metrics.txt').read_text()
         self.assertIn('argo_ci_pr_head_unchecked_seconds{repo="o/app",pr="2"} 400', m)
+
+    def finished(self, statuses, route='pull-host[bot]'):
+        self.answer('/repos/o/app/pulls', [self.pull(1, SHA_A)])
+        self.status(SHA_A, ['argo-ci/all'])
+        d = self.scrape(T0, json.dumps(statuses), DIRECT_ROUTE_LOGIN=route)
+        return d['heads'][0].get('finished')
+
+    def posted(self, i, check, state, desc='', who='pull-host[bot]', url=''):
+        return {'id': i, 'context': 'argo-ci/' + check, 'state': state, 'description': desc, 'created_at': iso(T0 - 100 + i),
+                'updated_at': iso(T0), 'target_url': url, 'creator': {'login': who}}
+
+    def test_a_finished_direct_route_head_says_what_failed(self):
+        url = 'https://github.com/o/app/issues/5#issuecomment-9'
+        got = self.finished([
+            self.posted(9, 'all', 'failure', 'pull-host: 2 of 4 failed'),
+            self.posted(8, 'lint', 'failure', 'pull-host: failed (exit 1)', url=url),
+            self.posted(7, 'unit', 'success'), self.posted(6, 'e2e', 'error', 'boom', who='ci-bot'),
+            self.posted(5, 'fast', 'failure'), self.posted(3, 'unit', 'failure'), self.posted(1, 'all', 'pending')])
+        self.assertEqual(got, {'id': 9, 'state': 'failure', 'at': iso(T0 - 91), 'description': 'pull-host: 2 of 4 failed', 'failed': [
+            {'context': 'argo-ci/e2e', 'state': 'error', 'description': 'boom', 'target_url': ''},
+            {'context': 'argo-ci/lint', 'state': 'failure', 'description': 'pull-host: failed (exit 1)', 'target_url': url}]})
+
+    def test_not_finished_by_the_direct_route(self):
+        done = self.posted(5, 'all', 'success')
+        for name, statuses, route in (
+                ('re-run going', [self.posted(9, 'all', 'pending'), done], 'pull-host[bot]'),
+                ('the cluster finished it', [self.posted(9, 'all', 'success', who='ci-bot'), done], 'pull-host[bot]'),
+                ('no direct route', [done], '')):
+            with self.subTest(name):
+                self.assertIsNone(self.finished(statuses, route))
 
 
 if __name__ == '__main__':

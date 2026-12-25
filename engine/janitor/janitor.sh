@@ -208,7 +208,9 @@ for ns in $NAMESPACES; do
   # without clearing it, so a run waiting for a lock counts as not
   # started, and so does one whose step waits for a lock (a vm
   # run takes the VM for each check, repo-ci-vm.yaml) while the
-  # run holds no lock. One that holds a lock is aged even while
+  # run holds no lock, or only its repo's share of the Sandbox Lane
+  # (sandbox.<share>, a turn to wait for a place, not a place). One
+  # that holds another lock is aged even while
   # another of its steps waits (for the run's own mutex, behind
   # the check that holds the VM), so a hung check is still
   # stopped. Its age is from its newest step's start, not
@@ -236,7 +238,7 @@ for ns in $NAMESPACES; do
           elif ($p | length) == 8 and $p[2:6] == ["status","synchronization","semaphore","holding"] and $p[7] == "semaphore"
           then .[$p[1] | tostring].hold[$p[6] | tostring].sem = $e[1]
           elif ($p | length) == 9 and $p[2:6] == ["status","synchronization","semaphore","holding"] and $p[7] == "holders"
-          then .[$p[1] | tostring].holds = true | .[$p[1] | tostring].hold[$p[6] | tostring].who += [$e[1]]
+          then .[$p[1] | tostring].hold[$p[6] | tostring].who += [$e[1]]
           else . end)
       | if . == null then error("empty response") else . end
       | [.[] | {(.["metadata.name"]): {shut: (.["spec.shutdown"] // ""),
@@ -248,8 +250,10 @@ for ns in $NAMESPACES; do
             and ((.message // "") | test("exceeded quota|forbidden|webhook|rate-limit"; "i"))),
           start: (def waits: ((.phase // "") | IN("Pending", "Running"))
                       and ((.message // "") | test("Waiting for .*lock"));
+                  def holds: any((.hold // {})[]; ((.who // []) | length) > 0
+                      and ((.sem // "") | test("/ci-limits/sandbox[.]") | not));
                   if ((.["status.message"] // "") | test("Waiting for .*lock"))
-                    or ((.holds | not) and any((.nodes // {})[]; waits))
+                    or ((holds | not) and any((.nodes // {})[]; waits))
                     then null
                   else [.["status.startedAt"], ((.nodes // {})[] | select(waits | not) | .startedAt)] | max end),
           vm: ((.nodes // {}) as $n
@@ -723,9 +727,11 @@ wf="$api/apis/argoproj.io/v1alpha1/namespaces/$(CI_NAMESPACE)/workflows"
 # null. A whole run waits from its creation; a vm run's check
 # (repo-ci-vm.yaml takes the VM per check) from that step's start.
 # A run holding a lock is not waiting, even with a step waiting
-# for the run's own mutex behind the check that holds the VM.
+# for the run's own mutex behind the check that holds the VM. Its repo's
+# share of the Sandbox Lane (sandbox.<share>) is no such lock: a check takes
+# it first and then waits for its place.
 WAITING_SINCE='def waiting_since: if any((.status.synchronization.semaphore.holding // [])[];
-    (.holders // []) | length > 0) then null else [
+    ((.semaphore // "") | test("/ci-limits/sandbox[.]") | not) and ((.holders // []) | length > 0)) then null else [
     (select((.status.message // "") | test("Waiting for .*lock")) | .metadata.creationTimestamp),
     ((.status.nodes // {})[] | select(((.phase // "") | IN("Pending", "Running"))
       and ((.message // "") | test("Waiting for .*lock"))) | .startedAt // empty)]
@@ -736,7 +742,10 @@ WAITING_SINCE='def waiting_since: if any((.status.synchronization.semaphore.hold
 # or a VM, no other) that a Normal run holds. A Sandbox Lane or route place
 # is one check's: it frees when that check ends and the Urgent run is first
 # in line for it, so stopping the holder's whole run gains minutes and
-# throws away every check it has left (#44). Argo never takes a lock back, so
+# throws away every check it has left (#44). (One raised to Urgent after its
+# vm run was made keeps its repo's sandbox share, and may first wait for a
+# Normal check of the repo to end: docs/sandbox-lane.md, "One repo's
+# share".) Argo never takes a lock back, so
 # stop the holder: the lowest priority, and of those the latest
 # started (least work lost). A CI Main run (TIER_CI_MAIN) or an
 # Urgent one is never stopped; no other Tier makes room (ADR 0014),

@@ -9,6 +9,8 @@ may use were already 83% and 97% full on CPU requests. So:
 
   - every Argo semaphore on ci-limits names one of the slot keys below,
     so a new slot is counted;
+  - a repo's share of route or sandbox (SHARED) is at most the whole lock,
+    and every repo listed for one has its key;
   - where the Pull Lane is in, its router's route template takes the
     ci-limits `route` slot, and its podSpecPatch drops Argo's init and wait
     CPU requests to ROUTE_EXEC_CPU (a route pod is a script that waits);
@@ -188,33 +190,44 @@ def control_pods(docs):
                          f" {CONTROL_EXEC_CPU * 1000:g}m CPU, so each control pod asks the controller's executor default")
 
 
-# A repo's share of route (limits.yaml, "Shares"): route.<owner.name> for
-# each repo route-shares lists, and route.default for the rest. A share is
-# taken beside route, never instead of it, so it adds no pod.
-SHARE_PREFIX = "route."
+# The locks a repo can have a share of (limits.yaml, "Shares"), and what a run
+# whose share has no key fails. <lock>.<owner.name> is the share of each repo
+# <lock>-shares lists, <lock>.default the rest's. A share is taken beside its
+# lock, never instead of it, so it adds no pod.
+SHARED = {"route": "routed checks", "sandbox": "sandbox checks"}
+# Where <lock>.default may be empty: then the rest take no share.
+NO_DEFAULT = ("sandbox",)
 PARAM_LABEL = "workflows.argoproj.io/configmap-type"
 
 
-def check_shares(data):
-    """Every share key a run can pick exists, and none is above route."""
+def share_of(key):
+    """The lock KEY is a share of ("route.{{...}}" is route's); None for any other key."""
+    lock, dot, name = str(key).partition(".")
+    return lock if dot and lock in SHARED and "{{" in name else None
+
+
+def check_shares(data, lock):
+    """Every share key of LOCK a run can pick exists, and none is above LOCK."""
     try:
-        route = int(str(data.get("route", "0")))
+        whole = int(str(data.get(lock, "0")))
     except ValueError:
         return  # reported with the slots
-    names = ["default"] + [r.replace("/", ".") for r in str(data.get("route-shares") or "").split()]
+    names = ["default"] + [r.replace("/", ".") for r in str(data.get(f"{lock}-shares") or "").split()]
     for name in names:
-        key = SHARE_PREFIX + name
+        key = f"{lock}.{name}"
         raw = data.get(key)
+        if name == "default" and lock in NO_DEFAULT and not raw:
+            continue
         if raw is None:
-            fail(f"ci-limits {key}: missing, so a run whose share is {name} fails its routed checks")
+            fail(f"ci-limits {key}: missing, so a run whose share is {name} fails its {SHARED[lock]}")
             continue
         try:
             n = int(str(raw))
         except ValueError:
             fail(f"ci-limits {key}: {raw!r} is not a number")
             continue
-        if n < 1 or n > route:
-            fail(f"ci-limits {key}: {n} is not between 1 and route ({route})")
+        if n < 1 or n > whole:
+            fail(f"ci-limits {key}: {n} is not between 1 and {lock} ({whole})")
 
 
 def main():
@@ -227,23 +240,25 @@ def main():
     ns = limits["metadata"].get("namespace")
     data = limits.get("data") or {}
 
-    shared = False
+    shared = set()
     for d in docs:
         if d.get("kind") in ("WorkflowTemplate", "CronWorkflow", "Workflow"):
             for where, key in semaphores(d.get("spec"), f"{d['kind']}/{d['metadata']['name']}"):
-                if key.startswith(SHARE_PREFIX) and "{{" in key:
-                    shared = True
+                if share_of(key):
+                    shared.add(share_of(key))
                 elif key not in SLOTS:
                     fail(f"{where}: semaphore ci-limits/{key} is not counted in the pod budget (add it to SLOTS)")
+    for lock in sorted(shared):
+        check_shares(data, lock)
     if shared:
-        check_shares(data)
-        # create-vm-run reads route-shares as an input parameter (valueFrom
-        # configMapKeyRef); Argo reads such a ConfigMap only when it carries
-        # this label, else every repo falls into route.default.
+        # create-vm-run reads route-shares and sandbox-shares as input
+        # parameters (valueFrom configMapKeyRef); Argo reads such a ConfigMap
+        # only when it carries this label, else every repo falls into
+        # route.default and none has a sandbox share.
         labels = limits["metadata"].get("labels") or {}
         if labels.get(PARAM_LABEL) != "Parameter":
             fail(f"ci-limits: lacks label {PARAM_LABEL}: Parameter, so Argo can't read route-shares"
-                 " and every repo shares route.default")
+                 " and sandbox-shares: every repo shares route.default and none has a sandbox share")
 
     router = next((d for d in docs if d.get("kind") == "WorkflowTemplate" and d["metadata"]["name"] == "pull-lane-router"), None)
     if router is not None:

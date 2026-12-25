@@ -634,7 +634,7 @@ class FallbackNoneProperties(unittest.TestCase):
         tmpl = local_templates('repo-ci-vm.yaml')
         sandbox = {n for n in tmpl if 'sandbox' in n}
         w = self.walk(tmpl, 3, lambda: none_offer('no-claim', False, reoffer=''), sandbox)
-        self.assertIn('sandbox-check', w.ran)
+        self.assertTrue(sandbox & set(w.ran), w.ran)
 
 
 

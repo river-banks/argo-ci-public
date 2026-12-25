@@ -1,0 +1,15 @@
+# Breaks pods-inside-quota: a repo's share of the Sandbox Lane is above the
+# whole lane (sandbox, 2), so it caps nothing.
+resources:
+  - ../../samples/sandbox-lane
+patches:
+  - target:
+      kind: ConfigMap
+      name: ci-limits
+    patch: |
+      - op: replace
+        path: /data/sandbox-shares
+        value: "octo-org/octo-repo"
+      - op: add
+        path: /data/sandbox.octo-org.octo-repo
+        value: "3"

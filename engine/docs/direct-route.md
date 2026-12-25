@@ -21,7 +21,11 @@ The commit's Statuses on GitHub are the only record.
   pull host claims with the first and refreshes it every 5 minutes while
   its jobs run. A refresh made while any of the commit's own runs is
   running there says how many: `<name>: claimed <time>, running <n>`
-  (ci-pull-agent #146; an older agent never says it). The cluster claims as `cluster: claimed <time>` when it
+  (ci-pull-agent #146; an older agent never says it). It counts a run only
+  from when it starts until its own timeout, so a hung job stops holding off
+  a takeover then, and a job waiting on a stalled lane never counts
+  (ci-pull-agent `internal/jobsource/github/queue.go`, `running()`). The
+  cluster claims as `cluster: claimed <time>` when it
   starts a commit it waited for, and takes over as
   `cluster: took over from <name> <time>`. The name is everything before
   the first `: `.
@@ -222,14 +226,26 @@ cluster's own newest Status of any context, `argo-ci/all` included and
 last, whose newest Status is the pull host's and newer than the takeover
 (docs/argo-ci-invariants, finding F3).
 
+## Who tells the pull request
+
+Whoever posts the commit's final `argo-ci/all` decides it. `ci-report`
+comments `argo-ci-finished` on the pull request when the cluster's own run
+ends, a takeover's and its re-runs included. A run of only the Checks handed
+to the cluster comments nothing: the pull host still sums that commit up. A
+commit the pull host finishes gets the same kind of comment from the healer,
+as the CI App, since the pull host's own App can't comment on a pull request:
+with the failed Checks, their logs and whether the default branch passes them
+([self-heal.md](self-heal.md#finished-runs)). For the log, the pull host puts
+a failed Check's redacted log in a comment on an ordinary issue of the same
+repo and links it as the Check's Status `target_url`; the CI App needs Issues:
+read to see it on a private repo.
+
 ## Not built yet
 
 - Report-only Checks (rings not yet enforced) that the pull host's
   Watched Repos file leaves out: on a commit the pull host owns, nobody runs
   them. The cluster runs a subset only when the pull host hands Checks over. They gate
   nothing, so the merge gate is unchanged, but their reports are missing.
-- `/argo-ci rerun` on a commit the pull host owns: ci-rerun still reads only
-  the cluster's own Statuses.
 
 ## Turning it on
 

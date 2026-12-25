@@ -1528,6 +1528,20 @@ spec:
                 name: ci-limits
                 key: route-shares
               default: ""
+          # The same for the Sandbox Lane, and sandbox.default, the share of
+          # the repos not listed: empty, they have none.
+          - name: sandbox-shares
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: sandbox-shares
+              default: ""
+          - name: sandbox-default
+            valueFrom:
+              configMapKeyRef:
+                name: ci-limits
+                key: sandbox.default
+              default: ""
       outputs:
         parameters:
           # Tells on-exit the vm run exists, so it leaves it the vm checks.
@@ -1661,12 +1675,20 @@ spec:
                 # Its share bucket of the route slots (limits.yaml, "Shares").
                 - name: share
                   value: "{{=sprig.has(workflow.parameters.repo, sprig.splitList(' ', inputs.parameters.shares)) ? sprig.replace('/', '.', workflow.parameters.repo) : 'default'}}"
+                # Its share bucket of the Sandbox Lane; empty takes none, as
+                # the script makes it for an Urgent run (below).
+                - name: sandbox-share
+                  value: "{{=sprig.has(workflow.parameters.repo, sprig.splitList(' ', inputs.parameters['sandbox-shares'])) ? sprig.replace('/', '.', workflow.parameters.repo) : (inputs.parameters['sandbox-default'] == '' ? '' : 'default')}}"
                 # This run's clone marked the Checks pending (#969), so the
                 # vm run makes no pod to mark them again.
                 - name: pending-posted
                   value: "1"
           MANIFEST
           sed -i -e "s/__PRIORITY__/$p/" -e "s/__PRIORITY_CLASS__/$pc/" /tmp/vm-run.yaml
+          # An Urgent run takes no share of the Sandbox Lane: behind its repo's
+          # own Normal checks in the share's queue, it would not reach the
+          # lane's, where its priority puts it first.
+          [ -z "$pc" ] || sed -i '/^ *- name: sandbox-share$/{n;s/value: .*/value: ""/;}' /tmp/vm-run.yaml
           code=$(k -o /tmp/answer -w '%{http_code}' -X POST -H 'Content-Type: application/yaml' \
             --data-binary @/tmp/vm-run.yaml "$api") || code=000
           case "$code" in

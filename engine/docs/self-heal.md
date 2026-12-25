@@ -21,16 +21,19 @@ handed to the agents that own CI, not to a person's phone.
                                                        ArgoCIHealGaveUp
 ```
 
+With a direct route it also tells a pull request that its run finished, last
+in each pass ([Finished runs](#finished-runs)).
+
 ## The parts
 
 | Part | Where | What it does |
 |---|---|---|
-| Healer | `heal/heal.sh`, run by `ci-reconciler` (`reconciler/reconciler.sh`) after every janitor sweep, and early when an alert calls its webhook | One pass of the four playbooks below. An alert only makes the next pass come sooner, so a lost or late alert can delay a fix but never stop one |
+| Healer | `heal/heal.sh`, run by `ci-reconciler` (`reconciler/reconciler.sh`) after every janitor sweep, and early when an alert calls its webhook | One pass of the four playbooks below, then the finished runs. An alert only makes the next pass come sooner, so a lost or late alert can delay a fix but never stop one |
 | Webhook | `ci-reconciler`'s busybox httpd, `POST :9100/cgi-bin/alert`, Service `ci-reconciler` | The receiver an Overlay's alert route points Alertmanager at (`alert-integration: webhook`). It touches a wake file; nothing in the request is trusted or run |
-| Dispatch state | `watch/ci-pr-status.sh`, every 3 minutes | Serves `:9101/dispatch.json` (every open PR head: `repo`, `pr`, `sha`, `state`, `checked`, `first_seen`, `unchecked_seconds`) on Service `ci-pr-status`, which the healer reads, and the metric `argo_ci_pr_head_unchecked_seconds` the alerts use. The healer never acts on that metric: a remote-written series could name any repo and PR |
-| Heal state | ConfigMap `ci-heal-state`: `state.json` (every fault, its tries and whether it was given up on) and `escalated.tsv` (one line per fault given up on) | What the healer saw and did. Shipped empty |
+| Dispatch state | `watch/ci-pr-status.sh`, every 3 minutes | Serves `:9101/dispatch.json` (every open PR head: `repo`, `pr`, `sha`, `state`, `checked`, `first_seen`, `unchecked_seconds`, and `finished` when the direct route finished it) on Service `ci-pr-status`, which the healer reads, and the metric `argo_ci_pr_head_unchecked_seconds` the alerts use. The healer never acts on that metric: a remote-written series could name any repo and PR |
+| Heal state | ConfigMap `ci-heal-state`: `state.json` (every fault, its tries and whether it was given up on) `escalated.tsv` (one line per fault given up on) and `finished.json` (the finished runs told, and each one's missing logs) | What the healer saw and did. Shipped empty |
 | Per-PR signal | ConfigMap `ci-dispatch`: `dispatch.json`, every head with no Status past `DISPATCH_AFTER`, how long, the healer's tries and whether it gave up | For agents and a job watchdog to treat "CI never reported" as stuck (900 s or more). A reader ages each head by the ConfigMap's age, and takes a view older than 900 s as stale (the healer cannot see GitHub), never as stuck. Shipped empty |
-| Alerts | `observability/rules/heal.yaml` | `ArgoCIHealGaveUp` (a fault given up on) and `ArgoCIHealerStale` (no good pass for 10 minutes). Both go, like every alert, to the webhook |
+| Alerts | `observability/rules/heal.yaml` | `ArgoCIHealGaveUp` (a fault given up on), `ArgoCIHealerStale` (no good pass for 10 minutes) and `ArgoCIFailedCheckLogMissing` (a failed Check whose log the pull request never got). All go, like every alert, to the webhook |
 
 ## Playbooks
 
@@ -52,6 +55,69 @@ whose VM step stopped making progress is freed (rule 1c), and a re-run
 clears the run a pre-empted VM run left behind before it starts again
 (`rerun.yaml`). The poller then starts the head again.
 
+## Finished runs
+
+A commit Status wakes no agent; a comment on the pull request does. For the
+cluster's own runs `ci-report` posts that comment. A run the direct route
+finishes ([direct-route.md](direct-route.md)) gets none from there, and the
+pull host's App can't comment on a pull request, so the healer does it. With
+no `DIRECT_ROUTE_LOGIN` none of this runs.
+
+- **What starts it**: `finished` in `dispatch.json`: the head's newest
+  `argo-ci/all` is final and the direct route's.
+- **When**: once for each such Status, on the pull request, while it is open
+  and still at that head (read again just before posting) and the Status is
+  under `FINISHED_AGE` (3600) seconds old. The comment's first line,
+  `<!-- argo-ci-finished:SHA:STATE:STATUS_ID -->`, is the record: a pass
+  that finds its own there posts nothing. A re-run that ends again has a new
+  Status, so it is told again.
+- **What it says**: passed is one line. Failed or broke is one line naming the
+  Checks, then for each failed Check its Status's description, an evidence
+  line and its log.
+  A pull request that GitHub says conflicts with its base is told to merge
+  the base in first.
+- **The evidence line** is not a verdict. `error`: CI broke, so probably not
+  this change; but one that `timed out` may be the change's doing, so it is
+  compared with the default branch too. A pass on the same commit: flaky.
+  Otherwise the newest of the default branch's last 5 commits on which the
+  Check really ran decides. Failed there too: probably not this change.
+  Passed there: that alone doesn't tell a break from a flaky Check. A skipped
+  or reused result is not a run, and a quarantined or report-only failure is
+  read as the failure it was, though its Status is a success.
+- **The log** comes from the comment the Status links to: a comment by
+  `DIRECT_ROUTE_LOGIN` on an ordinary issue of the same repo, whose first line
+  names the commit, with each Check's part between `<!-- check NAME -->` and
+  `<!-- /check NAME -->`. No other link is followed. The log is what the pull
+  request's own code printed, so it is kept in a code fence it can't close,
+  and no line of it can start with `/argo-ci`. Logs that don't fit in one
+  comment are cut from their start. A log that GitHub fails to serve is waited
+  for until the Status is `FINISHED_LOG_WAIT` (600) seconds old. With no log
+  the comment says so.
+- **A missing log** is counted for 24 hours, while the head is open, in
+  `argo_ci_failed_check_log_missing{repo}` (alert
+  `ArgoCIFailedCheckLogMissing`). Only a Check that failed on the direct
+  route counts: one that CI broke on (`error`) may never have run, and the
+  cluster's own logs are behind its Statuses' links.
+- **Limits**: it runs after the other playbooks have written their state and
+  metrics, so it can't hold them up: at most `FINISHED_MAX` (5) heads a pass,
+  none started later than `FINISHED_UNTIL` (45) seconds into it, all cut off
+  at `FINISHED_LIMIT` (75) seconds, which counts as a failed pass. A head that
+  was tried goes behind those that were not, so a slow one can't starve them.
+
+## GitHub permissions
+
+The healer asks for a token of its own for one repo at a time, with
+`pull_requests: write`, `contents: read`, `statuses: read` and
+`metadata: read` (`HEAL_TOKEN_PERMS`). GitHub takes a comment on a pull
+request only with `pull_requests: write`; `issues: write` gets a 403 there.
+**That permission could also approve a pull request.** The healer never calls
+the reviews API, and its token is given to no other step.
+
+A failed Check's log is on an ordinary issue, which it reads with a second,
+read-only token (`HEAL_LOG_TOKEN_PERMS`, `issues: read`). A CI App without
+the Issues permission (GitHub refuses that token with a 422) still comments; if GitHub then won't serve the log, the
+comment says no log arrived and `ArgoCIFailedCheckLogMissing` fires.
+
 ## Invariant
 
 No open PR head the poller should check goes 15 minutes without an
@@ -65,7 +131,8 @@ All on the `ci-reconciler` Deployment's environment (`reconciler.yaml`):
 `HEAL` (empty switches the healer off), `HEAL_LIMIT` (default 90 s; its time comes out of the next `INTERVAL`), `DRY_RUN` (true: logs
 what it would do, changes nothing), `PROMETHEUS_URL`, `DISPATCH_URL`
 (ci-pr-status's `dispatch.json`; one older than `DISPATCH_STALE`, 900 s, is a
-failed read), and the thresholds
+failed read), `DIRECT_ROUTE_LOGIN` (the Overlay's `direct-route-login`; empty: no
+finished runs are told), and the thresholds
 above. RBAC: Role `ci-healer` (`rbac.yaml`): create Workflows, read the
 poller CronWorkflow, read and patch the three ConfigMaps by name.
 
@@ -73,6 +140,7 @@ poller CronWorkflow, read and patch the three ConfigMaps by name.
 
 `tests/argo_ci_heal/test_heal.py` runs the real `heal.sh` against fake
 Kubernetes, Prometheus and GitHub APIs, one test per fault put in place on
-purpose; `tests/argo_ci_heal/test_pr_status.py` runs `ci-pr-status`'s read
-for `dispatch.json`. Both run under busybox ash and dash. An Overlay can run
+purpose, and `FinishedTests` for the finished runs; `tests/argo_ci_heal/test_pr_status.py` runs `ci-pr-status`'s read
+for `dispatch.json`. Both run under busybox ash and dash
+(`HEAL_TEST_SHELL="busybox sh"` picks the shell). An Overlay can run
 them as a Check of its own.

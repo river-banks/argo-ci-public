@@ -39,14 +39,15 @@ def label_scope(labels):
     return scope
 
 
-def handoff(repo_ci_labels):
+def handoff(repo_ci_labels, sandbox_shares=""):
     """The VM Run repo-ci's create-vm-run makes: (parameters, labels)."""
     t = templates()[("repo-ci", "create-vm-run")]
     scope = {"workflow.name": "ci-octo-repo-0123", "workflow.uid": "uid-0", "workflow.creationTimestamp.s": str(T0),
              "workflow.parameters.repo": REPO, "workflow.parameters.sha": SHA, "workflow.parameters.head": SHA,
-             "workflow.parameters.ref": "pull/7/head", "workflow.parameters.attempt": "",
+             "workflow.parameters.ref": "pull/7/head", "workflow.parameters.attempt": "", "workflow.parameters.only": "",
              "inputs.parameters.checks": "[]", "inputs.parameters.sandbox": "[]", "inputs.parameters.publish": "[]",
-             "inputs.parameters.tested": SHA, "inputs.parameters.shares": "", "inputs.parameters.base": "", **label_scope(repo_ci_labels)}
+             "inputs.parameters.tested": SHA, "inputs.parameters.shares": "", "inputs.parameters.base": "",
+             "inputs.parameters.sandbox-shares": sandbox_shares, "inputs.parameters.sandbox-default": "", **label_scope(repo_ci_labels)}
     # The manifest is the script's quoted heredoc; the script fills in the
     # priority it read (0 here) and its PriorityClass.
     src = t["script"]["source"]
@@ -57,8 +58,8 @@ def handoff(repo_ci_labels):
             vm_run["metadata"]["labels"])
 
 
-def vm_run(pods, stopped=False):
-    params, labels = handoff({})
+def vm_run(pods, stopped=False, sandbox_shares=""):
+    params, labels = handoff({}, sandbox_shares)
     if stopped:
         labels = {**labels, "argo-ci/stopped": "true"}
     defaults = templates()[("repo-ci-vm", None)]["arguments"]["parameters"]
@@ -246,6 +247,18 @@ class Shards(unittest.TestCase):
         self.assertEqual((pod["env"].get("CI_SHARD"), pod["env"].get("CI_SHARDS")), ("2", "4"))
         [report] = reports(run)
         self.assertEqual((report["check"], report["group"]), ("lint-2of4", "lint"))
+
+    def test_a_sandbox_check_runs_the_same_with_or_without_a_share_of_the_lane(self):
+        # Every input passes through the share's templates (#50).
+        for shares in ("", REPO):
+            with self.subTest(shares=shares):
+                run = vm_run({"route": [offer("download")]}, sandbox_shares=shares)
+                run.call("routed-check", {**SHARD, "runon": "pull-host-1"})
+                run.call("sandbox-place", SHARD)
+                self.assertEqual([(p["env"].get("CI_SHARD"), p["env"].get("CI_SHARDS")) for p in pods(run, "run-sandbox")],
+                                 [("2", "4")] * 2)
+                self.assertEqual([(r["check"], r["group"], r.get("attempt-bump")) for r in reports(run)],
+                                 [("lint-2of4", "lint", "1"), ("lint-2of4", "lint", "0")])
 
     def test_a_shard_never_offered_runs_split_and_reports_under_its_group(self):
         run = vm_run({})
@@ -594,7 +607,7 @@ class CloneRetry(unittest.TestCase):
     def clone_pods(self, *answers):
         scope = {"workflow.name": "ci-octo-repo-0123", "workflow.uid": "uid-0", "workflow.creationTimestamp.s": str(T0),
                  "workflow.parameters.repo": REPO, "workflow.parameters.sha": SHA,
-                 "workflow.parameters.ref": "pull/7", "workflow.parameters.attempt": "",
+                 "workflow.parameters.ref": "pull/7", "workflow.parameters.attempt": "", "workflow.parameters.only": "",
                  "workflow.parameters.vm-lane": ""}
         run = argo_walk.Run(templates(), "repo-ci", scope, Pods({"clone": list(answers)}))
         run.call("clone", {})

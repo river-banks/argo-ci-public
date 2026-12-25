@@ -243,7 +243,8 @@ VM_HOLDER='
 # "quota": a step whose pod the ResourceQuota refused, "exceeded quota", from
 # when the step began). A run's own mutexes are left out, and the alert reads
 # only route, repo-ci and quota: a repo waiting behind its own route.<share>
-# (ci-limits route-shares) needs nobody. Each record has
+# or sandbox.<share> (ci-limits route-shares, sandbox-shares) needs nobody.
+# Each record has
 # the lock, the longest wait, the run that waited it, and the holder: the run
 # holding the most of that key (status.synchronization), or, for the quota,
 # the run with the most live pods; ties go to the first name.
@@ -300,13 +301,16 @@ scrape() {
   # each holder ns/run for a whole run, which holds from status.startedAt,
   # or ns/run/node for a step, which holds from its first child's start
   # (the step itself starts when it begins waiting). They are among the
-  # unfinished runs already read.
+  # unfinished runs already read. A repo's share of the Sandbox Lane
+  # (sandbox.<share>) is not counted as held: a check takes it first and then
+  # waits for its place, so a run with only that is waiting.
   started=$(printf '%s' "$open" \
     | jq -c --argjson now "$now" --argjson ci "$ci" '[(.items // [])[]
         | select(.spec.workflowTemplateRef.name | IN($ci[]))
         | select(((.metadata.labels // {})["workflows.argoproj.io/phase"] // "") == "Running")
         | . as $r | (.status.nodes // {}) as $n
-        | [(.status.synchronization.semaphore.holding // [])[] | (.holders // [])[]
+        | [(.status.synchronization.semaphore.holding // [])[]
+            | select((.semaphore // "") | test("/ci-limits/sandbox[.]") | not) | (.holders // [])[]
             | split("/") | .[2]] as $h
         | {name: .metadata.name, holds: (($h | length) > 0),
            wait: (if ($h | length) > 0 then null else

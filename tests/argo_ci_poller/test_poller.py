@@ -3778,6 +3778,23 @@ class VmStartTests(unittest.TestCase):
         made = kube.workflows[('argo-ci', self.RUN + '-vm')]
         self.assertIn({'name': 'pending-posted', 'value': '1'}, made['spec']['arguments']['parameters'])
 
+    def test_an_urgent_run_takes_no_share_of_the_sandbox_lane(self):
+        # Backup review on #53: an Urgent check behind its repo's own Normal
+        # ones in the share's queue never reached the lane's queue, where its
+        # priority puts it first.
+        shares = {}
+        for priority in (1, 10):
+            kube.reset()
+            self.run_wf(priority=priority)
+            result = vm_start(self.RUN)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            made = kube.workflows[('argo-ci', self.RUN + '-vm')]
+            params = {p['name']: p['value'] for p in made['spec']['arguments']['parameters']}
+            shares[priority] = params['sandbox-share']
+            self.assertNotEqual(params['share'], '', 'the route share is left alone')
+        self.assertEqual(shares[10], '')
+        self.assertNotEqual(shares[1], '')
+
     def test_a_vm_run_that_finished_on_its_own_is_cleared_too(self):
         self.run_wf()
         self.vm_run(preempted=False)

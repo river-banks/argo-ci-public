@@ -16,6 +16,24 @@ tests:
         alertname: ArgoCIHealGaveUp
         exp_alerts:
           - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, kind: poller, fault: poller}
+  - name: a failed Check's log is missing, then its pull request closes
+    interval: 1m
+    input_series:
+      - series: 'argo_ci_failed_check_log_missing{namespace="argo-ci",repo="acme/app"}'
+        values: '0 0 2 2 0'
+      - series: 'argo_ci_failed_check_log_missing{namespace="argo-ci",repo="acme/other"}'
+        values: '0x5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ArgoCIFailedCheckLogMissing
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ArgoCIFailedCheckLogMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, component: argo-ci, namespace: argo-ci, repo: acme/app}
+      - eval_time: 4m
+        alertname: ArgoCIFailedCheckLogMissing
+        exp_alerts: []
   - name: the healer passes every minute
     interval: 1m
     input_series:

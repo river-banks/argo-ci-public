@@ -1,7 +1,8 @@
 # The healer's own alerts (heal/heal.sh, docs/self-heal.md). The healer is
-# what acts on every other Argo CI alert, so these are the two ways it can
+# what acts on every other Argo CI alert, so these are the ways it can
 # fail: it gave up on a fault (3 tries, or a node NotReady for 70 minutes),
-# or it stopped running. Both go, like every Argo CI alert, through the
+# it stopped running, or it told a pull request that a Check failed without
+# the Check's log. All go, like every Argo CI alert, through the
 # Overlay's alert route; nobody is paged. A fault given up on is written to
 # ConfigMap ci-heal-state (escalated.tsv), which the agents that own CI read
 # (the worker health issue mirrors it); the person who owns the lab
@@ -33,6 +34,27 @@ spec:
               ConfigMap ci-heal-state in {{ $labels.namespace }} says what it saw
               and tried (state.json, escalated.tsv). This is for the agents that
               own CI to fix; the runbook's "Self-heal" section says how.
+        # A failed Check whose log never reached the pull request: the agent
+        # that owns the change can't see why it failed. The metric is only
+        # there on an Install with a direct route (docs/direct-route.md).
+        - alert: ArgoCIFailedCheckLogMissing
+          expr: max by (namespace, repo) (argo_ci_failed_check_log_missing{namespace="$(CI_NAMESPACE)"}) > 0
+          labels:
+            severity: warning
+            component: argo-ci
+          annotations:
+            dashboard_url: $(GRAFANA)/d/argo-ci-now
+            runbook_url: $(RUNBOOK)#argocifailedchecklogmissing
+            cause: "A Check failed on the direct route and the healer could not read its log, so its pull request was told without it"
+            summary: "Argo CI: {{ $value }} failed Checks of {{ $labels.repo }} have no log on their pull request"
+            description: >-
+              In the last 24 hours {{ $value }} Checks of {{ $labels.repo }} failed on
+              the direct route, on pull request heads still open, and their log
+              could not be read. ConfigMap ci-heal-state in {{ $labels.namespace }}
+              names them (finished.json, "missing"). Look at the Check's Status: no
+              link to a log comment means the pull host did not post one; a link
+              means the CI App could not read it (it needs Issues: read). This is
+              for the agents that own CI to fix.
         # The healer runs after every sweep, about once a minute. 10 minutes
         # without a pass, 15 of passes that could not read or write what they
         # need, or no pass ever published in 15 minutes (a healer that stops

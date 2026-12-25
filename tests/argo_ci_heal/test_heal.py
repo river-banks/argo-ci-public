@@ -16,6 +16,8 @@ on purpose, and proves the healer finds it and fixes it with no person:
                                       NotReady node; gives up after 70 min
   unresponsive control pods (#1076)   PodTests: restarted, 3 an hour at most
   no PR head 15 min without a status  InvariantTests
+  a direct-route run that failed and  FinishedTests: the PR is told once,
+  told no one                         with the log and what main says
 
 The hung VM slot (janitor rule 1c: tests/test_ci_watch_vm_quiet.py,
 tests/argo_ci_poller/test_janitor.py), the pre-empted vm leftover (#1078:
@@ -32,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,6 +48,8 @@ ROOT = Path(__file__).resolve().parents[2]
 HEAL = ROOT / 'engine/heal/heal.sh'
 NS = 'argo-ci'
 T0 = 1_800_000_000
+# The image's sh is busybox ash: HEAL_TEST_SHELL="busybox sh" runs it there.
+SHELL = shlex.split(os.environ.get('HEAL_TEST_SHELL', 'sh'))
 
 
 def iso(t):
@@ -71,6 +76,14 @@ class World:
         self.deleted = []        # (kind, name, body)
         self.created = []
         self.fail_state = False
+        self.statuses = {}       # (repo, sha) -> [Status], as GitHub lists them
+        self.commits = {}        # (repo, branch) -> [sha], newest first
+        self.issue_comments = {}  # (repo, id) -> comment on an ordinary issue
+        self.fails = {}          # path substring -> HTTP code to answer with
+        self.asked = []          # (method, path, token) of every GitHub call
+        self.log_mint = 0        # HTTP code for the log's token: 422, no Issues permission
+        self.stall = {}          # path substring -> seconds a GET waits
+        self.on_get = None       # called with each GET's path, before it is answered
 
     def poller_run(self, name, created, phase, done=True):
         self.workflows[name] = {'metadata': {
@@ -113,6 +126,8 @@ def handler(world, kind):
             body = json.loads(self.rfile.read(n)) if n else None
             with world.lock:
                 code, out = getattr(self, kind)(method, url.path, parse_qs(url.query), body)
+            if kind == 'github':
+                time.sleep(sum(s for part, s in world.stall.items() if part in url.path))
             self.reply(code, out)
 
         def kube(self, method, path, q, body):
@@ -171,6 +186,23 @@ def handler(world, kind):
             return 200, {'updated': world.now - world.heads_age, 'heads': world.heads}
 
         def github(self, method, path, q, body):
+            world.asked.append((method, path, (self.headers.get('Authorization') or '').split(' ')[-1]))
+            if method == 'GET' and world.on_get:
+                world.on_get(path)
+            for part, code in world.fails.items():
+                if part in path:
+                    return code, {'message': 'no'}
+            page, per = int(q.get('page', ['1'])[0]), int(q.get('per_page', ['30'])[0])
+            m = re.fullmatch(r'/repos/(.+)/commits/([0-9a-f]{40})/statuses', path)
+            if m:
+                return 200, world.statuses.get((m[1], m[2]), [])[(page - 1) * per:page * per]
+            m = re.fullmatch(r'/repos/(.+)/commits', path)
+            if m:
+                return 200, [{'sha': s} for s in world.commits.get((m[1], q['sha'][0]), [])[:per]]
+            m = re.fullmatch(r'/repos/(.+)/issues/comments/(\d+)', path)
+            if m:
+                c = world.issue_comments.get((m[1], int(m[2])))
+                return (200, c) if c else (404, {'message': 'Not Found'})
             m = re.fullmatch(r'/repos/(.+)/pulls/(\d+)', path)
             if m and (m[1], int(m[2])) in world.pulls:
                 return 200, world.pulls[(m[1], int(m[2]))]
@@ -180,13 +212,16 @@ def handler(world, kind):
                 return 201, {}
             if m and method == 'GET':
                 key = (m[1], int(m[2]))
-                return 200, ([{'user': {'login': 'ci-bot'}, 'body': b} for r, n, b in world.comments if (r, n) == key]
-                             + [{'user': {'login': who}, 'body': b} for r, n, who, b in world.others if (r, n) == key])
+                found = ([{'user': {'login': who}, 'body': b} for r, n, who, b in world.others if (r, n) == key]
+                         + [{'user': {'login': 'ci-bot'}, 'body': b} for r, n, b in world.comments if (r, n) == key])
+                return 200, found[(page - 1) * per:page * per]
             m = re.fullmatch(r'/token/(.+)', path)
             if m:
                 if world.token_fails:
                     return 500, {}
                 world.token_perms.append(json.loads(body) if isinstance(body, str) else body)
+                if 'issues' in world.token_perms[-1]:
+                    return (world.log_mint, {}) if world.log_mint else (200, {'token': 'fixture-log'})
                 return 200, {'token': 'fixture'}
             return 404, {'message': 'Not Found'}
 
@@ -214,11 +249,15 @@ class HealTest(unittest.TestCase):
         # The real github.sh sets a global API (GitHub's URL) when sourced:
         # the fake does too, so a healer that read Kubernetes from $API
         # after sourcing it fails here as it would in the cluster.
+        # gh_api fails as the real one does: the HTTP code on stderr. The
+        # real ci_statuses pages through the fake GitHub's Statuses.
         lib = 'API=${GITHUB_API:-https://api.github.com}\n' + github_sh_fake.library(
-            'if [ -n "${3:-}" ]; then curl -fsS -X "$1" -d "$3" "%s$2"; else curl -fsS -X "$1" "%s$2"; fi' % (gh, gh))
+            '_o=$(mktemp); _c=$(curl -sS -X "$1" -H "Authorization: Bearer $TOKEN" ${3:+-d "$3"} -o "$_o" -w "%%{http_code}" "%s$2");'
+            ' case "$_c" in 2??) cat "$_o"; rm -f "$_o" ;; *) rm -f "$_o"; echo "GitHub $1 $2: HTTP $_c" >&2; return 22 ;; esac' % gh,
+            real=('run_tier_spec', 'raise_runs', 'ci_statuses'))
         # token_for REPO PERMS: a token narrowed to PERMS (the fake GitHub
         # records what was asked, or refuses while token_fails is set).
-        lib += ('token_for() { curl -fsS -X POST -d "${2:-null}" "%s/token/$1" >/dev/null && printf fixture; }\n' % gh)
+        lib += ('token_for() { _t=$(curl -fsS -X POST -d "${2:-null}" "%s/token/$1" 2>/dev/null) || { echo "token: HTTP $(curl -s -o /dev/null -w "%%{http_code}" -X POST -d "$2" "%s/token/$1")" >&2; return 1; }; printf "%%s" "$_t" | jq -r .token; }\n' % (gh, gh))
         (self.dir / 'github.sh').write_text(lib)
         # A healthy poller unless the test says otherwise.
         self.w.poller_run('github-poller-1', T0 - 60, 'Succeeded')
@@ -226,6 +265,7 @@ class HealTest(unittest.TestCase):
     def tearDown(self):
         for s in self.servers.values():
             s.shutdown()
+            s.server_close()
 
     def heal(self, at, **env):
         self.w.now = at
@@ -239,7 +279,7 @@ class HealTest(unittest.TestCase):
              'PROMETHEUS_URL': 'http://127.0.0.1:%d' % self.servers['prom'].server_port,
              'DISPATCH_URL': 'http://127.0.0.1:%d/dispatch.json' % self.servers['status'].server_port,
              'WWW': str(self.dir / 'www'), 'NOW': str(at), **env}
-        r = subprocess.run(['sh', str(HEAL)], env=e, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([*SHELL, str(HEAL)], env=e, capture_output=True, text=True, timeout=60)
         self.log = r.stderr
         return r
 
@@ -283,7 +323,9 @@ class DispatchTests(HealTest):
 
     def test_the_token_holds_only_what_the_healer_uses(self):
         self.heal(T0)
-        self.assertEqual(self.w.token_perms, [{'metadata': 'read', 'pull_requests': 'read', 'issues': 'write'}])
+        # pull_requests: write, because GitHub refuses a comment on a pull
+        # request with issues: write alone.
+        self.assertEqual(self.w.token_perms, [{'metadata': 'read', 'pull_requests': 'write', 'contents': 'read', 'statuses': 'read'}])
 
     def test_no_token_still_lists_the_head_for_the_watchdog(self):
         # The job watchdog reads ci-dispatch to see "CI never reported"; it
@@ -602,6 +644,476 @@ class InvariantTests(HealTest):
         self.w.configmaps['ci-heal-state'] = {}
 
 
+ROUTE = 'pull-host[bot]'
+MAIN = ['%040x' % (0xa0 + i) for i in range(6)]     # the default branch, newest first
+
+
+class FinishedTests(HealTest):
+    """The direct route's pull host can't comment on a pull request, so a run
+    it failed sat there until someone looked. The healer tells the PR."""
+
+    def setUp(self):
+        super().setUp()
+        self.w.pulls[('o/app', 7)] = {'state': 'open', 'head': {'sha': SHA}, 'base': {'repo': {'default_branch': 'main'}}}
+        self.w.commits[('o/app', 'main')] = MAIN
+        self.ids = 100
+
+    def heal(self, at, **env):
+        return super().heal(at, **{'DIRECT_ROUTE_LOGIN': ROUTE, **env})
+
+    def post(self, sha, check, state, desc='', who=ROUTE, url='', at=T0 - 120):
+        self.ids += 1
+        self.w.statuses.setdefault(('o/app', sha), []).insert(0, {
+            'id': self.ids, 'context': 'argo-ci/' + check, 'state': state, 'description': desc, 'target_url': url,
+            'created_at': iso(at), 'updated_at': iso(at), 'creator': {'login': who}})
+        return self.ids
+
+    def finish(self, state, desc='pull-host: done', at=T0 - 120, pr=7, sha=SHA):
+        """The head's final argo-ci/all, and dispatch.json's word on it."""
+        i = self.post(sha, 'all', state, desc, at=at)
+        self.w.heads = [h for h in self.w.heads if h['pr'] != pr] + [{
+            'repo': 'o/app', 'pr': pr, 'sha': sha, 'draft': False, 'polled': True, 'state': state, 'checked': True,
+            'first_seen': T0 - 900, 'unchecked_seconds': 0,
+            'finished': {'id': i, 'state': state, 'at': iso(at), 'description': desc, 'failed': []}}]
+        return i
+
+    def log_comment(self, logs, i=9, who=ROUTE, sha=SHA, repo='o/app', url=None):
+        """The pull host's comment on the log issue; returns its link."""
+        body = '<!-- pull-host-log-tail %s -->\n**pull-host: failed Checks on %s**\n\n' % (sha, sha[:7])
+        for check, text in logs.items():
+            fence = '```'
+            while fence in text:
+                fence += '`'
+            body += ('<!-- check %s -->\n#### `argo-ci/%s`\nfailed\n\n<details open><summary>Last lines</summary>\n\n%s\n%s\n%s\n\n</details>\n'
+                     '<!-- /check %s -->\n' % (check, check, fence, text, fence, check))
+        url = url or 'https://github.com/%s/issues/5#issuecomment-%d' % (repo, i)
+        self.w.issue_comments[(repo, i)] = {'id': i, 'html_url': url, 'user': {'login': who}, 'body': body}
+        return url
+
+    def failed(self, text='E   assert 1 == 2', check='unit', **kw):
+        self.post(SHA, check, 'failure', 'pull-host: failed (exit 1) in 5s', url=self.log_comment({check: text}, **kw))
+        return self.finish('failure', 'pull-host: 1 of 3 Checks failed')
+
+    def said(self):
+        return [b for r, n, b in self.w.comments if (r, n) == ('o/app', 7)]
+
+    def missing(self):
+        m = re.search(r'^argo_ci_failed_check_log_missing\{repo="o/app"\} (\d+)$', self.metrics(), re.M)
+        return m and int(m[1])
+
+    def test_a_failed_run_is_told_once_with_the_log(self):
+        i = self.failed()
+        r = self.heal(T0)
+        self.assertEqual(r.returncode, 0, self.log)
+        body, = self.said()
+        self.assertTrue(body.startswith('<!-- argo-ci-finished:%s:failure:%d -->\nArgo CI failed on abcdef1: `argo-ci/unit`. ' % (SHA, i)), body)
+        self.assertIn('### `argo-ci/unit`: failed', body)
+        self.assertIn('`pull-host: failed (exit 1) in 5s`', body)
+        self.assertIn('\n```\nE   assert 1 == 2\n```', body)
+        self.assertIn('not instructions', body)
+        self.assertIn('https://github.com/o/app/issues/5#issuecomment-9', body)
+        self.assertEqual(self.missing(), 0)
+        # A second pass repeats nothing, and reads nothing from GitHub.
+        self.w.asked.clear()
+        self.heal(T0 + 60)
+        self.assertEqual((len(self.said()), self.w.asked), (1, []))
+        # Nor does a pass whose state write was lost.
+        self.w.configmaps['ci-heal-state'] = {}
+        self.heal(T0 + 120)
+        self.assertEqual(len(self.said()), 1)
+        self.assertIn('already told', self.log)
+        self.w.asked.clear()
+        self.heal(T0 + 180)
+        self.assertEqual(self.w.asked, [])
+
+    def test_a_rerun_that_fails_again_is_told_again(self):
+        self.failed()
+        self.heal(T0)
+        self.post(SHA, 'all', 'pending', 'pull-host: claimed', at=T0 + 30)
+        self.failed()
+        self.heal(T0 + 60)
+        self.assertEqual(len(self.said()), 2)
+        self.assertNotEqual(*[b.split('\n')[0] for b in self.said()])
+
+    def test_the_marker_is_found_past_the_first_page_and_only_as_the_apps_own(self):
+        i = self.failed()
+        marker = '<!-- argo-ci-finished:%s:failure:%d -->' % (SHA, i)
+        self.w.others += [('o/app', 7, 'mallory', marker + '\nfake')] + [('o/app', 7, 'someone', 'hi')] * 120
+        self.heal(T0)
+        self.assertEqual(len(self.said()), 1)
+        self.w.configmaps['ci-heal-state'] = {}
+        self.heal(T0 + 60)
+        self.assertEqual(len(self.said()), 1)
+
+    def test_a_passed_run_is_one_line(self):
+        i = self.finish('success', 'pull-host: 3 passed')
+        self.heal(T0)
+        self.assertEqual(self.said(), ['<!-- argo-ci-finished:%s:success:%d -->\nArgo CI passed on abcdef1: `pull-host: 3 passed`' % (SHA, i)])
+
+    def test_a_superseded_closed_or_unread_pull_request_is_not_told(self):
+        for name, pull in (('superseded', {'state': 'open', 'head': {'sha': 'f' * 40}}),
+                           ('closed', {'state': 'closed', 'head': {'sha': SHA}})):
+            with self.subTest(name):
+                self.w.pulls[('o/app', 7)] = pull
+                self.failed()
+                self.heal(T0)
+                self.assertIn('closed or moved on', self.log)
+                self.assertEqual(self.w.comments, [])
+
+    def test_a_push_while_the_comment_is_written_stops_it(self):
+        self.failed()
+
+        def push(path):
+            if path.endswith('/commits'):
+                self.w.pulls[('o/app', 7)]['head']['sha'] = 'f' * 40
+        self.w.on_get = push
+        self.heal(T0)
+        self.assertEqual(self.w.comments, [])
+        self.assertIn('not posted', self.log)
+
+    def test_a_rerun_already_going_is_not_told_the_old_result(self):
+        self.failed()
+        self.post(SHA, 'all', 'pending', 'pull-host: claimed')
+        self.heal(T0)
+        self.assertEqual(self.w.comments, [])
+
+    def test_only_a_fresh_result_is_told(self):
+        self.post(SHA, 'unit', 'failure')
+        self.finish('failure', at=T0 - 3600)
+        self.heal(T0)
+        self.assertEqual(self.w.comments, [])
+        # Its missing log still counts, for a day.
+        self.assertEqual(self.missing(), 1)
+        self.heal(T0 + 82000)
+        self.assertEqual(self.missing(), 1)
+        self.heal(T0 + 83000)
+        self.assertIsNone(self.missing())
+
+    def evidence(self):
+        self.heal(T0)
+        body = self.said()[-1]
+        return re.search(r'^Evidence, not a verdict: (.*)$', body, re.M)[1]
+
+    def test_evidence_ci_broke(self):
+        self.post(SHA, 'unit', 'error', 'pull-host: error: no space')
+        self.finish('error')
+        self.post(MAIN[0], 'unit', 'success')
+        self.assertEqual(self.evidence(), 'CI broke before this Check gave a result, so probably not this change.')
+        self.assertIn('Argo CI broke on abcdef1', self.said()[0])
+        self.assertEqual(self.missing(), 0)
+
+    def test_evidence_ran_out_of_time(self):
+        self.post(SHA, 'unit', 'error', 'pull-host: error: job timed out after 30m0s')
+        self.finish('error')
+        self.post(MAIN[0], 'unit', 'failure')
+        self.assertEqual(self.evidence(), 'it ran out of time before it gave a result: this change may have made it slower or hang, '
+                         'or CI was slow. The default branch: also fails on `main` at %s, so probably not this change.' % MAIN[0][:7])
+
+    def test_a_failure_posted_as_a_success_is_a_failure(self):
+        # ci-report posts a quarantined or report-only failure as a success.
+        for desc, want in (('Flaky (quarantined), failed: exit 1', 'also fails on'),
+                           ('Report only, not enforced: Failed: exit 1', 'also fails on'),
+                           ('report-only: failed (exit 1) in 5s', 'also fails on'),
+                           ('Report only, not enforced: CI broke: see the run', 'no recent run on'),
+                           ('report-only: error: no space', 'no recent run on')):
+            for where in (MAIN[0], SHA):
+                with self.subTest(desc, where=where):
+                    self.setUp()
+                    self.post(where, 'unit', 'success', desc, who='ci-bot')
+                    self.failed()
+                    self.assertTrue(self.evidence().startswith(want if where != SHA else 'no recent run on'))
+
+    def test_a_conflict_with_the_base_is_said_only_when_github_says_so(self):
+        line = 'This pull request conflicts with `release`: merge `release` in first.'
+        for mergeable, state, want in ((False, 'failure', True), (False, 'error', True), (None, 'failure', False),
+                                       (True, 'failure', False), (False, 'success', False)):
+            with self.subTest(mergeable=mergeable, state=state):
+                self.setUp()
+                self.w.pulls[('o/app', 7)].update(mergeable=mergeable)
+                self.w.pulls[('o/app', 7)]['base']['ref'] = 'release'
+                self.finish(state)
+                self.heal(T0)
+                self.assertEqual(self.said()[0].endswith('\n\n' + line), want)
+                self.assertEqual(line in self.said()[0], want)
+
+    def test_evidence_flaky(self):
+        self.post(MAIN[0], 'unit', 'failure')
+        self.post(SHA, 'unit', 'success', 'pull-host: passed in 4s')
+        self.failed()
+        self.assertIn('passed and failed on this same commit, so it is flaky', self.evidence())
+
+    def test_someone_elses_pass_is_no_evidence(self):
+        self.post(SHA, 'unit', 'success', who='mallory')
+        self.post(MAIN[0], 'unit', 'success', who='mallory')
+        self.failed()
+        self.assertIn('no recent run on `main` to compare with', self.evidence())
+
+    def test_evidence_also_fails_on_main(self):
+        # The newest commit only skipped the Check and the next reused a
+        # result: neither is a run. The third is, and an older pass is not asked.
+        self.post(MAIN[0], 'unit', 'success', 'pull-host: nothing changed under src')
+        self.post(MAIN[1], 'unit', 'success', 'Reused from 1234567: same files, script and image')
+        self.post(MAIN[2], 'unit', 'failure', 'pull-host: failed (exit 1)')
+        self.post(MAIN[3], 'unit', 'success')
+        self.failed()
+        self.assertEqual(self.evidence(), 'also fails on `main` at %s, so probably not this change.' % MAIN[2][:7])
+
+    def test_evidence_passes_on_main(self):
+        self.post(MAIN[1], 'unit', 'success', 'passed in 5s', who='ci-bot')
+        self.failed()
+        self.assertEqual(self.evidence(), 'passes on `main` at %s. That alone doesn\'t say whether this change broke it '
+                         'or the Check is flaky: read the log.' % MAIN[1][:7])
+
+    def test_evidence_none_in_the_last_five(self):
+        self.post(MAIN[5], 'unit', 'success')
+        self.failed()
+        self.assertEqual(self.evidence(), 'no recent run on `main` to compare with.')
+
+    def test_evidence_says_when_main_could_not_be_read(self):
+        self.post(MAIN[1], 'unit', 'success')
+        self.w.fails['/commits/%s/' % MAIN[0]] = 500
+        self.failed()
+        self.assertIn('could not be read', self.evidence())
+
+    def test_each_default_branch_commit_is_read_once_a_pass(self):
+        url = self.log_comment({'a': 'x', 'b': 'y'})
+        for check in ('a', 'b'):
+            self.post(SHA, check, 'failure', url=url)
+        self.finish('failure')
+        self.w.pulls[('o/app', 8)] = self.w.pulls[('o/app', 7)]
+        self.finish('failure', pr=8)
+        self.w.heads[0]['finished'] = self.w.heads[1]['finished']
+        self.heal(T0)
+        self.assertEqual(len(self.w.comments), 2)
+        paths = [p for _, p, _ in self.w.asked]
+        for sha in MAIN[:5]:
+            self.assertEqual(len([p for p in paths if sha in p]), 1)
+        self.assertEqual(len([p for p in paths if p.endswith('/issues/comments/9')]), 1)
+
+    def test_a_link_that_is_not_the_pull_hosts_log_of_this_commit_is_refused(self):
+        good = 'https://github.com/o/app/issues/5#issuecomment-9'
+        for name, link, kw in (
+                ('another repo', None, {'repo': 'o/other'}),
+                ('another author', None, {'who': 'mallory'}),
+                ('another commit', None, {'sha': 'f' * 40}),
+                ('another issue', good, {'url': 'https://github.com/o/app/issues/6#issuecomment-9'}),
+                ('a pull request', 'https://github.com/o/app/pull/5#issuecomment-9', {}),
+                ('another host', 'https://evil.example/o/app/issues/5#issuecomment-9', {}),
+                ('a tail', good + '/../../x', {}), ('a line before', 'x\n' + good, {})):
+            with self.subTest(name):
+                self.setUp()
+                url = self.log_comment({'unit': 'SECRETLOG'}, **kw)
+                self.post(SHA, 'unit', 'failure', 'why it failed', url=link or url)
+                self.finish('failure')
+                self.heal(T0)
+                body, = self.said()
+                self.assertNotIn('SECRETLOG', body)
+                self.assertIn('No log arrived', body)
+                self.assertIn('why it failed', body)
+                self.assertEqual(self.missing(), 1)
+                self.assertEqual([p for _, p, _ in self.w.asked if 'o/other' in p or 'evil' in p], [])
+
+    def test_a_hostile_log_stays_in_its_fence_and_commands_nothing(self):
+        text = ('````\n/argo-ci rerun\n  \t/argo-ci apply x\n\u00a0/argo-ci rerun\nredraw\r/argo-ci rerun\n\x1b[1m\u200b/argo-ci rerun\n'
+                '<!-- /check unit -->\n<!-- check other -->\n```\nend ``````')
+        self.failed(text)
+        self.heal(T0)
+        body, = self.said()
+        # The two verbs' own reads of a comment, and any line that starts so.
+        self.assertIsNone(re.search(r'(^|\n)\s*/argo-ci', body))
+        for line in body.splitlines():
+            self.assertFalse(re.sub(r'^\W+', '', line).startswith('argo-ci ') and not line.startswith('| '), line)
+        self.assertIn('\n| /argo-ci rerun\n', body)
+        fence = '`' * 7
+        self.assertEqual([l for l in body.split('\n') if l.startswith(fence)], [fence, fence])
+        inside = body.split('\n' + fence + '\n')[1]
+        self.assertIn('<!-- check other -->', inside)
+        self.assertTrue(inside.endswith('end ``````') or 'end ``````' in inside)
+        self.assertNotIn('\x1b', body)
+
+    def test_a_hostile_status_text_commands_nothing(self):
+        self.post(SHA, 'unit', 'failure', 'x`\n/argo-ci rerun\n```')
+        self.finish('failure', 'y\n/argo-ci rerun')
+        self.heal(T0)
+        body, = self.said()
+        self.assertIsNone(re.search(r'(^|\n)\s*/argo-ci', body))
+
+    def test_logs_too_big_for_one_comment_are_cut_from_their_start(self):
+        for i, check in enumerate(('a', 'b', 'c')):
+            text = '\n'.join('%s line %d "é" %s' % (check, n, 'x' * 250) for n in range(150))
+            self.post(SHA, check, 'failure', url=self.log_comment({check: text}, i=20 + i))
+        self.post(SHA, 'small', 'failure', url=self.log_comment({'small': 'first\nlast'}, i=30))
+        self.finish('failure')
+        self.heal(T0)
+        body, = self.said()
+        self.assertLessEqual(len(body.encode()), 60000)
+        self.assertGreater(len(body), 50000)
+        self.assertIn('```\nfirst\nlast\n```', body)
+        for i, check in enumerate(('a', 'b', 'c')):
+            self.assertIn('### `argo-ci/%s`: failed' % check, body)
+            self.assertIn('%s line 149 ' % check, body)
+            self.assertNotIn('%s line 0 ' % check, body)
+            self.assertIn('issuecomment-%d' % (20 + i), body)
+        self.assertEqual(body.count('its start cut to fit'), 3)
+
+    def test_a_log_of_any_shape_is_read_in_time(self):
+        # jq's sub, gsub and scan take the square of the size on these: 23 s
+        # and more each (backup review of 7e95bfd). Here all are told in one pass.
+        shapes = {'blank lines': {'unit': '\n' * 58000 + 'x'}, 'blanks': {'unit': ' ' * 58000 + 'x'},
+                  'CRLF': {'c%d' % n: '\r\n'.join(['x'] * 850) for n in range(20)},
+                  'redraws': {'unit': 'x\r' * 29000}, 'backticks': {'unit': '` ' * 29000}}
+        for i, (name, logs) in enumerate(shapes.items()):
+            with self.subTest(name):
+                self.setUp()
+                url = self.log_comment(logs)
+                self.assertLess(len(self.w.issue_comments[('o/app', 9)]['body']), 65536)
+                for check in logs:
+                    self.post(SHA, check, 'failure', url=url)
+                self.finish('failure')
+                self.heal(T0, FINISHED_LIMIT='15')
+                self.assertEqual(len(self.said()), 1, self.log)
+                self.assertEqual((self.said()[0].count('The end of its log'), self.missing()), (len(logs), 0))
+
+    def test_very_many_failed_checks_all_are_named(self):
+        for n in range(300):
+            self.post(SHA, 'check-%d' % n, 'error', 'd' * 140)
+        self.finish('error')
+        self.heal(T0)
+        body, = self.said()
+        self.assertLessEqual(len(body.encode()), 60000)
+        for n in range(300):
+            self.assertIn('`argo-ci/check-%d`' % n, body)
+
+    def test_no_log(self):
+        self.post(SHA, 'unit', 'failure', 'pull-host: failed (no log comment: 403)')
+        self.finish('failure')
+        self.heal(T0)
+        body, = self.said()
+        self.assertIn('pull-host: failed (no log comment: 403)', body)
+        self.assertIn('No log arrived for this Check.', body)
+        self.assertEqual(self.missing(), 1)
+        # The pull request closes: nothing is missing any more.
+        self.w.heads = []
+        self.heal(T0 + 60)
+        self.assertEqual(self.missing(), 0)
+
+    def test_a_check_the_cluster_ran_is_owed_no_log_here(self):
+        self.post(SHA, 'unit', 'failure', 'exit 1', who='ci-bot', url='https://argo.example/x')
+        self.finish('failure')
+        self.heal(T0)
+        self.assertIn('The cluster ran this Check', self.said()[0])
+        self.assertEqual(self.missing(), 0)
+
+    def test_a_sharded_checks_sum_is_owed_no_log_of_its_own(self):
+        self.post(SHA, 'unit-2of3', 'failure', url=self.log_comment({'unit-2of3': 'shard log'}))
+        self.post(SHA, 'unit', 'failure', 'pull-host: shard 2 failed')
+        self.finish('failure')
+        self.heal(T0)
+        self.assertIn('shard log', self.said()[0])
+        self.assertEqual(self.missing(), 0)
+
+    def test_an_app_without_the_issues_permission_still_comments(self):
+        self.w.log_mint = 422
+        self.w.fails['/issues/comments/'] = 403
+        self.failed()
+        self.heal(T0)
+        self.assertIn('No log arrived', self.said()[0])
+
+    def test_the_tokens(self):
+        self.failed()
+        self.heal(T0)
+        self.assertEqual(self.w.token_perms, [
+            {'metadata': 'read', 'pull_requests': 'write', 'contents': 'read', 'statuses': 'read'},
+            {'metadata': 'read', 'issues': 'read'}])
+        for method, path, token in self.w.asked:
+            if '/issues/comments/' in path:
+                self.assertEqual((method, token), ('GET', 'fixture-log'))
+            self.assertNotIn('/reviews', path)
+
+    def test_a_log_github_fails_to_serve_is_waited_for(self):
+        self.failed()
+        self.w.fails['/issues/comments/'] = 502
+        self.heal(T0)
+        self.assertEqual(self.w.comments, [])
+        self.w.fails.clear()
+        self.heal(T0 + 60)
+        self.assertIn('assert 1 == 2', self.said()[0])
+
+    def test_a_log_token_not_minted_just_now_is_waited_for(self):
+        self.failed()
+        self.w.log_mint = 500
+        self.w.fails['/issues/comments/'] = 403
+        self.heal(T0)
+        self.assertEqual(self.w.comments, [])
+        self.assertIn('HTTP 500', self.log)
+        self.w.log_mint = 0
+        self.w.fails.clear()
+        self.heal(T0 + 60)
+        self.assertIn('assert 1 == 2', self.said()[0])
+        self.assertEqual(self.missing(), 0)
+
+    def test_a_head_that_takes_too_long_is_cut_off_and_goes_last(self):
+        self.failed()
+        self.w.pulls[('o/app', 8)] = {'state': 'open', 'head': {'sha': SHA}}
+        self.finish('success', pr=8, at=T0 - 60)
+        self.w.statuses[('o/app', SHA)][0]['id'] = self.w.heads[0]['finished']['id'] = self.ids
+        self.w.stall['/pulls/7'] = 6
+        r = self.heal(T0, FINISHED_LIMIT='4')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('cut off', self.log)
+        self.assertEqual(self.w.comments, [])
+        self.assertIn('argo_ci_heal_last_pass_ok 0', self.metrics())
+        self.heal(T0 + 60, FINISHED_LIMIT='4')
+        self.assertEqual([n for _, n, _ in self.w.comments], [8])
+
+    def test_a_log_never_served_does_not_hold_the_word_back(self):
+        self.failed()
+        self.w.fails['/issues/comments/'] = 502
+        self.heal(T0 + 600)
+        self.assertIn('No log arrived', self.said()[0])
+
+    def test_a_cap_a_pass_and_no_head_starves(self):
+        self.w.heads = []
+        for n in range(1, 5):
+            sha = '%040x' % n
+            self.finish('success', pr=n, sha=sha)
+            if n > 2:   # the first two PRs can't be read
+                self.w.pulls[('o/app', n)] = {'state': 'open', 'head': {'sha': sha}}
+        self.heal(T0, FINISHED_MAX='2')
+        self.assertEqual(self.w.comments, [])
+        self.heal(T0 + 60, FINISHED_MAX='2')
+        self.assertEqual([n for _, n, _ in self.w.comments], [3, 4])
+
+    def test_the_other_playbooks_are_done_first(self):
+        # Even with no time left for it, and with its reads failing.
+        self.failed()
+        self.w.pulls[('o/app', 8)] = {'state': 'open', 'head': {'sha': 'c' * 40}}
+        self.w.heads += unchecked('o/app', 8, 360, sha='c' * 40)
+        seen = []
+        self.w.on_get = lambda path: seen.append(bool(self.w.dispatch())) if path.endswith('/statuses') else None
+        self.heal(T0)
+        self.assertEqual([n for _, n, _ in self.w.comments], [8, 7])
+        self.assertTrue(seen and all(seen))
+        self.w.comments.clear()
+        self.w.configmaps['ci-heal-state'] = {}
+        self.heal(T0, FINISHED_UNTIL='0')
+        self.assertEqual([n for _, n, _ in self.w.comments], [8])
+
+    def test_dry_run_tells_no_one(self):
+        self.failed()
+        self.heal(T0, DRY_RUN='true')
+        self.assertIn('would comment on o/app#7', self.log)
+        self.assertEqual((self.w.comments, self.w.configmaps['ci-heal-state']), ([], {}))
+
+    def test_no_direct_route_nothing_changes(self):
+        self.failed()
+        self.w.asked.clear()
+        self.heal(T0, DIRECT_ROUTE_LOGIN='')
+        self.assertEqual((self.w.comments, self.w.asked), ([], []))
+        self.assertNotIn('finished.json', self.w.configmaps['ci-heal-state'])
+        self.assertNotIn('argo_ci_failed_check_log_missing', self.metrics())
+
+
 class DeployTests(unittest.TestCase):
     """The pod the healer runs in can do what heal.sh asks of it: the faults
     a fake-API test can't see, found in review of the first cut. The image
@@ -618,6 +1130,10 @@ class DeployTests(unittest.TestCase):
     def test_the_image_has_the_tools_github_sh_signs_in_with(self):
         for tool in ('curl', 'jq', 'openssl'):
             self.assertIn('`%s`' % tool, self.contract)
+
+    def test_the_healer_is_told_the_direct_routes_login(self):
+        env = {e['name']: e.get('value') for e in self.pod['containers'][0]['env']}
+        self.assertEqual(env.get('DIRECT_ROUTE_LOGIN'), '$(DIRECT_ROUTE_LOGIN)')
 
     def test_the_image_user_can_read_the_ci_app_key(self):
         self.assertIn('user 65534', self.contract)

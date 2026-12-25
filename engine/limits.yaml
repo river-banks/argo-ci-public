@@ -107,6 +107,24 @@ spec:
 # routed-vm-checks' parallelism), so two big commits of one repo can't fill
 # its share alone either.
 #
+# sandbox has shares too (#50), for every way into the Sandbox Lane: a check
+# that starts there and a fallback from the Pull Lane. A repo sandbox-shares
+# (owner/name, space separated) lists takes sandbox.<owner.name> as well as
+# sandbox (repo-ci-vm.yaml, sandbox-shared); the repos not listed share the
+# bucket sandbox.default. Empty, as here, sandbox.default sets no share, so
+# they may hold the whole of sandbox, whatever an Overlay makes that. Keep a
+# sandbox.owner.name key for every listed repo; it and sandbox.default, when
+# set, are each at most sandbox (pods-inside-quota again); a missing key fails
+# the run's sandbox checks. The share is taken around sandbox, before it, for
+# the reason route's is. An Urgent run takes no share, so its checks are
+# first in line for sandbox itself, not behind their repo's Normal ones. One
+# raised to Urgent after its vm run was made keeps its share.
+# To lift the cap of sandbox.default, set it to the value of sandbox, and empty
+# it only once the vm runs made meanwhile have ended: they still take it, and
+# Argo can't read an empty one as a size.
+# To leave other repos a place while one repo's long checks run, set that
+# repo's share below sandbox ("2" of "3").
+#
 # repo-ci has no per-repo share: its lock is the run's own (Workflow level),
 # and Argo starts the run, with its deadline, as soon as
 # that lock is taken. A share beside it on the same level would block the
@@ -157,9 +175,10 @@ metadata:
   namespace: $(CI_NAMESPACE)
   labels:
     # Argo reads a ConfigMap as an input parameter's source (valueFrom
-    # configMapKeyRef, repo-ci.yaml's create-vm-run reads route-shares) only
-    # when it carries this label; without it the lookup falls back to its
-    # default and every repo would share the "default" route bucket.
+    # configMapKeyRef, repo-ci.yaml's create-vm-run reads route-shares and
+    # sandbox-shares) only when it carries this label; without it the lookup
+    # falls back to its default: every repo would share the "default" route
+    # bucket and none would have a sandbox share.
     workflows.argoproj.io/configmap-type: Parameter
 data:
   # One more than vm, so a run can do its plain checks while the others
@@ -169,6 +188,10 @@ data:
   vm-lane: "off"
   sandbox: "2"
   sandbox-lane: "off"
+  # Shares of sandbox (above): none, until an Overlay lists a repo or sets
+  # the bucket of the rest.
+  sandbox-shares: ""
+  sandbox.default: ""
   route: "2"
   # Shares of route (above): every repo is in the default bucket, the whole
   # of route, until an Overlay lists one.

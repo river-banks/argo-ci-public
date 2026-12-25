@@ -122,6 +122,10 @@ spec:
               value: "$(PROMETHEUS_URL)"
             - name: DISPATCH_URL
               value: http://ci-pr-status.$(CI_NAMESPACE).svc:9101/dispatch.json
+            # The direct route's login (docs/direct-route.md): set, the healer
+            # tells a pull request when its direct-route run finishes.
+            - name: DIRECT_ROUTE_LOGIN
+              value: "$(DIRECT_ROUTE_LOGIN)"
             - name: DISPATCH_AFTER
               value: "300"
             - name: DISPATCH_MAX
@@ -188,7 +192,7 @@ spec:
             - name: tmp
               mountPath: /tmp
             # The healer's GitHub access: the CI App, for the PR heads it
-            # re-dispatches and the comment that says so.
+            # re-dispatches and its comments on pull requests.
             - name: ci-scripts
               mountPath: /ci-scripts
               readOnly: true

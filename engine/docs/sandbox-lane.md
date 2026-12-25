@@ -64,7 +64,41 @@ A commit's Sandbox Checks go to its VM Run (`repo-ci-vm.yaml`) with its VM
 Checks, once the plain checks are done. There they run side by side, each
 holding a place in the lane (`ci-limits` `sandbox`, across all runs, by the
 run's priority, then age) from its download to its report. A Check that
-waits for a place holds nothing.
+waits for a place holds nothing, or only its repo's share of the lane.
+
+## One repo's share
+
+With nothing set, one repo's long Checks can hold every place, and every
+other repo's Checks wait behind them (#50). An Overlay caps a repo in
+`ci-limits`:
+
+```yaml
+sandbox: "3"
+sandbox-shares: "octo-org/octo-repo"     # owner/name, space separated
+sandbox.octo-org.octo-repo: "2"          # at most 2 of the 3 at once
+```
+
+- The cap covers all the repo's runs, and both ways into the lane: Checks
+  that start there and fallbacks from the Pull Lane.
+- `sandbox.default` caps all repos not listed, together. Empty (the
+  Engine's value) sets no cap for them.
+- An Urgent run takes no share. Its Checks go straight to the lane's queue,
+  where their priority puts them first, so they can take the repo past its
+  cap. This is settled when the VM Run is made: a run raised to Urgent after
+  that (`ci-priority` or a rerun comment on a live run) keeps its share, so
+  its Checks may still wait for one of the repo's Normal Checks to end.
+- A Check over its repo's cap waits in the repo's own queue
+  (`sandbox.<owner>.<name>`), not in the lane's, so it holds back no other
+  repo.
+- Every listed repo needs its key, and no share may be above `sandbox`: the
+  render test's `pods-inside-quota` rule checks both.
+- A VM Run keeps the share it was made with, so a change to
+  `sandbox-shares` counts from the next run. Keep a removed repo's key until
+  its running VM Runs have ended.
+- The same goes for `sandbox.default`: to lift that cap, first set it to the
+  value of `sandbox`, and empty it (or drop the patch) once the running VM
+  Runs have ended. They still take that share, and Argo can't read a size
+  from an empty value, so their Sandbox Checks would wait or fail.
 
 ## The component
 
@@ -144,8 +178,11 @@ Keep `ci-limits` `sandbox` times that inside the namespace quota
   `sandbox-check-unpinned-service`, `sandbox-check-docker`), `egress` (DNS,
   the API server's ports and named hosts only, nothing in, and a token that
   can only report results; bad cases `egress-open`, `egress-token`,
-  `egress-wildcard`, `egress-api-any-port`, `egress-ingress`), sample
-  `sandbox-lane`.
+  `egress-wildcard`, `egress-api-any-port`, `egress-ingress`),
+  `pods-inside-quota` (each repo's share is at most `sandbox`; bad cases
+  `sandbox-share-missing`, `sandbox-share-too-big`), sample `sandbox-lane`.
+- `tests/argo_ci_properties/test_routed_lock_props.py`: one repo's long
+  Checks leave another repo the places past its share.
 - `tests/argo_ci_vm_lane/run.sh sandbox-off` and `sandbox`: the setup step
   and Statuses with the lane off and on. With the lane on, each Service
   becomes a container on its port in `run-sandbox`'s pod, and a Service

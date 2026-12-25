@@ -6,7 +6,7 @@
 # Its sandbox checks run side by side, each taking a place in the Sandbox
 # Lane (ci-limits/sandbox, across all runs) for its whole check, beside its
 # vm checks (docs/sandbox-lane.md). Like a vm check, one waiting for its
-# place holds nothing.
+# place holds nothing, or only its repo's share of the lane (sandbox-shared).
 #
 # The run does its checks one after another, each in a VM of its own, and
 # takes the VM (ci-limits/vm) for each check, not for its whole life: a
@@ -97,6 +97,12 @@ spec:
       # repo-ci from before shares.
       - name: share
         value: default
+      # Its share bucket of the Sandbox Lane (limits.yaml, "Shares"), for
+      # every check that goes there. Empty, no share is taken (sandbox-place):
+      # the Overlay set none for the repo, the run is Urgent, or it was made
+      # by a repo-ci from before it.
+      - name: sandbox-share
+        value: ""
       # "1" when the repo-ci run that made this one already marked its
       # Checks pending (its clone, #969): then this run's pending step makes
       # no pod. Its finish closes its own Checks by name, whichever run's
@@ -209,7 +215,7 @@ spec:
                 - name: publish
                   value: "{{workflow.parameters.publish}}"
         - - name: sandbox
-            template: sandbox-check
+            template: sandbox-place
             withParam: "{{workflow.parameters.sandbox}}"
             when: "'{{item.runon}}' == ''"
             arguments:
@@ -1917,8 +1923,8 @@ spec:
     # "Checks on a host"): the router sends it and waits for the result,
     # holding no place in the Sandbox Lane; its report is the Check's. If the
     # host did not run it (nobody claimed it, or it could not download or
-    # start the image) the check goes the usual way, sandbox-check. Its
-    # Services go to the host with it, and to sandbox-check on a fallback.
+    # start the image) the check goes the usual way, sandbox-place. Its
+    # Services go to the host with it, and to sandbox-place on a fallback.
     # A check marked `# argo-ci fallback: none` (the router's reoffer) needs
     # the host: the Sandbox Lane's download has no git history, so there it
     # fails or times out whatever the PR changed (#1124). It is offered to
@@ -2003,7 +2009,7 @@ spec:
                   value: "{{steps.route.outputs.parameters.phase_check}}"
           - name: sandbox
             when: "'{{steps.route.outputs.parameters.fallback}}' != '' && '{{steps.route.outputs.parameters.reoffer}}' == ''"
-            template: sandbox-check
+            template: sandbox-place
             arguments:
               parameters:
                 - name: name
@@ -2998,7 +3004,7 @@ spec:
     # whose repo is at its share would stand at the front of route's queue
     # and hold back every other repo. Taken first, the share only ever holds
     # back its own repo. It is held for the offer only: a check that fell
-    # back runs in the Sandbox Lane under the sandbox lock alone (#1228).
+    # back runs in the Sandbox Lane under that lane's own locks (#1228).
     # The outputs routed-check reads are passed on, with the router's
     # defaults.
     - name: routed-offer
@@ -3130,3 +3136,121 @@ spec:
                   value: "{{inputs.parameters.shard}}"
                 - name: shards
                   value: "{{inputs.parameters.shards}}"
+
+    # The way into the Sandbox Lane, for a check that starts there (vm-checks)
+    # and for a Pull Lane fallback (routed-check): sandbox-check, under the
+    # repo's share of the lane where the Overlay set one (sandbox-share,
+    # limits.yaml, "Shares"). With none set it takes no share, so the check
+    # waits for ci-limits/sandbox alone. It and sandbox-shared are last here because
+    # the lane components patch the templates above by their place in the list.
+    - name: sandbox-place
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: image
+          - name: services
+          - name: group
+          - name: shard
+          - name: shards
+          - name: fallback
+            value: ""
+      steps:
+        - - name: check
+            when: "'{{workflow.parameters.sandbox-share}}' == ''"
+            template: sandbox-check
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: fallback
+                  value: "{{inputs.parameters.fallback}}"
+          - name: shared
+            when: "'{{workflow.parameters.sandbox-share}}' != ''"
+            template: sandbox-shared
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: fallback
+                  value: "{{inputs.parameters.fallback}}"
+
+    # A sandbox-check under its repo's share of the Sandbox Lane: at most
+    # sandbox.<share> of the repo's checks hold a place or wait for one in the
+    # lane's queue, across all its runs, so one repo's long checks can't hold
+    # every place (#50). It is taken here, around sandbox-check (which takes
+    # sandbox itself), and not beside sandbox there: Argo hands a lock only to
+    # the front of its queue, so with both on one template a check whose repo
+    # is at its share would stand at the front of sandbox's queue and hold back
+    # every other repo. Only sandbox-place calls it, so a check takes its share once:
+    # a second take inside the first could wait forever.
+    - name: sandbox-shared
+      synchronization:
+        semaphores:
+          - configMapKeyRef:
+              name: ci-limits
+              key: "sandbox.{{workflow.parameters.sandbox-share}}"
+      inputs:
+        parameters:
+          - name: name
+          - name: file
+          - name: fetch
+          - name: image
+          - name: services
+          - name: group
+          - name: shard
+          - name: shards
+          - name: fallback
+            value: ""
+      steps:
+        - - name: check
+            template: sandbox-check
+            arguments:
+              parameters:
+                - name: name
+                  value: "{{inputs.parameters.name}}"
+                - name: file
+                  value: "{{inputs.parameters.file}}"
+                - name: fetch
+                  value: "{{inputs.parameters.fetch}}"
+                - name: image
+                  value: "{{inputs.parameters.image}}"
+                - name: services
+                  value: "{{inputs.parameters.services}}"
+                - name: group
+                  value: "{{inputs.parameters.group}}"
+                - name: shard
+                  value: "{{inputs.parameters.shard}}"
+                - name: shards
+                  value: "{{inputs.parameters.shards}}"
+                - name: fallback
+                  value: "{{inputs.parameters.fallback}}"

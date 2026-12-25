@@ -16,6 +16,12 @@
 # in the last STALE_PR_DAYS days. Its wait counts from the first read that
 # saw it, kept in HEADS between reads (a restart starts the count again).
 #
+# With a direct route, each head whose newest argo-ci/all is final and the
+# direct route's also says so in dispatch.json ("finished": the Status's id,
+# state, time and description, and the Checks that failed), from the
+# Statuses read above: no request of its own. The healer tells the pull
+# request (heal/heal.sh, docs/self-heal.md).
+#
 # Settings (environment):
 #   PORT, INTERVAL
 #   STALE_PR_DAYS        the poller's quiet-PR cut (overlay stale-pr-days)
@@ -31,6 +37,21 @@ HEADS=${HEADS:-/tmp/pr-heads.json}
 . /ci-scripts/github.sh
 
 esc() { sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+# finished_of: the newest argo-ci/all of a commit, if it is final and the
+# direct route's, with each Check whose newest Status is failure or error;
+# else null. Reads ci_statuses' list on stdin. argo-ci/fast is a sum, like
+# argo-ci/all, not a Check.
+finished_of() {
+  jq -c --arg d "$DIRECT_ROUTE_LOGIN" '
+    [.[] | objects] | group_by(.context) | map(max_by(.id))
+    | (map(select(.context == "argo-ci/all")) | .[0]) as $a
+    | if $a != null and $a.creator.login == $d and ($a.state | IN("success", "failure", "error"))
+      then {id: $a.id, state: $a.state, at: $a.created_at, description: $a.description,
+        failed: [.[] | select((.state | IN("failure", "error")) and (.context | IN("argo-ci/all", "argo-ci/fast") | not))
+          | {context, state, description, target_url}]}
+      else null end'
+}
 
 # One read, printed in Prometheus' text format. Fails (non-zero) if the
 # Watched Repos can't be found, so a half-read never replaces a good one. A
@@ -74,16 +95,18 @@ scrape() {
       # The combined status has no poster, so its list is read only when an
       # argo-ci/ context is there at all. A failed read of that list counts
       # as checked: this alert must not page on its own blind spot.
-      checked=true
+      checked=true finished=null
       if [ "$(printf '%s' "$row" | jq -r .polled)" = true ]; then
         if ! printf '%s' "$st" | jq -e '[.statuses[]? | select(.context | startswith("argo-ci/")) | select(.context != "argo-ci/canary")] | length > 0' >/dev/null; then
           checked=false
         elif [ -n "$who" ]; then
           mine=$(ci_statuses "$repo" "$sha" "$who") || mine='[1]'
           [ "$(printf '%s' "$mine" | jq length)" -gt 0 ] || checked=false
+          [ -z "$DIRECT_ROUTE_LOGIN" ] || finished=$(printf '%s' "$mine" | finished_of) || finished=null
         fi
       fi
-      printf '%s' "$row" | jq -c --arg r "$repo" --arg s "$state" --argjson c "$checked" '. + {repo: $r, state: $s, checked: $c}' >>"$rows"
+      printf '%s\n%s\n' "$row" "${finished:-null}" | jq -sc --arg r "$repo" --arg s "$state" --argjson c "$checked" '
+        .[0] + {repo: $r, state: $s, checked: $c} + (if .[1] == null then {} else {finished: .[1]} end)' >>"$rows"
     done
     printf '%s %s\n' "$repo" "$ok" >>"$oks"
   done
@@ -99,7 +122,8 @@ scrape() {
   jq -c -s --argjson now "$now" --argjson heads "$heads" '{updated: $now, heads: map(
       ($heads["\(.repo)#\(.n)"].at) as $at
       | {repo, pr: .n, sha, draft, polled, state, checked, first_seen: $at,
-         unchecked_seconds: (if .checked then 0 else $now - $at end)})}' "$rows" >"$WWW/dispatch.next" || return 1
+         unchecked_seconds: (if .checked then 0 else $now - $at end)}
+        + (if .finished then {finished} else {} end))}' "$rows" >"$WWW/dispatch.next" || return 1
   jq -rn --argjson now "$now" --slurpfile rows "$rows" --rawfile oks "$oks" --argjson heads "$heads" '
     def esc: tostring | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"");
     def m(n; h): "# HELP \(n) \(h)", "# TYPE \(n) gauge";

@@ -5,4 +5,5 @@ argo_ci_heal_escalated
 argo_ci_heal_actions_total
 argo_ci_heal_last_pass_timestamp_seconds
 argo_ci_heal_last_pass_ok
+argo_ci_failed_check_log_missing
 argo_ci_reconciler_alert_wakes_total

@@ -80,6 +80,23 @@ class JanitorAgeTests(unittest.TestCase):
         self.assertEqual(ages([run('vm', '2026-10-16T06:00:00Z', nodes=nodes, holds=True)]),
                          {'vm': '2026-10-16T06:10:00Z'})
 
+    def test_a_sandbox_share_alone_does_not_age_a_run_that_waits_for_its_place(self):
+        # #50: a check takes its repo's share of the Sandbox Lane, then waits
+        # for its place, for hours if other repos hold them all.
+        nodes = {'n1': {'phase': 'Running', 'startedAt': '2026-10-16T06:10:00Z'},
+                 'n2': {'phase': 'Pending', 'startedAt': '2026-10-16T06:11:00Z',
+                        'message': 'Waiting for argo-ci/ConfigMap/ci-limits/sandbox lock. Lock status: 0/3'}}
+
+        def aged(*keys):
+            r = run('vm', '2026-10-16T06:00:00Z', nodes=nodes)
+            r['status']['synchronization'] = {'semaphore': {'holding': [
+                {'semaphore': f'argo-ci/ConfigMap/ci-limits/{k}', 'holders': ['argo-ci/vm/n1']} for k in keys]}}
+            return ages([r])['vm'], wedge_waiting([r], 1792141200)
+
+        self.assertEqual(aged('sandbox.octo-org.octo-repo'), (None, 1))
+        # With a place too, another of its checks is running, and is aged.
+        self.assertEqual(aged('sandbox.octo-org.octo-repo', 'sandbox'), ('2026-10-16T06:10:00Z', 0))
+
     def test_only_a_run_still_pending_counts_as_queued(self):
         # Rule 1 deletes a stopped run only while it is queued as a whole; a
         # vm run waiting between checks is Running, and deleting it would

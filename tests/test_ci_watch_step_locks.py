@@ -65,6 +65,21 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(m['argo_ci_idle_runs'], '0')
         self.assertEqual(m['argo_ci_longest_held_seconds'], '0')
 
+    def test_a_run_with_only_a_sandbox_share_is_waiting_for_its_place(self):
+        # #50: a check takes its repo's share of the Sandbox Lane first, then
+        # waits for its place with no pod: not a held slot, and not idle.
+        nodes = {'share': {'phase': 'Running', 'startedAt': '2026-10-16T06:00:00Z', 'children': ['b']},
+                 'b': {'phase': 'Pending', 'startedAt': '2026-10-16T06:30:00Z',
+                       'message': 'Waiting for argo-ci/ConfigMap/ci-limits/sandbox lock. Lock status: 0/3'}}
+        r = vm_run('ci-x-vm', nodes, ['argo-ci/ci-x-vm/share'])
+        r['status']['synchronization']['semaphore']['holding'][0]['semaphore'] = \
+            'argo-ci/ConfigMap/ci-limits/sandbox.octo-org.octo-repo'
+        m = scrape([r])
+        self.assertEqual(m['argo_ci_vm_runs{phase="Pending"}'], '1')
+        self.assertEqual(m['argo_ci_oldest_vm_pending_seconds'], '9000')
+        self.assertEqual(m['argo_ci_idle_runs'], '0')
+        self.assertEqual(m['argo_ci_longest_held_seconds'], '0')
+
     def test_check_holds_the_vm_from_its_first_step(self):
         # The check began waiting at 08:00, got the VM at 08:40; a sibling
         # waits for this run's own mutex meanwhile.
