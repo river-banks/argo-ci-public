@@ -1382,11 +1382,14 @@ look_repo() {
     #     start failed);
     #   - or the pull host owns it, argo-ci/all is still pending,
     #     and the claim is stale (route_gate: no refresh for 15
-    #     minutes, or held 30 minutes with no Check result for
-    #     15), or stalled (only claim refreshes for 90 minutes,
+    #     minutes, or held 30 minutes with no Check result, nor a
+    #     refresh that says "running <n>", for 15), or stalled
+    #     (only refreshes without it for 90 minutes,
     #     pull-host-1-runner #173). Then it posts "cluster: took over
     #     from <name> <time>", which the pull host's fencing
-    #     obeys, and runs every Check again;
+    #     obeys, and runs every Check but those the pull host
+    #     already passed on the commit (route_kept, which repo-ci's
+    #     clone asks; #48);
     #   - or the pull host owns it and a Check is "<name>: needs the
     #     cluster": it runs only those Checks (route_subset, the
     #     run's only), posts nothing on argo-ci/all, and the pull

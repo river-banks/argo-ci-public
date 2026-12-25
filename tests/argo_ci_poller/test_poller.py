@@ -1780,6 +1780,18 @@ class Pullhost1RouteTests(unittest.TestCase):
         self.assertRegex(got[0][2], r'^cluster: took over from pull-host-1 \d\d:\d\d:\d\dZ$')
         self.assertIn('claim is stale', log)
 
+    def test_a_long_check_pullhost1_says_is_running_is_left_to_it(self):
+        # #48: claimed 31 minutes ago, no result for 16, the renewals say a run is going.
+        for tail, taken in ((', running 1', False), ('', True)):
+            with self.subTest(tail=tail):
+                repo, head = self.route()
+                self.pullhost1(head, 'argo-ci/all', 'pending', 'pull-host-1: claimed 09:41:07Z', minutes=31)
+                self.pullhost1(head, 'argo-ci/check', 'success', 'pull-host-1: passed in 9m', minutes=16)
+                self.pullhost1(head, 'argo-ci/all', 'pending', f'pull-host-1: claimed 10:10:07Z{tail}', minutes=2)
+                started, log = poll()
+                self.assertEqual((repo, 'pull/7') in self.refs(started), taken, log)
+                self.assertEqual(any('took over' in d for _, _, d in self.posted_on(head)), taken, log)
+
     def test_a_claim_15_minutes_old_is_taken_over(self):
         repo, head = self.route()
         self.pullhost1(head, 'argo-ci/all', 'pending', 'pull-host-1: claimed 09:41:07Z', minutes=16)
@@ -3527,6 +3539,176 @@ class RerunTests(unittest.TestCase):
         PULLHOST1.update(pull_only='acme/platform')
         log = self.rerun('argo-ci')
         self.assertEqual([w['metadata']['name'] for _, w in kube.created], [run_name(repo, head)], log)
+
+    # #46, 24 Dec 2026: the cluster took a PR's head over at 14:17,
+    # ci-janitor stopped its vm run for an Urgent run at 14:50, and nothing
+    # ran it again: every re-run on its own was left to the pull host, which
+    # the takeover fences off the commit.
+    MADE_WAY = ('Stopped before it finished (newer commit, or cleared as hung)', {'argo-ci/preempted': '1'})
+    BROKE = ('CI broke at clone: pod deleted', {})
+    HUNG = ('Did not finish. Stopped: hung: its VM check made no progress for 20 minutes',
+            {'argo-ci/vm-stalled': '1', 'argo-ci/janitor-stopped': '1'})
+    TOOK = 'cluster: took over from pull-host-1 14:17:10Z'
+
+    def ended(self, repo, head, why, login=fakes.APP_SLUG + '[bot]', minutes_ago=5):
+        """The commit's run and its vm run have finished, the vm run with
+        WHY's annotations, and LOGIN closed argo-ci/all as WHY's error."""
+        desc, annotations = why
+        name = run_name(repo, head)
+        for n, a in [(name, {}), (name + '-vm', annotations)]:
+            kube.workflows['argo-ci', n] = {'metadata': {
+                'name': n, 'resourceVersion': '1', 'uid': 'uid-' + n, 'annotations': a,
+                'creationTimestamp': days_ago(1),
+                'labels': {'app.kubernetes.io/part-of': 'argo-ci', 'workflows.argoproj.io/completed': 'true'}}}
+        self.post(repo, head, 'error', desc, login, minutes_ago)
+
+    def post(self, repo, head, state, desc, login, minutes_ago):
+        gh.status(repo, head, 'argo-ci/all', state, desc, login)
+        gh.repos[repo].statuses[head][-1]['created_at'] = time.strftime(
+            '%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - minutes_ago * 60))
+
+    def taken(self, why, repo='owner/app', ref='pr'):
+        """A direct-route commit the cluster took over 76 minutes ago, whose
+        run then ended as WHY says. No comment on its PR."""
+        PULLHOST1.update(login=PULLHOST1_LOGIN, repos=repo)
+        head = sha(repo, ref)
+        gh.repos[repo].pulls[0]['updated_at'] = days_ago(1)
+        self.post(repo, head, 'pending', 'pull-host-1: claimed 13:40:00Z', PULLHOST1_LOGIN, 110)
+        self.post(repo, head, 'pending', self.TOOK, fakes.APP_SLUG + '[bot]', 76)
+        self.ended(repo, head, why)
+        return head
+
+    def reran(self):
+        """(run names made, argo-ci/all descriptions posted) by one sweep."""
+        kube.created.clear()
+        gh.posted.clear()
+        self.log = self.rerun('argo-ci')
+        return ([w['metadata']['name'] for _, w in kube.created],
+                [b['description'] for r, x, b in gh.posted if b['context'] == 'argo-ci/all'])
+
+    def test_a_taken_over_run_that_made_way_is_rerun_once_per_stop(self):
+        world('app')
+        repo = 'owner/app'
+        head = self.taken(self.MADE_WAY)
+        name = run_name(repo, head)
+        self.assertEqual(self.reran(), ([name], ['Re-run: it made way for a priority run']), self.log)
+        self.assertIn(('argo-ci', name + '-vm'), kube.deleted)
+        self.assertEqual(gh.pr_comments, [], 'nobody asked')
+        # The re-run is going: the next sweep leaves it.
+        self.assertEqual(self.reran(), ([], []), self.log)
+        # Stopped for an Urgent run again: once more.
+        self.ended(repo, head, self.MADE_WAY, minutes_ago=0)
+        self.assertEqual(self.reran()[0], [name], self.log)
+
+    def test_a_taken_over_run_that_broke_or_hung_is_rerun_once_per_commit(self):
+        for why, said in [(self.BROKE, 'Re-run (automatic) once. CI broke at clone: pod deleted'),
+                          (self.HUNG, 'Re-run (automatic) once: CI cleared a hung run')]:
+            with self.subTest(said=said):
+                world('app')
+                repo = 'owner/app'
+                head = self.taken(why)
+                self.assertEqual(self.reran(), ([run_name(repo, head)], [said]), self.log)
+                for again in (self.BROKE, self.HUNG):
+                    self.ended(repo, head, again, minutes_ago=0)
+                    self.assertEqual(self.reran(), ([], []), self.log)
+
+    def test_a_taken_over_commit_stays_the_clusters_through_its_rerun(self):
+        # The re-run's own Status is no claim: the takeover before it still
+        # fences the pull host off, a claim it posts now included, and the
+        # run's label keeps github-poller reading the head for late posts.
+        for why in (self.MADE_WAY, self.BROKE, self.HUNG):
+            with self.subTest(why=why[0]):
+                world('app')
+                repo = 'owner/app'
+                head = self.taken(why)
+                self.assertEqual(self.reran()[0], [run_name(repo, head)], self.log)
+                self.assertEqual(kube.created[0][1]['metadata']['labels'].get('argo-ci/takeover'), '1')
+                self.post(repo, head, 'pending', 'pull-host-1: claimed 15:33:00Z', PULLHOST1_LOGIN, 0)
+                box.path('/tmp/st.json').write_text(json.dumps(gh.repos[repo].statuses[head]))
+                owner = box.run('. /ci-scripts/github.sh; route_owner </tmp/st.json')
+                self.assertEqual(owner.stdout.strip(), 'cluster', owner.stderr)
+
+    def test_a_taken_over_rerun_whose_sweep_died_before_making_its_run_is_resumed(self):
+        # Review of #47: the runs are deleted and "Re-run ..." is posted, and
+        # the sweep dies before it makes the run. github-poller does not read
+        # a head it cached as final, so the next sweep starts it.
+        repo = 'owner/app'
+        for pull_only in ('', repo):
+            for said in ('Re-run: it made way for a priority run', 'Re-run (automatic) once: CI cleared a hung run'):
+                with self.subTest(said=said, pull_only=pull_only):
+                    world('app')
+                    head = self.taken(self.MADE_WAY)
+                    PULLHOST1.update(pull_only=pull_only)
+                    kube.workflows.clear()
+                    self.post(repo, head, 'pending', said, fakes.APP_SLUG + '[bot]', 2)
+                    want = ([], []) if pull_only else ([run_name(repo, head)], [said])
+                    self.assertEqual(self.reran(), want, self.log)
+                    if not pull_only:
+                        self.assertEqual(kube.created[0][1]['metadata']['labels'].get('argo-ci/takeover'), '1')
+                        self.assertEqual(self.reran(), ([], []), self.log)   # it is going now
+
+    def test_a_taken_over_branch_head_is_rerun_too(self):
+        world('app')
+        repo = 'owner/app'
+        head = self.taken(self.MADE_WAY, ref='main')
+        self.assertEqual(self.reran()[0], [run_name(repo, head)], self.log)
+
+    def test_a_commit_the_cluster_took_over_on_a_pull_only_repo_is_not_rerun(self):
+        for why in (self.MADE_WAY, self.BROKE, self.HUNG):
+            with self.subTest(why=why[0]):
+                world('app')
+                self.taken(why)
+                PULLHOST1.update(pull_only='Owner/App')
+                self.assertEqual(self.reran(), ([], []), self.log)
+
+    def test_a_commit_the_pull_host_ran_is_the_pull_hosts_to_retry(self):
+        repo = 'owner/app'
+        for case in ('its own error', "the cluster's run of only some Checks", 'a late error over a takeover'):
+            for why in (self.MADE_WAY, self.BROKE, self.HUNG):
+                with self.subTest(case=case, why=why[0]):
+                    world('app')
+                    if case.startswith('a late'):
+                        head = self.taken(why)
+                        self.post(repo, head, 'error', why[0], PULLHOST1_LOGIN, 1)
+                    else:
+                        PULLHOST1.update(login=PULLHOST1_LOGIN, repos=repo)
+                        head = sha(repo, 'pr')
+                        gh.repos[repo].pulls[0]['updated_at'] = days_ago(1)
+                        self.post(repo, head, 'pending', 'pull-host-1: claimed 13:40:00Z', PULLHOST1_LOGIN, 110)
+                        self.ended(repo, head, why, PULLHOST1_LOGIN if case == 'its own error' else fakes.APP_SLUG + '[bot]')
+                    self.assertEqual(self.reran(), ([], []), self.log)
+
+    def test_a_taken_over_commits_rerun_keeps_to_the_start_bound(self):
+        repo = 'owner/app'
+        for why in (self.MADE_WAY, self.BROKE, self.HUNG):
+            with self.subTest(why=why[0]):
+                world('app')
+                head = self.taken(why)
+                start_bound(2, repo, made=['old-1', 'old-2'])
+                self.assertEqual(self.reran(), ([], []), self.log)
+                self.assertIn('run-starts-per-hour', self.log)
+                # A PR with ci-priority is not held.
+                gh.repos[repo].pulls[0]['labels'] = ['ci-priority']
+                self.assertEqual(self.reran()[0], [run_name(repo, head)], self.log)
+
+    def test_a_comment_on_a_taken_over_commit_gets_the_rerun_and_its_answer(self):
+        # In its 5 minutes' wait it holds the re-run on its own, which would
+        # otherwise swallow it unanswered; then it is answered as before.
+        world('app')
+        repo = 'owner/app'
+        head = self.taken(self.MADE_WAY)
+        r = gh.repos[repo]
+        r.pulls[0]['updated_at'] = fakes.now()
+        r.comments[7] = [{'id': 777, 'body': '/argo-ci rerun', 'user': {'login': 'member'},
+                          'author_association': 'MEMBER', 'created_at': fakes.now()}]
+        self.assertEqual(self.reran(), ([], []), self.log)
+        for s in r.statuses[head]:
+            s['created_at'] = days_ago(1)
+        r.comments[7][0]['created_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 600))
+        made, said = self.reran()
+        self.assertEqual(made, [run_name(repo, head)], self.log)
+        self.assertTrue(said[0].endswith(', rerun comment 777'), said)
+        self.assertEqual(len(gh.pr_comments), 1, self.log)
 
 
 def vm_start(run, uid='uid-new', namespace='argo-ci'):

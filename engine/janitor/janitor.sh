@@ -733,7 +733,10 @@ WAITING_SINCE='def waiting_since: if any((.status.synchronization.semaphore.hold
 
 # 4. Urgent makes room (argo-ci only): a run in the Urgent Tier
 # (priority TIER_URGENT or above) waits for a lock (a repo-ci slot
-# or a VM) that a Normal run holds. Argo never takes a lock back, so
+# or a VM, no other) that a Normal run holds. A Sandbox Lane or route place
+# is one check's: it frees when that check ends and the Urgent run is first
+# in line for it, so stopping the holder's whole run gains minutes and
+# throws away every check it has left (#44). Argo never takes a lock back, so
 # stop the holder: the lowest priority, and of those the latest
 # started (least work lost). A CI Main run (TIER_CI_MAIN) or an
 # Urgent one is never stopped; no other Tier makes room (ADR 0014),
@@ -804,6 +807,7 @@ fi
         | [$runs[] | select((.spec.priority // 0) >= $u)
             | [.status.message, (.status.nodes // {})[].message][] | strings
             | capture("Waiting for (?<lock>\\S+) lock") | .lock] | unique | .[] as $lock
+        | select($lock | test("/ci-limits/(repo-ci|vm)$"))
         | select(all($all[]; ((.metadata.annotations // {})["argo-ci/preempted"] // "") == ""
             or all(.status.synchronization.semaphore.holding[]?; .semaphore != $lock)))
         | [$runs[] | select((.spec.priority // 0) < $m

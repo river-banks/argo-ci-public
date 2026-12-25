@@ -19,7 +19,9 @@ The commit's Statuses on GitHub are the only record.
 - **A claim** is an `argo-ci/all` Status whose description starts
   `<name>: claimed <time>` or `<name>: took over from <name> <time>`. The
   pull host claims with the first and refreshes it every 5 minutes while
-  its jobs run. The cluster claims as `cluster: claimed <time>` when it
+  its jobs run. A refresh made while any of the commit's own runs is
+  running there says how many: `<name>: claimed <time>, running <n>`
+  (ci-pull-agent #146; an older agent never says it). The cluster claims as `cluster: claimed <time>` when it
   starts a commit it waited for, and takes over as
   `cluster: took over from <name> <time>`. The name is everything before
   the first `: `.
@@ -42,13 +44,13 @@ For each head commit it would start:
 | No Status from either | Waits `direct-route-grace-seconds` (120 by default) from its own first sighting, kept in ConfigMap `ci-first-seen`. Never from the commit's date, which a rebase keeps old. Then posts `cluster: claimed <time>` (in place of `Queued`), reads the Statuses back, and starts the run only if its claim has the lowest id. |
 | Only the cluster's own `Queued` or `cluster: claimed` | Starts it, as before (a start that failed). |
 | A pull host claim, `argo-ci/all` final | Nothing: the pull host finished it. |
-| A pull host claim refreshed in the last 15 minutes, and either first made under 30 minutes ago or with a Check result in the last 15 minutes | Nothing. |
+| A pull host claim refreshed in the last 15 minutes, and either first made under 30 minutes ago or with a Check result, or a refresh that says `running <n>`, in the last 15 minutes | Nothing. |
 | A lost race: the cluster's claim and an older pull host claim | Nothing: the pull host owns it, and the stale takeover still applies. |
-| A pull host claim not refreshed for 15 minutes | Posts `cluster: took over from <name> <time>` and runs every Check. |
-| A pull host claim refreshed, but nothing else on the commit for 90 minutes (its newest posts are all the pull host's `<name>: claimed` refreshes, the oldest of them 90 minutes old) | The same takeover (`route_gate`'s `stalled`, pull-host-1-runner #173). The next row already covers every such commit; `stalled` is checked first only so the takeover says why. |
-| A pull host claim first made 30 minutes ago (since the commit's last final `argo-ci/all` or takeover) and no Check result (a final state; a pending post does not count) on the commit for 15 minutes, however recent the refresh | The same takeover. A refresh only says the pull host is alive, not that the commit's jobs run: on 4 Dec 2026 pull-host-1 refreshed claims on Checks queued on a stalled lane for hours, and nothing took them over. The cluster's own results on Checks handed to it count, so a long run of only those Checks is not taken over whole. |
+| A pull host claim not refreshed for 15 minutes | Posts `cluster: took over from <name> <time>` and runs every Check the pull host has not already passed on the commit. See "What a takeover keeps". |
+| A pull host claim refreshed, but nothing else on the commit for 90 minutes (its newest posts are all the pull host's `<name>: claimed` refreshes without `running <n>`, the oldest of them 90 minutes old) | The same takeover (`route_gate`'s `stalled`, pull-host-1-runner #173). The next row already covers every such commit; `stalled` is checked first only so the takeover says why. |
+| A pull host claim first made 30 minutes ago (since the commit's last final `argo-ci/all` or takeover) and, for 15 minutes, no Check result (a final state; a pending post does not count) on the commit and no refresh that says `running <n>`, however recent the last refresh | The same takeover. A refresh without `running <n>` only says the pull host is alive, not that the commit's jobs run: on 4 Dec 2026 pull-host-1 refreshed claims on Checks queued on a stalled lane for hours, and nothing took them over. The cluster's own results on Checks handed to it count, so a long run of only those Checks is not taken over whole. One with it counts too: on 24 Dec 2026 a 32 minute Check was stopped and started again (#48). |
 | A Check whose newest Status says `<name>: needs the cluster` (claim not stale or stalled) | Runs only those Checks, and posts nothing on `argo-ci/all`. See "Checks only the cluster runs". |
-| The cluster's own takeover | Treats it as its own run (the lost-run reconcile may queue it again). |
+| The cluster's own takeover | Treats it as its own run (the lost-run reconcile may queue it again, and `ci-rerun` may re-run it: "After a takeover the cluster retries"). |
 
 Before it claims or starts a pull request's head, it reads the pull
 request again. If the pull request has moved on to a newer head since the
@@ -67,6 +69,54 @@ whoever runs it.
 
 If `ci-first-seen` can't be read, no commit passes the grace that poll. That
 only delays the fallback; guessing could run a commit twice.
+
+## What a takeover keeps
+
+A takeover comes when the pull host is slow or gone, which is when running
+everything twice costs most (#48). So the run it starts keeps what the pull
+host already passed. repo-ci's clone step asks `route_kept`
+(`scripts.yaml`) and doesn't run a Check whose newest Status is the pull
+host's own success on this commit. It posts the result again as the
+cluster's own, `Kept from the pull host: <its words>`, with the run's link,
+so `argo-ci/all` sums the kept and the run Checks alike and "What ci-report
+does" below covers it. A kept Check needs no lane, so it stands while its
+lane is off.
+
+These run all the same:
+
+- A Check that failed, was stopped, is pending or has no result.
+- One the pull host posted a success for that is no pass: a `report-only:`
+  failure, or `nothing changed under ...`.
+- One with a reuse key from the pull host (`argo-ci-key/<name>`, for a Check
+  with `reuse: tree`) that isn't the one the cluster's script, image and
+  paths give for the commit's own files, or is newer than the result. For a
+  Check the pull host posts no key for there is nothing to compare, and its
+  pass is kept.
+- One that passed before the pull host's newest rerun claim
+  (`<name>: claimed <time>, rerun <id>`).
+- One that publishes images or releases: the pull host does neither.
+- One the cluster itself passed for the pull host ("Checks only the cluster
+  runs"): only the pull host's own passes are kept.
+
+Only the takeover's own run keeps anything. A `/argo-ci rerun`, a re-run
+`ci-rerun` makes by itself and a run queued again because it was lost run
+every Check. If the Statuses can't be read, every Check runs too.
+
+## After a takeover the cluster retries
+
+The takeover fences the pull host off the commit, so the pull host does not
+retry it. When the commit's `argo-ci/all` is then the cluster's own `error`,
+`ci-rerun` re-runs it by itself as on any cluster repo (#46): once per
+commit when CI broke or cleared a hung run, once per stop when the run made
+way for an Urgent run, all within `run-starts-per-hour` unless the PR has
+`ci-priority`. The `Re-run ...` Status it posts is not a claim, so the
+takeover stays the newest one and the commit stays the cluster's; the new
+run carries `argo-ci/takeover: "1"` too. A sweep that died between that
+Status and making the run is resumed by the next one. A `/argo-ci rerun` comment on the
+commit goes first.
+
+A run the pull host did itself is the pull host's to retry, and on a
+pull-only repo (below) the cluster never re-runs a commit by itself.
 
 ## Checks only the cluster runs
 
@@ -131,7 +181,7 @@ with. Each should also be in `direct-route-repos`. For them,
 | The commit has | The cluster |
 |---|---|
 | No Status from either | Never claims it, however long it waits: no grace, no `cluster: claimed`. It logs `<run> is left for the pull host to claim` and leaves the head for the pull host to claim whenever it has a slot. |
-| A pull host claim that is stale (no refresh for 15 minutes, or held 30 minutes with no Check result for 15) or stalled (only refreshed for 90 minutes) | No takeover. It logs `not taking over <run> from <name> (<why>)`. |
+| A pull host claim that is stale (no refresh for 15 minutes, or held 30 minutes with no Check result and no `running <n>` for 15) or stalled (only refreshed, without `running <n>`, for 90 minutes) | No takeover. It logs `not taking over <run> from <name> (<why>)`. |
 
 Every other row, and every repo not on the list, is unchanged. A Check the pull host marks `<name>: needs the cluster` still runs on the cluster alone ("Checks only the cluster runs"): that run takes nothing over and posts no `argo-ci/all`, so the pull host still sums the commit up. Once finished, that run is deleted only when the pull host hands Checks over again. On a stale or stalled claim it is kept, since no takeover run would replace it, so its logs and the page its Check Statuses link to stay. The poller logs `<run>: <name>'s claim is <stale|stalled>; its run of only some Checks is kept: <repo> is pull-only`. A head the
 cluster already claimed before its repo joined the list stays the

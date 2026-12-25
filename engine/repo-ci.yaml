@@ -359,6 +359,10 @@ spec:
             value: "{{workflow.parameters.sha}}"
           - name: REF
             value: "{{workflow.parameters.ref}}"
+          # The login the direct route's pull host posts as (the Overlay's
+          # direct-route-login), whose passes a takeover run keeps. Empty: off.
+          - name: DIRECT_ROUTE_LOGIN
+            value: "$(DIRECT_ROUTE_LOGIN)"
           # Only these Checks (repo-ci's only); empty: all the commit needs.
           - name: ONLY
             value: "{{workflow.parameters.only}}"
@@ -710,6 +714,21 @@ spec:
             rec skipped check="_type-$t" ring=type reason_code=no_check_of_type reason_text="no Check of type $t"
           done
           echo '[]' >/tmp/checks.json
+          # When the cluster has just taken this commit over from the direct
+          # route's pull host, the Checks the pull host already passed on it
+          # (route_kept, scripts.yaml; docs/direct-route.md). A read that
+          # fails keeps none: every Check runs.
+          echo '[]' >/tmp/kept.json
+          if [ -n "${DIRECT_ROUTE_LOGIN:-}" ] && [ -z "$ONLY" ]; then
+            if kme=$(ci_login) && [ -n "$kme" ] \
+              && kst=$(ci_statuses "$REPO" "$SHA" "$kme $DIRECT_ROUTE_LOGIN" argo-ci) \
+              && printf '%s' "$kst" | route_kept "$DIRECT_ROUTE_LOGIN" "$TARGET_URL" >/tmp/kept.next \
+              && [ -s /tmp/kept.next ]; then
+              mv /tmp/kept.next /tmp/kept.json
+            else
+              echo "couldn't read what the pull host passed: running every check" >&2
+            fi
+          fi
           found='' lane_off=''
           # A branch head reuses the passes of the PR whose merge made it,
           # looked up once, at its first reuse Check (merged_pr).
@@ -898,6 +917,31 @@ spec:
                 reason_text="$(printf 'nothing changed under %s' "$paths" | cut -c1-256)"
               only_skipped "nothing changed under $paths"
               continue
+            fi
+            # The pull host passed it on this commit before the cluster took
+            # the commit over (kept.json, above): its result stands. It is
+            # posted again as the cluster's, on this run's link, so
+            # argo-ci/all counts it and a late post can't replace it. It
+            # runs after all if the pull host's key for it is not the one
+            # this file and image give (another script, image or paths). The
+            # pull host tests the commit itself, so its key is of $SHA's
+            # files, not the merge's. One that publishes or releases always
+            # runs: the pull host does neither. Before the lane checks: a
+            # result that is in needs no lane.
+            if [ -z "$publish$release" ]; then
+              kept=$(jq -c --arg n "$name" 'first(.[] | select(.name == $n)) // empty' /tmp/kept.json)
+              kkey=$(printf '%s' "$kept" | jq -r '.key')
+              if [ -n "$kkey" ] && [ "$kkey" != "$(reuse_key "$name" "$path" "$lane:$image" "$(paths_tree_hash /work/src "$SHA" "$paths")")" ]; then
+                echo "not kept $name: the pull host passed it with another script, image or paths"
+                kept=
+              fi
+              if [ -n "$kept" ]; then
+                why=$(printf 'Kept from the pull host: %s' "$(printf '%s' "$kept" | jq -r '.description')" | cut -c1-140)
+                set_status "$REPO" "$SHA" success "argo-ci/$name" "$why"
+                rec passed check="$name" ring="$ring" lane="$lane" reason_text="$why"
+                echo "keep $name: $why"
+                continue
+              fi
             fi
             if [ -n "$unrouted" ]; then
               echo "skip $name: fallback: none, and $unrouted is not in run-on-lanes"

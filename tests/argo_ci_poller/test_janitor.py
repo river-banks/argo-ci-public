@@ -711,6 +711,22 @@ class JanitorTests(unittest.TestCase):
         sweep()
         self.assertEqual(cluster.writes, [])
 
+    def test_an_urgent_run_waiting_for_a_turn_that_ends_with_one_check_stops_nobody(self):
+        # #44: a route place or a Sandbox Lane place is one Check's, freed when that Check ends, and Argo gives
+        # it to the Urgent run first. Stopping the holder's whole run for it
+        # threw away every Check the run had left.
+        for lock in ('route', 'route.acme.platform', 'sandbox'):
+            with self.subTest(lock=lock):
+                cluster.reset()
+                sem = f'argo-ci/ConfigMap/ci-limits/{lock}'
+                workflow('ci-fast-vm', started=8, priority=10, template='repo-ci-vm', nodes={
+                    'offer': {'phase': 'Pending', 'type': 'Steps', 'startedAt': iso(8),
+                              'message': f'Waiting for {sem} lock. Lock status: 0/7'}})
+                workflow('ci-normal-vm', started=18, priority=1, template='repo-ci-vm',
+                         holding=[(sem, 'ci-normal-vm')])
+                sweep()
+                self.assertEqual(cluster.writes, [])
+
     def test_only_urgent_makes_room(self):
         # CI Main (9) used to; ADR 0014 gives it no such right.
         waiting('ci-main', 5, priority=9)

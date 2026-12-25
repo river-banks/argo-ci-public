@@ -26,7 +26,7 @@ data:
   #                      Need $TIER_URGENT, $TIER_CI_MAIN, $TIER_NORMAL;
   #                      raise_runs also needs kube, $url and $name.
   #   Statuses           ci_statuses, set_status (needs $TARGET_URL),
-  #                      route_owner, route_putback, route_gate, route_subset,
+  #                      route_owner, route_putback, route_gate, route_kept, route_subset,
   #                      route_lost, route_repo, route_pull_only (pure: who
   #                      owns a commit under the direct route, which of its
   #                      Checks the cluster runs, and what to post again
@@ -540,10 +540,17 @@ data:
     #   - held but stuck: its first claim since the commit's last final
     #     argo-ci/all or takeover is 30 minutes old, and no Check result (a
     #     final state on a Check, never a pending one) has come for 15
-    #     minutes. The refresh alone is not trusted: on
+    #     minutes, nor a refresh that says a run is going (below). A plain
+    #     refresh is not trusted: on
     #     4 Dec 2026 pull-host-1 refreshed claims on Checks that sat queued on a
     #     stalled lane for hours, so a silent-only rule never fired. A commit
     #     that keeps posting results is never taken this way, however long.
+    # A refresh "<name>: claimed <time>, running <n>" (n of 1 or more) says
+    # that n of the commit's own runs are going on the pull host now
+    # (ci-pull-agent #146), so for held but stuck and for stalled it is
+    # progress, like a result: a Check that takes 32 minutes was stopped and
+    # started again with all the others (#48). One without it, from a commit
+    # that only waits or an agent that never says so, counts as above.
     # stalled (pull-host-1-runner #173): the commit's newest posts are all the pull
     # host's "<name>: claimed <time>" on argo-ci/all and the oldest of that
     # unbroken run is 90 minutes old. Held but stuck already covers every
@@ -565,8 +572,10 @@ data:
         def refresh: .context == "argo-ci/all" and .state == "pending"
           and ((.description // "") | split(": ") as $p | ($p | length) > 1 and $p[0] != ""
             and ($p[1:] | join(": ") | startswith("claimed")));
+        def running: refresh and ((.description // "") | split(": ") | .[1:] | join(": ")
+            | test("^claimed [^ ,]+, running [1-9][0-9]*$"));
         (map(select(.context == "argo-ci/all")) | .[0] // null) as $b
-        | (map({id, created_at, r: refresh}) + ($mine[0] | map({id, created_at, r: false}))
+        | (map({id, created_at, r: (refresh and (running | not))}) + ($mine[0] | map({id, created_at, r: false}))
             | sort_by(.id) | reverse) as $d
         | ($d | map(.r) | index(false) // length) as $k
         | ((. + $mine[0]) | group_by(.context) | map(max_by(.id))) as $newest
@@ -575,7 +584,8 @@ data:
             or ((.description // "") | contains(": took over from "))))) | map(.id) | max // 0) as $from
         | (map(select(.context == "argo-ci/all" and .state == "pending" and .id > $from))
             | map(.created_at | fromdate) | min // null) as $held
-        | ([$held // empty] + ((. + $mine[0]) | map(select(.context != "argo-ci/all" and .state != "pending" and .id > $from))
+        | ([$held // empty] + (map(select(.id > $from and running)) | map(.created_at | fromdate))
+            + ((. + $mine[0]) | map(select(.context != "argo-ci/all" and .state != "pending" and .id > $from))
             | map(.created_at | fromdate)) | max // null) as $moved
         | if $owner == "cluster" then "ours"
           elif $a == null or $a.state != "pending" then "done"
@@ -585,6 +595,40 @@ data:
           elif any($newest[]; .state == "pending"
               and ((.description // "") | endswith(": needs the cluster"))) then "subset"
           else "fresh" end'
+    }
+
+    # route_kept DIRECT_ROUTE_LOGIN LINK: the Checks a run that github-poller's
+    # takeover started need not run again, because the pull host already passed
+    # them on this commit (#48). Reads the commit's argo-ci Statuses from CI's
+    # own login and the pull host's (ci_statuses with both, prefix argo-ci, so
+    # with the argo-ci-key/ markers) on stdin; LINK is the asking run's link,
+    # whose own Statuses are left out, so a clone tried twice gets the same
+    # answer. Prints a JSON list of {name, key, description}: each Check whose
+    # newest Status is the pull host's own success, with the key it posted for
+    # it (reuse_key), or "" if it posted none. Not a success that is no real
+    # pass (a report-only failure, or paths that matched no change), nor one
+    # older than the pull host's newest rerun claim or than its key marker (it
+    # belongs to an earlier run). The list is empty unless the cluster's newest
+    # argo-ci/all is a takeover of its own accord: after a "Re-run ..." or a
+    # takeover for a rerun comment every Check runs. Calls nothing.
+    route_kept() {
+      jq -c --arg b "$1" --arg link "$2" '
+        [.[] | select(.creator.login == $b or (.target_url // "") != $link)] as $s
+        | ($s | map(select(.creator.login != $b and .context == "argo-ci/all")) | max_by(.id).description // "") as $t
+        | if ($t | startswith("cluster: took over from ") and (contains(", rerun comment ") | not)) | not then [] else
+            ([$s[] | select(.creator.login == $b and .context == "argo-ci/all"
+                and ((.description // "") | contains(", rerun "))) | .id] | max // 0) as $from
+            | ($s | map(select(.creator.login == $b and (.context | startswith("argo-ci-key/"))))
+                | group_by(.context) | map(max_by(.id) | {key: (.context | ltrimstr("argo-ci-key/")), value: .}) | from_entries) as $keys
+            | [$s | map(select((.context | startswith("argo-ci/"))
+                  and (.context | IN("argo-ci/all", "argo-ci/fast", "argo-ci/setup") | not)))
+                | group_by(.context) | map(max_by(.id)) | .[]
+                | select(.creator.login == $b and .state == "success" and .id > $from
+                    and ((.description // "") | test("^(report-only: |Report only)|nothing changed under ") | not))
+                | (.context | ltrimstr("argo-ci/")) as $n
+                | select(($keys[$n].id // 0) < .id)
+                | {name: $n, key: ($keys[$n] | if . == null then "" else .description // "no key" end),
+                    description: (.description // "")}] end'
     }
 
     # route_subset DIRECT_ROUTE_LOGIN: reads a commit's argo-ci/ Statuses from

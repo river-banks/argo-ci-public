@@ -31,10 +31,16 @@
 #     ..., rerun comment N") and runs it (29 Nov 2026: a
 #     PR's re-runs at 11:11 and 11:16 were never picked up,
 #     and nothing said so for 3 hours).
+#     The three re-runs on its own above also apply there once the cluster
+#     has taken the commit over ("cluster: took over from ...") and its own
+#     argo-ci/all is "error": the pull host is fenced off such a commit, so
+#     nobody else would run it again (#46). A commit the pull host owns
+#     stays the pull host's to retry.
 #     Not on a pull-only repo (direct-route-pull-only-repos, #1331): there
-#     the comment waits for the pull host, and the PR is told so once.
+#     the comment waits for the pull host, and the PR is told so once, and
+#     nothing is re-run on its own.
 #
-# The two re-runs on its own keep to github-poller's start bound
+# The three re-runs on its own keep to github-poller's start bound
 # (ci-limits run-starts-per-hour, #1069): while the repo has made that many
 # runs in the last hour, they wait for a later sweep with nothing posted. A
 # re-run asked in a comment is not held: a person asked for it. Nor is one
@@ -462,6 +468,18 @@ spec:
               printf ' %s ' "$DIRECT_ROUTE_REPOS" | tr 'A-Z' 'a-z' \
                 | grep -qF " $(printf '%s' "$1" | tr 'A-Z' 'a-z') "
             }
+            # taken_over STATE [PREFIX]: 0 if the cluster took commit $sha over
+            # from the pull host, still owns it (route_owner, the pull host's
+            # own rule), and its newest argo-ci/all ($all, of $st) is the
+            # cluster's own, in STATE, and starts with PREFIX. A late post from
+            # the pull host over it is github-poller's to put back first.
+            taken_over() {
+              printf '%s' "$all" | jq -e --arg b "$DIRECT_ROUTE_LOGIN" --arg s "$1" --arg p "${2:-}" \
+                '.state == $s and .creator.login != $b and ((.description // "") | startswith($p))' >/dev/null || return 1
+              printf '%s' "$st" | jq -e --arg b "$DIRECT_ROUTE_LOGIN" 'any(.[]; .context == "argo-ci/all"
+                and .creator.login != $b and ((.description // "") | startswith("cluster: took over from ")))' >/dev/null || return 1
+              [ "$(printf '%s' "$st" | route_owner)" = cluster ]
+            }
             # who_for REPO: whose statuses count for REPO: CI's own login,
             # and the pull host's on a direct-route repo.
             who_for() {
@@ -666,8 +684,10 @@ spec:
               #   - settled: nothing below can re-run it, so the loop passes
               #     over it without a fork: no Status, or no PR update after
               #     $newest and argo-ci/all passed, failed or missing (or any
-              #     state on a direct-route repo, where only a comment
-              #     re-runs). The rest go through it as before.
+              #     state but "error" and "resume", a pending "Re-run ...",
+              #     on a direct-route repo, where only a comment, or one of
+              #     those on a commit the cluster took over (#46), re-runs).
+              #     The rest go through it as before.
               # Into "judged": SETTLED ASKS NEWEST SHA REF PR H.
               rc_state= rc_oldest=
               printf '%s\n' "$heads" | jq -r 'select(. != null) | "\(.sha) \(.ref) \(.pr // "-") \(.updated // "" | if . == "" then "-" else . end) \(tojson)"' \
@@ -676,7 +696,8 @@ spec:
                     | input_filename + " " + (if length == 0 then "- empty" else
                       ((([.[] | select(.context == "argo-ci/all" and .state == "pending") | .created_at] | max)
                         // (map(.created_at) | max)) // "-") + " "
-                      + (([.[] | select(.context == "argo-ci/all")] | max_by(.id) // {}) | .state // "none") end)') \
+                      + (([.[] | select(.context == "argo-ci/all")] | max_by(.id) // {})
+                        | if .state == "pending" and ((.description // "") | startswith("Re-run")) then "resume" else .state // "none" end) end)') \
                 >"$prefetch/st.txt" 2>/dev/null || : >"$prefetch/st.txt"
               rc_since=$(awk -v st="$prefetch/st.txt" -v judged="$prefetch/judged" -v route="$(route_repo "$repo" && echo 1)" '
                     BEGIN { while ((getline l < st) > 0) { split(l, f, " "); nw[f[1]] = f[2]; state[f[1]] = f[3] } }
@@ -684,7 +705,7 @@ spec:
                       if ($1 in nw) {
                         n = nw[$1]
                         asks = ($3 != "-" && n != "-" && $4 > n)
-                        settled = (state[$1] == "empty" || (!asks && (route == "1" || state[$1] == "success" \
+                        settled = (state[$1] == "empty" || (!asks && ((route == "1" && state[$1] != "error" && state[$1] != "resume") || state[$1] == "success" \
                           || state[$1] == "failure" || state[$1] == "none")))
                       }
                       if (asks && (m == "" || n < m)) m = n
@@ -728,37 +749,50 @@ spec:
                 # cluster answers only one the host left alone for
                 # RERUN_TAKEOVER seconds, once the commit's run has ended (a
                 # live run gets its re-run from whoever runs it; a claim the
-                # host stopped renewing is github-poller's takeover). Nothing
-                # else here applies to these repos: CI broke, pre-empted and
-                # hung are the pull host's to retry.
+                # host stopped renewing is github-poller's takeover).
+                # With no comment, a run the pull host did is the pull host's
+                # to retry. One the cluster took over is not: the takeover
+                # fences the pull host off, so CI broke, made way and hung
+                # apply below (taken_over, #46), on a branch's head too. The
+                # "Re-run ..." Status they post is no claim (route_owner), so
+                # the takeover stays the newest one and the commit the
+                # cluster's; the label argo-ci/takeover keeps its head read
+                # for late pull host posts (github-poller).
                 takeover=
                 if route_repo "$repo"; then
-                  [ -n "$pr" ] || continue
-                  if printf '%s' "$all" | jq -e --argjson now "$(date +%s)" \
+                  # A sweep that died after its "Re-run ..." Status, before it
+                  # made the run: the resume below starts it. Nobody else may:
+                  # github-poller passes a head it cached as final unread.
+                  if taken_over pending Re-run && ! route_pull_only "$repo" && gone "$name"; then
+                    takeover=1
+                  elif printf '%s' "$all" | jq -e --argjson now "$(date +%s)" \
                       '.state == "pending" and (.created_at | fromdate) > $now - 3600' >/dev/null; then
                     continue
-                  fi
-                  c=$(asked "$RERUN_TAKEOVER")
-                  [ -n "$c" ] || continue
-                  if printf '%s' "$st" | jq -e --arg a "rerun $c" --arg b "comment $c" \
+                  elif c=$(asked "$RERUN_TAKEOVER"); [ -z "$c" ]; then
+                    taken_over error && ! route_pull_only "$repo" || continue
+                    # A comment still in its RERUN_TAKEOVER wait: it gets the
+                    # re-run, and its answer, on a later sweep.
+                    [ -z "$(asked)" ] || continue
+                    takeover=1
+                  elif printf '%s' "$st" | jq -e --arg a "rerun $c" --arg b "comment $c" \
                       'any(.[]; (.description // "") | contains($a) or contains($b))' >/dev/null; then
                     continue
-                  fi
                   # A pull-only repo (direct-route-pull-only-repos,
                   # route_pull_only in scripts.yaml): only the pull host's
                   # argo-ci/all counts there, and a takeover fences it off
                   # the head for good (#1331). The comment waits for the
                   # pull host; the PR is told so once (the argo-ci-rerun
                   # marker), and nothing is posted on the commit.
-                  if route_pull_only "$repo"; then
+                  elif route_pull_only "$repo"; then
                     echo "direct route: not taking over comment $c on $repo $ref: $repo is pull-only (direct-route-pull-only-repos); the re-run waits for $DIRECT_ROUTE_LOGIN" >&2
                     [ "$DRY_RUN" = true ] || answered "$c" || pr_comment "$repo" "$ref" "$c" "$(printf 'Argo CI did not re-run %s on the cluster: on %s only %s'"'"'s argo-ci/all counts, so the re-run waits for %s to pick it up.' \
                       "$(printf '%s' "$sha" | cut -c1-7)" "$repo" "$DIRECT_ROUTE_LOGIN" "$DIRECT_ROUTE_LOGIN")"
                     continue
+                  else
+                    why="cluster: took over from $DIRECT_ROUTE_LOGIN $(date -u +%H:%M:%SZ), rerun comment $c"
+                    takeover=1
+                    echo "direct route: $DIRECT_ROUTE_LOGIN left comment $c on $repo $ref unanswered for ${RERUN_TAKEOVER}s; taking it over" >&2
                   fi
-                  why="cluster: took over from $DIRECT_ROUTE_LOGIN $(date -u +%H:%M:%SZ), rerun comment $c"
-                  takeover=1
-                  echo "direct route: $DIRECT_ROUTE_LOGIN left comment $c on $repo $ref unanswered for ${RERUN_TAKEOVER}s; taking it over" >&2
                 fi
                 # Resume an interrupted request, or inspect a terminal run
                 # whose exit handler left a pending status. Live runs wait,
@@ -842,7 +876,7 @@ spec:
                 # CI itself broke: once per commit.
                 if [ -z "$why" ] \
                     && printf '%s' "$all" | jq -e '.state == "error" and (.description | startswith("CI broke"))' >/dev/null \
-                    && ! printf '%s' "$st" | jq -e 'any(.[]; .description | startswith("Re-run (automatic)"))' >/dev/null; then
+                    && ! printf '%s' "$st" | jq -e 'any(.[]; (.description // "") | startswith("Re-run (automatic)"))' >/dev/null; then
                   why=$(printf 'Re-run (automatic) once. %s' "$(printf '%s' "$all" | jq -r .description)" | cut -c1-140)
                 fi
                 # ci-janitor stopped its run, or its vm run, to make room for
@@ -861,7 +895,7 @@ spec:
                 # one automatic re-run with "CI broke" above.
                 if [ -z "$why" ] \
                     && printf '%s' "$all" | jq -e '.state == "error" and (.description | test("^(Did not finish\\. )?Stopped(:| before)"))' >/dev/null \
-                    && ! printf '%s' "$st" | jq -e 'any(.[]; .description | startswith("Re-run (automatic)"))' >/dev/null \
+                    && ! printf '%s' "$st" | jq -e 'any(.[]; (.description // "") | startswith("Re-run (automatic)"))' >/dev/null \
                     && { cleared_hung "$name" || cleared_hung "$name-vm"; }; then
                   why="Re-run (automatic) once: CI cleared a hung run"
                 fi

@@ -418,11 +418,17 @@ def make_remote(tmp, pr_files, base_files):
     return remote, head, merge
 
 
-def run_clone(receiver_url, checks, pr_files, base_files, ring_mode='report', send='1', ref='pull/7', vm_lane='', only=''):
-    """Runs the clone step's real script against a local git remote; returns (result, Check files that ran as /tmp/plain.json)."""
+def run_clone(receiver_url, checks, pr_files, base_files, ring_mode='report', send='1', ref='pull/7', vm_lane='', only='',
+              statuses=(), route_login=''):
+    """Runs the clone step's real script against a local git remote; returns (result, Check files that ran as /tmp/plain.json).
+    statuses: what the commit has on GitHub, or a function of (remote, head) that gives it;
+    route_login: the Overlay's direct-route-login."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         remote, head, merge = make_remote(tmp, pr_files, base_files)
+        if callable(statuses):
+            statuses = statuses(remote, head)
+            merge = git('rev-parse', 'refs/pull/7/merge', cwd=remote)
         for d in ('ci-scripts', 'ci-checks', 'work', 'tmp'):
             (tmp / d).mkdir()
         (tmp / 'ci-scripts/github.sh').write_text(SCRIPTS['github.sh'] + STUBS + f'''
@@ -437,7 +443,7 @@ gh_api() {{
         (tmp / 'ci-scripts/dep-reason.sh').write_text(SCRIPTS['dep-reason.sh'])
         for name, text in checks.items():
             (tmp / 'ci-checks' / name).write_text(text)
-        (tmp / 'statuses.json').write_text('[]')
+        (tmp / 'statuses.json').write_text(json.dumps(list(statuses)))
         wf = {'repo': 'octo-org/octo-repo', 'sha': head, 'ref': ref, 'attempt': '', 'parent-created': '', 'vm-lane': vm_lane, 'only': only}
         env = {}
         for e in CLONE['script']['env']:
@@ -445,6 +451,7 @@ gh_api() {{
                 env[e['name']] = fill(e['value'], {}, wf)
         env.update({'PATH': '/usr/bin:/bin', 'HOME': str(tmp), 'RECORD_SEND': send, 'RECORD_URL': receiver_url,
                     'RECORD_RETRY_DELAY': '0', 'RING_MODE': ring_mode, 'CI_CHECKS': str(tmp / 'ci-checks'),
+                    'DIRECT_ROUTE_LOGIN': route_login,
                     'STATUS_LOG': str(tmp / 'status.log'), 'STATUSES_JSON': str(tmp / 'statuses.json'),
                     'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': f'url.{remote}.insteadOf',
                     'GIT_CONFIG_VALUE_0': 'https://github.com/octo-org/octo-repo.git',
@@ -462,6 +469,116 @@ gh_api() {{
 def check_file(lane='plain', paths='', extra=''):
     return (f'# argo-ci lane: {lane}\n' + ('# argo-ci image: example.com/x:1\n' if lane == 'plain' else '') +
             (f'# argo-ci paths: {paths}\n' if paths else '') + extra + 'true\n')
+
+
+HOST = 'pull-host-1[bot]'
+
+
+def posts(*rows):
+    """GitHub's list, newest first, of (login, context, state, description[, link]), given oldest first."""
+    return [{'id': i, 'context': c, 'state': s, 'description': d, 'creator': {'login': who},
+             'target_url': (link or [''])[0]}
+            for i, (who, c, s, d, *link) in enumerate(rows, 1)][::-1]
+
+
+class KeptTests(Base):
+    """A run started by github-poller's takeover keeps what the pull host already passed (#48)."""
+    BASE = {'README.md': 'x', 'pyproject.toml': '[project]'}
+    PR = {'docs/guide.md': 'changed'}
+    CLAIM = (HOST, 'argo-ci/all', 'pending', 'pull-host-1: claimed 09:41:07Z')
+    LONG = (HOST, 'argo-ci/long', 'success', 'pull-host-1: passed in 32m1s')
+    TOOK = ('ci[bot]', 'argo-ci/all', 'pending', 'cluster: took over from pull-host-1 10:20:00Z')
+    KEPT = 'success|argo-ci/long|Kept from the pull host: pull-host-1: passed in 32m1s'
+    FILES = {f'octo-org.octo-repo.{n}.sh': check_file() for n in ('long', 'docs')}
+    LINK = 'https://argo.example/workflows/argo-ci/ci-run-1?uid=uid-1'
+
+    def clone(self, *rows, files=None, **kw):
+        kw.setdefault('statuses', posts(*rows))
+        r, status, ran = run_clone(self.rx.url, files or self.FILES, self.PR, self.BASE, **{'route_login': HOST, **kw})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return status, sorted(c['name'] for c in ran)
+
+    def runs_all(self, *rows, **kw):
+        status, ran = self.clone(*rows, **kw)
+        self.assertIn('long', ran, status)
+        self.assertFalse([l for l in status if 'Kept' in l], status)
+
+    def test_a_takeover_runs_only_what_the_pull_host_has_not_passed_and_all_sums_both(self):
+        status, ran = self.clone(self.CLAIM, self.LONG, (HOST, 'argo-ci/docs', 'pending', 'pull-host-1: queued'), self.TOOK)
+        self.assertEqual(ran, ['docs'])
+        self.assertIn(self.KEPT, status)
+        self.assertNotIn('pending|argo-ci/long|Waiting to run in test', status)
+        self.assertEqual([(e['type'], e['reason_text']) for e in events(self.rx) if e['check'] == 'long'],
+                         [('passed', 'Kept from the pull host: pull-host-1: passed in 32m1s')])
+        # The run's finish, on what the clone posted and then docs's own result.
+        for state, want in (('success', 'success|argo-ci/all|All 2 checks passed'), ('failure', 'failure|argo-ci/all|Not passed: docs')):
+            mine = [('ci[bot]', c, s, d, self.LINK) for s, c, d in (l.split('|', 2) for l in status)]
+            sts = posts(*mine, ('ci[bot]', 'argo-ci/docs', state, 'x', self.LINK))
+            _, lines, _ = run_github(self.rx.url, 'finish', statuses=sts, run='Succeeded')
+            self.assertIn(want, lines)
+
+    def test_a_result_that_is_not_a_pass_runs_again(self):
+        for state, desc in (('failure', 'pull-host-1: failed (exit 1) in 2m'), ('error', 'pull-host-1: error: stopped'),
+                            ('pending', 'pull-host-1: running'), ('success', 'report-only: failed (exit 1) in 2m'),
+                            ('success', 'nothing changed under x/**')):
+            with self.subTest(desc):
+                self.runs_all(self.CLAIM, (HOST, 'argo-ci/long', state, desc), self.TOOK)
+
+    def test_only_the_newest_status_counts_and_only_the_pull_hosts(self):
+        self.runs_all(self.CLAIM, self.LONG, (HOST, 'argo-ci/long', 'pending', 'pull-host-1: queued'), self.TOOK)
+        self.runs_all(self.CLAIM, ('ci[bot]', 'argo-ci/long', 'success', 'Passed'), self.TOOK)
+
+    def test_a_rerun_runs_every_check(self):
+        asked = 'cluster: took over from pull-host-1[bot] 10:20:00Z, rerun comment 77'
+        self.runs_all(self.CLAIM, self.LONG, ('ci[bot]', 'argo-ci/all', 'pending', asked))
+        self.runs_all(self.CLAIM, self.LONG, self.TOOK, ('ci[bot]', 'argo-ci/all', 'pending', 'Re-run asked in comment 77'))
+        # The pull host answered a rerun, which had not reached this Check yet when it was taken over.
+        self.runs_all(self.CLAIM, self.LONG, (HOST, 'argo-ci/all', 'success', 'pull-host-1: 2 of 2 checks passed'),
+                      (HOST, 'argo-ci/all', 'pending', 'pull-host-1: claimed 11:00:00Z, rerun 77'), self.TOOK)
+
+    def test_without_a_takeover_or_the_route_nothing_is_kept(self):
+        self.runs_all(self.CLAIM, self.LONG)
+        self.runs_all(self.CLAIM, self.LONG, self.TOOK, route_login='')
+
+    def test_a_clone_tried_again_keeps_the_same_checks(self):
+        status, ran = self.clone(self.CLAIM, self.LONG, self.TOOK,
+                                 ('ci[bot]', 'argo-ci/long', 'success', 'Kept from the pull host: x', self.LINK),
+                                 ('ci[bot]', 'argo-ci/all', 'pending', 'Waiting for the other argo-ci checks', self.LINK))
+        self.assertEqual(ran, ['docs'])
+        self.assertIn(self.KEPT, status)
+
+    def test_the_pull_hosts_key_must_be_this_checks(self):
+        # The pull host's key is of the head's own files; its salt is the name, the file's sha256 and
+        # <lane>:<image> (ci-pull-agent, "reuse"). The base has moved, so the merge's tree is another.
+        import hashlib
+        sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
+        text = self.FILES['octo-org.octo-repo.long.sh']
+
+        def keyed(image, script=text, after=False):
+            def make(remote, head):
+                (remote / 'moved').write_text('x')
+                git('add', '.', cwd=remote)
+                git('commit', '-q', '-m', 'base moved', cwd=remote)
+                git('checkout', '-q', '-B', 'merging', 'main', cwd=remote)
+                git('merge', '-q', '--no-ff', '-m', 'merge', 'pr', cwd=remote)
+                git('update-ref', 'refs/pull/7/merge', 'HEAD', cwd=remote)
+                git('checkout', '-q', 'main', cwd=remote)
+                tree = git('rev-parse', f'{head}^{{tree}}', cwd=remote)
+                self.assertNotEqual(tree, git('rev-parse', 'merging^{tree}', cwd=remote))
+                key = (HOST, 'argo-ci-key/long', 'success', sha(f'long\n{sha(script)}\nplain:{image}\n{tree}\n'))
+                return posts(self.CLAIM, *([self.LONG, key] if after else [key, self.LONG]), self.TOOK)
+            return make
+        self.assertIn(self.KEPT, self.clone(statuses=keyed('example.com/x:1'))[0])
+        for other in (keyed('example.com/x:2'), keyed('example.com/x:1', script=text + '# older'), keyed('example.com/x:1', after=True)):
+            status, ran = self.clone(statuses=other)
+            self.assertEqual(ran, ['docs', 'long'], status)
+        self.runs_all(self.CLAIM, (HOST, 'argo-ci-key/long', 'success', 'no key: unread'), self.LONG, self.TOOK)
+
+    def test_a_kept_check_needs_no_lane_but_one_that_publishes_runs(self):
+        vm = lambda extra: {**self.FILES, 'octo-org.octo-repo.long.sh': check_file(lane='vm', extra=extra)}
+        status, ran = self.clone(self.CLAIM, self.LONG, self.TOOK, files=vm(''))
+        self.assertIn(self.KEPT, status)
+        self.runs_all(self.CLAIM, self.LONG, self.TOOK, files=vm('# argo-ci publish: ci/image\n'), vm_lane='on')
 
 
 class SkipTests(Base):

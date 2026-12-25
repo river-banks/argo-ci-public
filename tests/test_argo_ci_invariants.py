@@ -267,6 +267,33 @@ class RouteGateTests(unittest.TestCase):
                self.st(4, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 2)]
         self.assertEqual(self.one(bak), 'stale')
 
+    def test_a_refresh_that_says_a_run_is_going_is_progress(self):
+        # #48: held 31 minutes, a 32 minute Check still running, no result for 16.
+        def commit(tail, first=31, every=5):
+            return [self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed 00:49:00Z', first),
+                    self.st(2, 'argo-ci/a', 'success', 'pull-host-1: passed in 9m', 16)] + [
+                    self.st(3 + k, 'argo-ci/all', 'pending', f'pull-host-1: claimed 01:0{k}:00Z{tail}', m)
+                    for k, m in enumerate(range(15, 0, -every))]
+        self.assertEqual(self.one(commit(', running 1')), 'fresh')
+        self.assertEqual(self.one(commit(', running 12')), 'fresh')
+        for tail in ('', ', running 0', ', running', ', running x', ', rerun 7'):
+            self.assertEqual(self.one(commit(tail)), 'stale', tail)
+
+    def test_a_run_going_long_ago_is_no_progress_now(self):
+        bak = [self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed 00:00:00Z', 45),
+               self.st(2, 'argo-ci/all', 'pending', 'pull-host-1: claimed 00:05:00Z, running 1', 16),
+               self.st(3, 'argo-ci/all', 'pending', 'pull-host-1: claimed 01:18:00Z', 2)]
+        self.assertEqual(self.one(bak), 'stale')
+
+    def test_silent_stays_stale_whatever_the_last_refresh_said(self):
+        self.assertEqual(self.one([self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed 01:04:00Z, running 2', 16)]), 'stale')
+
+    def test_only_refreshes_that_say_a_run_is_going_are_never_stalled(self):
+        beats = lambda tail: [self.st(1 + k, 'argo-ci/all', 'pending', f'pull-host-1: claimed 00:00:00Z{tail}', 100 - 5 * k)
+                              for k in range(20)]
+        self.assertEqual(self.one(beats(', running 1')), 'fresh')
+        self.assertEqual(self.one(beats('')), 'stalled')
+
     def test_a_young_claim_is_left_alone(self):
         bak = [self.st(1, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 20),
                self.st(2, 'argo-ci/all', 'pending', 'pull-host-1: claimed', 3)]

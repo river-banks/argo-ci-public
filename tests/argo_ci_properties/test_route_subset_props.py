@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hypothesis import example, given, strategies as st
+from hypothesis import example, given, settings, strategies as st
 
 import props
 
@@ -252,6 +252,57 @@ class LostSubsetRun(unittest.TestCase):
             commit.post(CI, f'argo-ci/openbao-e2e-grants-{i}of3', 'pending', 'Waiting for a VM', 11)
         claim(commit)
         self.assertEqual(lost(commit), ['openbao-e2e-grants'])
+
+
+class TakeoverProperties(unittest.TestCase):
+    """#48: a takeover never restarts what the pull host still runs or has passed."""
+
+    @given(st.integers(30, 180), st.integers(1, 14), st.integers(1, 40),
+           st.lists(st.integers(15, 180), max_size=4))
+    @example(31, 1, 1, [16])   # seen 24 Dec 2026: a 32 minute Check, nothing else reporting
+    def test_a_commit_whose_newest_renewal_says_a_run_is_going_is_left_to_the_pull_host(self, first, last, n, results):
+        # route_gate read every renewal as "alive, maybe stuck", so a Check
+        # longer than 30 minutes was stopped by the takeover and started again
+        # with every other. The same commit without ", running <n>" only waits
+        # and is still taken over.
+        for tail, taken in ((f', running {n}', False), ('', True)):
+            commit = Commit()
+            posted = [(m, 'argo-ci/all', 'pending', f'pull-host-1: claimed 01:19:00Z{tail if m < first else ""}')
+                      for m in [*range(first, last, -5), last]]
+            posted += [(m, f'argo-ci/r{i}', 'success', 'pull-host-1: passed in 1m') for i, m in enumerate(results) if m <= first]
+            for m, *p in sorted(posted, key=lambda p: -p[0]):
+                commit.post(BAK, *p, minutes_ago=m)
+            self.assertEqual(poll(commit)[0] in ('stale', 'stalled'), taken, json.dumps(commit.sts))
+
+    @settings(max_examples=15)
+    @given(st.dictionaries(st.text('abcdefghijklmnopqrstuvwxyz', min_size=3, max_size=8).filter(
+               lambda n: n not in ('all', 'fast', 'setup')),
+           st.sampled_from(['passed', 'failed', 'pending', 'none']), min_size=1, max_size=4), st.booleans())
+    @example({'containertest': 'passed', 'gitleaks': 'passed', 'other': 'none'}, False)   # seen 24 Dec 2026
+    def test_a_takeover_runs_exactly_the_checks_the_pull_host_has_not_passed(self, checks, rerun):
+        # The run after a takeover started every Check again, those the pull
+        # host had passed included. A re-run someone asked for still does.
+        from test_vm_lane_props import _record_events
+        h = _record_events()
+        commit = Commit()
+        claim(commit, 40)
+        for n, was in checks.items():
+            if was != 'none':
+                state = {'passed': 'success', 'failed': 'failure', 'pending': 'pending'}[was]
+                commit.post(BAK, f'argo-ci/{n}', state, f'pull-host-1: {was} in 32m1s', 20)
+        commit.post(CI, 'argo-ci/all', 'pending', 'cluster: took over from pull-host-1 01:19:00Z', 1)
+        if rerun:
+            commit.post(CI, 'argo-ci/all', 'pending', 'Re-run asked in comment 7')
+        rx = h.Receiver()
+        try:
+            r, status, ran = h.run_clone(rx.url, {f'octo-org.octo-repo.{n}.sh': h.check_file() for n in checks},
+                                         {'docs/guide.md': 'changed'}, {'README.md': 'x'},
+                                         statuses=commit.listed(), route_login=BAK)
+        finally:
+            rx.close()
+        self.assertEqual(r.returncode, 0, (r.stderr + r.stdout)[-2000:])
+        want = sorted(n for n, was in checks.items() if rerun or was != 'passed')
+        self.assertEqual(sorted(c['name'] for c in ran), want, status)
 
 
 def props_epoch(t):

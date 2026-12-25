@@ -343,6 +343,79 @@ class VmLockLeakProperties(JanitorProperties):
 
 
 
+LIMITS = 'argo-ci/ConfigMap/ci-limits/'
+NAME = st.from_regex(r'[a-z][a-z0-9-]{0,8}[a-z0-9]', fullmatch=True)
+# Every lock but the two rule 4 makes room at: the ones the Engine has, a
+# share of the route for any repo (one named like the two included), any other
+# ci-limits key, and a run's own mutex.
+OTHER_LOCKS = st.one_of(
+    st.sampled_from(['route', 'sandbox', 'route.vm', 'route.repo-ci', 'vm-lane']).map(LIMITS.__add__),
+    st.tuples(NAME, NAME | st.sampled_from(['vm', 'repo-ci'])).map(lambda r: f'{LIMITS}route.{r[0]}.{r[1]}'),
+    NAME.filter(lambda n: n not in ('vm', 'repo-ci')).map(LIMITS.__add__),
+    NAME.map('argo-ci/Mutex/'.__add__))
+# Holders: (priority, minutes since it started, annotated skip), each started
+# at another minute and none old enough for the hung-run rules.
+HOLDERS = st.lists(st.tuples(st.sampled_from([0, 1, 5, 9, 10]), st.integers(1, 80), st.booleans()),
+                   min_size=1, max_size=4, unique_by=lambda h: h[1])
+
+
+class UrgentRoomProperties(JanitorProperties):
+    """Rule 4: an Urgent run waiting for a repo-ci slot or the VM stops one
+    Normal run that holds it; for any other lock it waits its turn."""
+
+    def hold(self, lock, holders, prefix):
+        for i, (priority, started, skip) in enumerate(holders):
+            J.workflow(f'{prefix}-{i}', started=started, priority=priority, holding=[(lock, f'{prefix}-{i}')],
+                       annotations={'argo-ci/janitor': 'skip'} if skip else None)
+            J.pod(f'{prefix}-{i}-pod', f'{prefix}-{i}', age=started)
+
+    def urgent(self, name, lock, waited, whole_run):
+        message = f'Waiting for {lock} lock. Lock status: 0/7'
+        if whole_run:
+            J.workflow(name, created=waited, priority=10, phase='Pending', message=message)
+        else:  # one step of a run that has started
+            J.workflow(name, started=waited + 1, priority=10,
+                       nodes={'n1': {'phase': 'Pending', 'startedAt': J.iso(waited), 'message': message}})
+            J.pod(f'{name}-pod', name, age=waited)
+
+    def stopped(self):
+        return [name for name, body in cluster.patches().items() if 'shutdown' in (body.get('spec') or {})]
+
+    @settings(max_examples=15)
+    @given(lock=OTHER_LOCKS, holders=HOLDERS, waited=st.integers(0, 80), whole_run=st.booleans())
+    @example(lock=LIMITS + 'route', holders=[(1, 18, False)], waited=8, whole_run=False)
+    def test_no_run_is_stopped_for_a_lock_other_than_a_repo_ci_slot_or_the_vm(self, lock, holders, waited, whole_run):
+        # #44: rule 4 took any lock an Urgent run waited for, so a Normal vm
+        # run holding a route or Sandbox place (one Check's, freed when that
+        # Check ends) was stopped whole, with every Check it had left.
+        cluster.reset()  # once per example, not per test method
+        self.hold(lock, holders, 'ci-holder')
+        self.urgent('ci-urgent', lock, waited, whole_run)
+        sweep()
+        self.assertEqual(self.stopped(), [], f'an Urgent run waits for {lock}')
+
+    @settings(max_examples=15)
+    @given(lock=st.sampled_from([J.LOCK, J.VM_LOCK]), holders=HOLDERS, waited=st.integers(0, 80),
+           whole_run=st.booleans(), other=st.none() | OTHER_LOCKS)
+    @example(lock=J.LOCK, holders=[(1, 30, False), (0, 60, False), (0, 20, False)], waited=5, whole_run=True,
+             other=LIMITS + 'route')
+    @example(lock=J.VM_LOCK, holders=[(1, 30, False), (1, 20, False)], waited=5, whole_run=False, other=None)
+    def test_a_repo_ci_slot_or_the_vm_is_freed_by_the_lowest_latest_started_run_below_ci_main(
+            self, lock, holders, waited, whole_run, other):
+        # The other side of #44: for these two the choice of holder stays as
+        # it was, whatever other lock an Urgent run waits for beside them.
+        cluster.reset()  # once per example, not per test method
+        self.hold(lock, holders, 'ci-holder')
+        self.urgent('ci-urgent', lock, waited, whole_run)
+        if other:
+            self.hold(other, [(0, 1, False)], 'ci-other')
+            self.urgent('ci-urgent-other', other, waited, whole_run)
+        sweep()
+        may_stop = [(priority, started, f'ci-holder-{i}') for i, (priority, started, skip) in enumerate(holders)
+                    if priority < 9 and not skip]
+        self.assertEqual(self.stopped(), [min(may_stop)[2]] if may_stop else [], f'an Urgent run waits for {lock}')
+
+
 class DependencyProperties(JanitorProperties):
     """The sweep's `deps` output: what the Kubernetes API answered it
     (health signals #476, through dep-reason.sh), which ci-watch publishes

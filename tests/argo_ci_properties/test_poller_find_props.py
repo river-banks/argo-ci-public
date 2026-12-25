@@ -29,6 +29,9 @@ def heads():
     return {'pull/7': W.sha(REPO, 'pr'), 'main': W.sha(REPO, 'main')}
 
 
+MOSTLY_TRUE = st.sampled_from([True, True, True, False])
+
+
 # What a head's statuses show when the poll reads them: nothing yet, a read
 # that fails, or CI's own final argo-ci/all.
 STATES = st.sampled_from(['fresh', 'unreadable', 'final'])
@@ -222,6 +225,45 @@ class KeptSubsetRunProperties(unittest.TestCase):
         self.assertEqual((W.NS, name) in W.kube.deleted, replaced, log)
 
 
+class TakenOverRerunProperties(unittest.TestCase):
+    """ci-rerun's re-runs on its own, on a repo with the direct route on."""
+
+    STOPS = {
+        'made way': ('Stopped before it finished (newer commit, or cleared as hung)', {'argo-ci/preempted': '1'}),
+        'broke': ('CI broke at clone: pod deleted', {}),
+        'hung': ('Did not finish. Stopped: hung: its VM check made no progress for 20 minutes',
+                 {'argo-ci/vm-stalled': '1', 'argo-ci/janitor-stopped': '1'})}
+
+    @SLOW
+    @given(stop=st.sampled_from(sorted(STOPS)), taken=MOSTLY_TRUE, pull_only=st.booleans(), on_vm=st.booleans())
+    @example(stop='made way', taken=True, pull_only=False, on_vm=True)
+    @example(stop='broke', taken=True, pull_only=False, on_vm=True)
+    @example(stop='hung', taken=True, pull_only=False, on_vm=True)
+    @example(stop='made way', taken=False, pull_only=False, on_vm=True)
+    @example(stop='made way', taken=True, pull_only=True, on_vm=True)
+    def test_a_stopped_or_broken_run_is_rerun_once_by_whoever_owns_the_commit(self, stop, taken, pull_only, on_vm):
+        # #46: every re-run on its own was left to the pull host on a repo of
+        # the direct route, though the cluster's takeover fences the pull host
+        # off: on 24 Dec 2026 a taken-over head whose run was stopped for an
+        # Urgent run stayed red until someone commented /argo-ci rerun.
+        W.world([REPO])
+        W.PULLHOST1.update(login=PULLHOST1_LOGIN, repos=REPO, pull_only=REPO if pull_only else '')
+        W.gh.repos[REPO].pulls[0]['updated_at'] = '2026-01-01T00:00:00Z'
+        head = heads()['pull/7']
+        name = W.run_name(REPO, head)
+        why, marks = self.STOPS[stop]
+        W.gh.status(REPO, head, 'argo-ci/all', 'pending', 'pull-host-1: claimed 13:40:00Z', PULLHOST1_LOGIN)
+        if taken:
+            W.gh.status(REPO, head, 'argo-ci/all', 'pending', 'cluster: took over from pull-host-1 14:17:10Z', BOT)
+        W.gh.status(REPO, head, 'argo-ci/all', 'error', why, BOT if taken else PULLHOST1_LOGIN)
+        W.add_run(REPO, head, name, 'Failed', {} if on_vm else marks)
+        W.add_run(REPO, head, name + '-vm', 'Failed', marks if on_vm else {})
+        log = W.rerun() + W.rerun()   # the second sweep finds it going
+        again = [name] if taken and not pull_only else []
+        self.assertEqual([w['metadata']['name'] for _, w in W.kube.created], again, log)
+        self.assertEqual(len(W.posted(REPO)), len(again), log)
+
+
 OLD = W.sha(REPO, 'an older head')   # not a head now: only the closing touches it
 PARENT = W.run_name(REPO, OLD)
 VM = PARENT + '-vm'
@@ -242,7 +284,7 @@ def drawn_checks(first):
                     min_size=1, max_size=5)
 
 
-MOSTLY = st.sampled_from([True, True, True, False])
+MOSTLY = MOSTLY_TRUE
 ALL = st.sampled_from([('pending', 'Checks done; the rest is left to the vm run'),
                        ('pending', 'Re-run asked in comment 123'), ('success', 'Passed')])
 

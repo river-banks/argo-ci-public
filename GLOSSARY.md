@@ -489,7 +489,9 @@ pull host's login (`direct-route-login`). Who runs a commit is settled by
 Takeover owns the commit; the cluster waits 2 minutes (by default) from first
 Seeing a new head before it claims, and takes over a Claim not refreshed for
 15 minutes, or held 30 minutes with no Check result for 15, or only refreshed
-with no other post for 90 minutes
+with no other post for 90 minutes. A refresh that says `running <n>` counts as
+progress for the last two, and a Takeover keeps the Checks the pull host
+already passed
 ([direct-route.md](engine/docs/direct-route.md)).
 _Avoid_: Bypass, shortcut, webhook route
 

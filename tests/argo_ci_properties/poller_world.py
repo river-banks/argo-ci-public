@@ -97,6 +97,17 @@ def poll():
     return json.loads(r.stdout.strip().splitlines()[-1]), r.stderr
 
 
+def rerun():
+    """One ci-rerun sweep. Returns its log; one that fails raises RuntimeError."""
+    t = next(x for x in props.docs(props.engine('rerun.yaml'))[0]['spec']['workflowSpec']['templates'] if 'script' in x)
+    P.PULLHOST1.update(PULLHOST1)
+    P.ENGINE = props.engine('rerun.yaml').parent
+    r = P.run('rerun.yaml', NS, t['name'])
+    if r.returncode != 0:
+        raise RuntimeError(f'ci-rerun exited {r.returncode}:\n{r.stderr[-4000:]}')
+    return r.stderr
+
+
 def posted(repo, context='argo-ci/all'):
     """[(sha, state, description, target_url)] CI posted on repo, in order."""
     return [(x, b['state'], b.get('description', ''), b.get('target_url') or '')
