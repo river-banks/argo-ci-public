@@ -417,21 +417,38 @@ spec:
                   done; } || true
             }
             # pr_comments: the comments on PR $pr since $newest, as one JSON
-            # list. Every comment of the repo since the oldest $newest of its
-            # PRs that may hold a new one (rc_since, worked out from the
-            # Statuses read up front) is read once a sweep, newest first, a
-            # page of 100 at a time, before the repo's heads are looked at and
-            # only when a PR needs it (#34): a sweep made one read per PR. The
-            # loop's "covered" says the read holds every comment this PR can
-            # need. Otherwise (its Statuses were not read up front, the read
-            # failed, or it stopped at 1000 comments before reaching this
-            # PR's $newest) it reads the PR's own comments, as before.
+            # list. The repo's comments since rc_since are read once a sweep,
+            # newest first, a page of 100 at a time, before its heads are
+            # looked at and only when a PR needs it (#34): a sweep made one
+            # read per PR. rc_since is the oldest $newest of its PRs that may
+            # hold a new one (worked out from the Statuses read up front), but
+            # never over 2 hours back: one PR with an old last run made every
+            # sweep read 1000 comments of three repos (#56). The loop's
+            # "covered" says the read holds every comment this PR can need.
+            # Otherwise (its last run is older, its Statuses were not read up
+            # front, the read failed, or it stopped at 1000 comments before
+            # reaching this PR's $newest) the PR's own are read: every page (at
+            # most 10), as they come oldest first and the one that asks is the
+            # last; once a sweep, kept in $prefetch, as asked is called more
+            # than once a head.
             pr_comments() {
               if [ "${covered:-0}" = 1 ]; then
                 jq -sc --arg n "/issues/$pr" 'map(select((.issue_url // "") | endswith($n)))' "$prefetch/comments"
                 return
               fi
-              gh_api GET "/repos/$repo/issues/$pr/comments?per_page=100&since=$newest"
+              _own=$prefetch/comments-$pr-$sha
+              if ! [ -e "$_own" ]; then
+                : >"$_own.tmp"
+                _p=1
+                while [ "$_p" -le 10 ]; do
+                  _c=$(gh_api GET "/repos/$repo/issues/$pr/comments?per_page=100&since=$newest&page=$_p") || return 1
+                  printf '%s' "$_c" | jq -c '.[]' >>"$_own.tmp" || return 1
+                  [ "$(printf '%s' "$_c" | jq length)" -ge 100 ] || break
+                  _p=$((_p + 1))
+                done
+                mv "$_own.tmp" "$_own"
+              fi
+              jq -sc . "$_own"
             }
             # repo_comments: that read, into $prefetch/comments, one comment a
             # line. Past 10 pages it stops and keeps what it read: rc_oldest
@@ -561,7 +578,9 @@ spec:
             # A comment on a settled commit is looked for while its PR was
             # updated in the last 2 hours, and once an hour whenever it was,
             # so one that no sweep could answer in time is still found.
-            asks_since=$(date -u -d "@$((poll_start - 7200))" +%Y-%m-%dT%H:%M:%SZ)
+            # The repo-wide comments read (pr_comments) starts there at most.
+            rc_floor=$(date -u -d "@$((poll_start - 7200))" +%Y-%m-%dT%H:%M:%SZ)
+            asks_since=$rc_floor
             [ $((poll_start / 180 % 20)) -ne 0 ] || asks_since=
             over() { [ $(( $(date +%s) - poll_start )) -ge "$1" ]; }
             found=0
@@ -612,10 +631,11 @@ spec:
                 *" 0") echo '[]' >"$d/pulls" ;;
                 *) gh_api GET "/repos/$1/pulls?state=open&per_page=100" >"$d/pulls.tmp" && mv "$d/pulls.tmp" "$d/pulls" ;;
               esac
-              # No push since the poller read the branch's head: it is that one.
-              if [ -n "$_rw" ] && jq -ce --arg row "$_rw" 'select((.pulls.row // "" | split(" ")[:2]) == ($row | split(" ")[:2]))
-                  | .commit.body | select(.sha)' "$(pf_cache "$1")" >"$d/commit.tmp" 2>/dev/null; then
-                mv "$d/commit.tmp" "$d/commit"
+              # No push since the poller read the branch's head: it is that
+              # one, or still none.
+              if [ -n "$_rw" ] && jq -ce --arg row "$(printf '%s' "$_rw" | cut -d' ' -f1,2)" '.commit | select(.row == $row)
+                  | if .empty then "empty" else .body | select(.sha) end' "$(pf_cache "$1")" >"$d/commit.tmp" 2>/dev/null; then
+                if [ "$(cat "$d/commit.tmp")" = '"empty"' ]; then : >"$d/empty"; else mv "$d/commit.tmp" "$d/commit"; fi
               elif gh_api GET "/repos/$1/commits/$b" >"$d/commit.tmp" 2>"$d/commit.err"; then
                 mv "$d/commit.tmp" "$d/commit"
               elif grep -q 'HTTP 409' "$d/commit.err"; then
@@ -739,7 +759,7 @@ spec:
               # commit are each judged as theirs (#34):
               #   - asks: the PR was updated after $newest, so it may hold a
               #     new comment; rc_since (pr_comments) is the oldest $newest
-              #     of those;
+              #     of those from rc_floor on;
               #   - settled: nothing below can re-run it, so the loop passes
               #     over it without a fork: no Status, or no PR update after
               #     $newest and argo-ci/all passed, failed or missing (or any
@@ -758,7 +778,7 @@ spec:
                       + (([.[] | select(.context == "argo-ci/all")] | max_by(.id) // {})
                         | if .state == "pending" and ((.description // "") | startswith("Re-run")) then "resume" else .state // "none" end) end)') \
                 >"$prefetch/st.txt" 2>/dev/null || : >"$prefetch/st.txt"
-              rc_since=$(awk -v st="$prefetch/st.txt" -v judged="$prefetch/judged" -v route="$(route_repo "$repo" && echo 1)" '
+              rc_since=$(awk -v st="$prefetch/st.txt" -v judged="$prefetch/judged" -v route="$(route_repo "$repo" && echo 1)" -v floor="$rc_floor" '
                     BEGIN { while ((getline l < st) > 0) { split(l, f, " "); nw[f[1]] = f[2]; state[f[1]] = f[3] } }
                     { asks = 0; settled = 0; n = "-"
                       if ($1 in nw) {
@@ -767,7 +787,7 @@ spec:
                         settled = (state[$1] == "empty" || (!asks && ((route == "1" && state[$1] != "error" && state[$1] != "resume") || state[$1] == "success" \
                           || state[$1] == "failure" || state[$1] == "none")))
                       }
-                      if (asks && (m == "" || n < m)) m = n
+                      if (asks && n >= floor && (m == "" || n < m)) m = n
                       print settled, asks, n, $1, $2, $3, $5 >judged }
                     END { print m }' "$prefetch/heads.txt") || rc_since=
               # The read itself, here: asked runs in a subshell, which can't
@@ -779,7 +799,7 @@ spec:
               # COVERED when the repo's read holds every comment its PR can
               # need (pr_comments).
               if [ -s "$prefetch/judged" ]; then
-                awk -v ok="$rc_state" -v oldest="$rc_oldest" '{ print $1, (($2 == 1 && ok == "ok" && (oldest == "" || $3 >= oldest)) ? 1 : 0), $4, $5, $6, $7 }' \
+                awk -v ok="$rc_state" -v since="$rc_since" -v oldest="$rc_oldest" '{ print $1, (($2 == 1 && ok == "ok" && $3 >= since && (oldest == "" || $3 >= oldest)) ? 1 : 0), $4, $5, $6, $7 }' \
                   "$prefetch/judged" >"$prefetch/loop.txt"
               else
                 awk '{ print 0, 0, $1, $2, $3, $5 }' "$prefetch/heads.txt" >"$prefetch/loop.txt"

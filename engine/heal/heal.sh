@@ -17,7 +17,7 @@
 #       remote-write could forge. At most DISPATCH_MAX heads a pass, and
 #       only a due head costs a GitHub read. Each try: delete the head's finished run (the poller
 #       then starts it again), drop the repo from ci-poller-cache (the next
-#       poll reads it in full, not from a 304), start a poll if none ran
+#       poll reads it in full, not from the cache), start a poll if none ran
 #       lately, and say so on the PR. Tries wait BACKOFF minutes apart.
 #   poller                 no github-poller run started in POLLER_QUIET
 #       seconds, or its last POLLER_FAILS runs all failed: start one.
@@ -266,7 +266,7 @@ while read -r u; do
       say "$fp waits for the next pass: $DISPATCH_MAX heads re-dispatched in this one"
     # A poll already running writes its whole ci-poller-cache back when it
     # ends, so the key this try drops would come back and the next poll would
-    # get the same 304. Not a try: the next pass with no poll running does it
+    # read the repo from it. Not a try: the next pass with no poll running does it
     # (Claude review of #1109).
     elif [ -z "$poll_runs" ] || { [ "$poll_started" = false ] \
         && printf '%s' "$poll_runs" | jq -e 'any(.[]; .done | not)' >/dev/null; }; then

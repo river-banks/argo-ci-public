@@ -77,9 +77,15 @@ call. `github-poller` reads a repo's PR list when one of those moved, on every
 poll for 5 minutes after, and whenever it is 5 minutes old. So a push or a
 new PR is noticed on the next poll, and so is a `ci-priority` label that
 follows one within 5 minutes; a label or a comment on a PR that is otherwise
-quiet, within 5 minutes and a poll. A comment moves nothing in the repo list
+quiet, within 5 minutes and a poll. It reads the default branch's head and
+history after a push to the repo, for the same 5 minutes, and not again until
+the next. A poll that finds something new in one repo reads nothing more of
+the others, but for the commits a pull host finished
+([direct-route.md](direct-route.md)): each is read again every 5 minutes. A comment moves nothing in the repo list
 (not even the repo's `updated_at`), so `ci-rerun` reads the PR list of every
-repo with something open on each sweep.
+repo with something open on each sweep. It then reads the comments of a repo
+from the last 2 hours at once; a PR that may ask and whose last run is older
+reads its own.
 
 A repo the CI App can see with no Checks gets no run and no Status. Install
 the App on selected repos, not a whole organisation, so a leaked key

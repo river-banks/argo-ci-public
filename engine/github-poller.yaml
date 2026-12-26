@@ -5,13 +5,12 @@
 # (docs/watched-repos.md). Outbound HTTPS only; no webhook, no inbound
 # route. A poll with nothing new is one pod: every pod goes through the
 # cluster's admission webhooks, which other workloads share. It asks GitHub
-# "anything new?" of each repo with the ETags of its last answers
-# (poller-cache.yaml), and an unchanged repo answers 304, which costs none
-# of the hour's calls. When every repo answers 304, no run has changed since
-# the last full pass (under 10 minutes ago) and nothing is carried over, the
-# poll is idle (#34): it ends after the prefetch, without the loop,
-# not_offered, cleanup and write_back, and ci_poller_polls_total{path="idle"}
-# counts it.
+# for the list of repos, and then only for what that says can have changed
+# since its last answers (poller-cache.yaml). When no repo has anything new,
+# no run has changed since the last full pass (under 10 minutes ago) and
+# nothing is carried over, the poll is idle (#34): it ends after the prefetch,
+# without the loop, not_offered, cleanup and write_back, and
+# ci_poller_polls_total{path="idle"} counts it.
 apiVersion: argoproj.io/v1alpha1
 kind: CronWorkflow
 metadata:

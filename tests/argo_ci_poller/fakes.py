@@ -36,6 +36,7 @@ class Repo:
         self.pulls = [{'number': 7, 'sha': pr_sha, 'labels': [], 'updated_at': now()}]
         self.main_sha = main_sha
         self.main_history = []   # older default-branch commits, newest first
+        self.lagging = None      # what the commits list (/commits) says instead, as GitHub's can lag the head
         self.commit_age = {}     # sha -> seconds since it was committed (default an hour)
         self.dates = {}
         self.statuses = {}   # sha -> [status], newest last
@@ -153,10 +154,10 @@ def github_handler(gh):
             # As GitHub does: a GET's answer carries an ETag, and a GET that
             # sends it back as If-None-Match while the answer is the same
             # gets 304 with no body.
-            # The ETag of a repo and of its PR list changes with the token too
-            # (Vary: Authorization), so a poll with new tokens never gets 304.
-            path = urlsplit(self.path).path
-            vary = self.headers.get('Authorization', '') if re.fullmatch(r'/repos/[^/]+/[^/]+(/pulls)?', path) else ''
+            # Every ETag changes with the token too (Vary: Authorization), as
+            # measured on an Install (#56), so a poll with new tokens never
+            # gets 304.
+            vary = self.headers.get('Authorization', '')
             etag = 'W/"' + hashlib.sha1(data + vary.encode()).hexdigest() + '"' if self.command == 'GET' and code == 200 else None
             if etag and self.headers.get('If-None-Match') == etag:
                 code, data = 304, b''
@@ -288,7 +289,10 @@ def github_handler(gh):
                     with gh.lock:
                         gh.pr_comments.append((asked, int(m[1]), body['body']))
                     return self.reply(201, {})
-                return self.reply(200, repo.comments.get(int(m[1]), []))
+                # Oldest first, from `since` on, as GitHub lists an issue's.
+                since = query.get('since', [''])[0]
+                return self.reply(200, page([c for c in sorted(repo.comments.get(int(m[1]), []), key=lambda c: c['id'])
+                                             if c.get('updated_at', c['created_at']) >= since], query))
             m = re.fullmatch(r'/collaborators/([^/]+)/permission', rest)
             if m:
                 return self.reply(200, {'permission': gh.permissions.get(m[1], 'read')})
@@ -326,7 +330,7 @@ def github_handler(gh):
                 return self.reply(200, page(repo.events, query))
             if rest == '/commits':
                 return self.reply(200, page([{'sha': x, 'commit': {'committer': {'date': repo.committed(x)}}}
-                                             for x in [repo.main_sha] + repo.main_history], query))
+                                             for x in repo.lagging or [repo.main_sha] + repo.main_history], query))
             m = re.fullmatch(r'/commits/([^/]+)', rest)
             if m and getattr(repo, 'empty', False):
                 return self.reply(409, {'message': 'Git Repository is empty.'})

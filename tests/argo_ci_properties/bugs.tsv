@@ -196,3 +196,6 @@ e266e883	e266e883	upstream	Argo CD	argo-ci: longer poller deadline, ExternalSecr
 12	79a9eaf5	here	test only	The Performance Review tests failed once the real date left the scripted week	-	the fix is to the test
 17	51f2f16e	here	test only	The source init test rewrote its own temp path when that path held a name it looks for	-	the fix is to the test
 54	0eb13b6e	here	poller	No poll was ever idle: the ETag of a PR list changes with the token, and each poll mints new ones	-	a whole poll against the fake GitHub: tests/argo_ci_poller CallsLeftTests.test_quiet_polls_are_idle_and_ask_for_no_repo_and_no_pr_list
+56	409275ef	here	poller	Each poll read every repo's head and history: GitHub answers no 304 to a new token, and the test fake did	-	a whole poll against the fake GitHub: tests/argo_ci_poller CacheTests.test_a_poll_with_nothing_new_asks_github_nothing_about_a_repo
+56	409275ef	here	poller	Something new in one repo had every repo's pull-host finals read again	-	a whole poll against the fake GitHub: tests/argo_ci_poller IdleTests.test_pull_host_finals_of_two_repos_fall_due_together
+56	409275ef	here	rerun	One PR with an old last run had every sweep page 1000 comments of its repo	-	a whole sweep against the fake GitHub: tests/argo_ci_poller RerunReadsTests.test_one_old_pr_does_not_widen_the_read_for_all

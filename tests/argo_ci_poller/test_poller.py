@@ -888,13 +888,16 @@ def days_ago(days):
 def lists_read(moved=0, minutes_ago=0, repos=None):
     """The poller cache as if each repo's fields in the repo list last moved
     at MOVED (epoch; 0: long ago) and its PR list was read MINUTES_AGO. The
-    list is then read again only once it is 5 minutes old (#54)."""
+    list is then read again only once it is 5 minutes old (#54), and the
+    default branch's head only after a push (#56)."""
     cm = kube.configmaps['argo-ci', 'ci-poller-cache']
     for key in [k for k in cm if not k.startswith('_')]:
         if repos and key.replace('.', '/', 1) not in repos:
             continue
         entry = json.loads(cm[key])
         entry['pulls'].update(moved=moved, read=int(time.time()) - minutes_ago * 60)
+        if 'commit' in entry:
+            entry['commit'].update(moved=moved)
         cm[key] = json.dumps(entry, separators=(',', ':'))
 
 
@@ -904,9 +907,9 @@ def pulls_asked():
 
 
 class CacheTests(unittest.TestCase):
-    """#838: each poll asks GitHub "anything new?" of every repo with the ETags
-    of its last answers (the ConfigMap ci-poller-cache), and a pull request
-    with no push in stale-pr-days (30 here) is skipped until its next push."""
+    """#838: a poll reads of each repo only what can have changed since its
+    last answers (the ConfigMap ci-poller-cache), and a pull request with no
+    push in stale-pr-days (30 here) is skipped until its next push."""
 
     def setUp(self):
         world('app')
@@ -930,17 +933,83 @@ class CacheTests(unittest.TestCase):
         look-up of each repo's installation."""
         return [(m, p, c) for m, p, c in gh.replies if p.startswith('/repos/') and not p.endswith('/installation')]
 
-    def test_a_poll_with_nothing_new_costs_github_only_not_modified_answers(self):
+    def test_a_poll_with_nothing_new_asks_github_nothing_about_a_repo(self):
         self.settle()
         started, log = poll()
         self.assertEqual(started, [])
         self.assertEqual(gh.posted, [])
-        # The PR list is asked for while its repo is newly seen (#54), and
-        # its ETag never matches a new token; the branch's head answers 304.
-        reads = self.repo_reads()
-        self.assertEqual({c for _, p, c in reads if not p.endswith('/pulls')}, {304}, reads)
-        self.assertEqual({'/'.join(p.split('/')[2:4]) for _, p, _ in reads}, set(SEVEN))
-        self.assertFalse([p for _, p, _ in reads if p.count('/') == 3], 'the repo itself was read')
+        # While a repo is newly seen, its PR list (#54) and its branch's head
+        # (#56) are asked for on each poll, and nothing else: not the repo
+        # itself, nor the history of a head that is the same.
+        self.assertEqual(sorted(p for _, p, _ in self.repo_reads()),
+                         sorted(f'/repos/{r}/{x}' for r in SEVEN for x in ('pulls', 'commits/main')))
+        lists_read()
+        gh.replies.clear()
+        started, log = poll()
+        self.assertEqual((started, gh.posted, self.repo_reads()), ([], [], []), log)
+
+    def test_a_repo_with_no_commits_is_asked_for_its_head_once(self):
+        # #56: its 409 counts as a call, and was asked for on every poll.
+        app = gh.repos['owner/app']
+        app.empty, app.pulls = True, []
+        head = '/repos/owner/app/commits/main'
+        self.settle()
+        lists_read()
+        for loop in (poll, lambda: run('rerun.yaml')):
+            gh.replies.clear()
+            loop()
+            self.assertEqual([p for _, p, _ in gh.replies if p.startswith('/repos/owner/app/commits')], [], gh.replies)
+        # Its first push is noticed on the next poll.
+        app.empty, app.main_sha = False, sha('owner/app', 'first')
+        started, log = poll()
+        self.assertIn(('GET', head, 200), gh.replies)
+        self.assertEqual([(s['repo'], s['sha']) for s in started], [('owner/app', app.main_sha)], log)
+
+    def test_a_head_that_could_not_be_read_after_a_push_is_read_on_the_next_poll(self):
+        # The PR list was read under the new pushed_at, so it alone would
+        # vouch for the old head (#56).
+        self.settle()
+        lists_read()
+        app = gh.repos['owner/app']
+        app.main_sha = sha('owner/app', 'merged')
+        gh.fail_code['/repos/owner/app/commits/main'] = (502, 'Bad Gateway')
+        self.assertEqual(poll()[0], [])
+        gh.fail_code.clear()
+        lists_read()
+        started, log = poll()
+        self.assertEqual([(s['repo'], s['sha']) for s in started], [('owner/app', app.main_sha)], log)
+
+    def test_a_head_that_lags_the_repo_list_is_noticed_once_it_is_there(self):
+        # The list says pushed, the commit read still gives the old head: it
+        # is read for 5 minutes after the push, as the PR list is (#56).
+        self.settle()
+        lists_read()
+        app = gh.repos['owner/app']
+        app.pushes += 1
+        self.assertEqual(poll()[0], [])
+        app.main_sha, app._heads = sha('owner/app', 'merged'), (sha('owner/app', 'merged'), app._heads[1])
+        started, log = poll()
+        self.assertEqual([(s['repo'], s['sha']) for s in started], [('owner/app', app.main_sha)], log)
+
+    def test_a_history_that_lags_the_head_is_read_again(self):
+        # #56: the old commits list was kept under the new head until the next
+        # push, and a commit merged between two polls never got its Status.
+        self.settle()
+        lists_read()
+        app = gh.repos['owner/app']
+        old, middle = app.main_sha, sha('owner/app', 'middle')
+        app.lagging = [old]
+        app.main_sha, app.main_history = sha('owner/app', 'merged'), [middle, old]
+        self.give_runs(poll()[0])
+        app.lagging = None
+        lists_read()
+        gh.posted.clear()
+        _, log = poll()
+        self.assertEqual([(x, b['state']) for _, x, b in gh.posted], [(middle, 'error')], log)
+        lists_read()
+        gh.replies.clear()
+        poll()
+        self.assertNotIn('/repos/owner/app/commits', [p for _, p, _ in self.repo_reads()])
 
     def outputs(self):
         """find's #893 outputs, as Argo reads them after the step."""
@@ -959,22 +1028,26 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(first['stale-prs'], '0', first)
         for p in PHASES:
             self.assertRegex(first[f'phase-{p}'], r'^\d+$', p)
-        # Nothing new: each branch's head is an ETag hit. The PR lists are
-        # still read, as for 5 minutes after a repo is first seen (#54).
+        # Nothing new: the PR lists and heads are still read for 5 minutes
+        # after a repo is first seen (#54, #56), with no ETag hit, and then
+        # not at all.
         poll()
         again = self.outputs()
         self.assertEqual((again['requests-200'], again['requests-304'], again['requests-other']),
-                         (str(len(SEVEN)), str(len(SEVEN)), '0'), again)
+                         (str(2 * len(SEVEN)), '0', '0'), again)
+        lists_read()
+        poll()
+        self.assertEqual([box.path(f'/tmp/requests-{c}').read_text().strip() for c in ('200', '304', 'other')], ['0'] * 3)
 
     def test_a_new_head_is_read_in_full_and_started_that_poll(self):
         self.settle()
+        lists_read()
         app, head = gh.repos['owner/app'], sha('owner/app', 'pushed')
         app.pulls[0].update(sha=head, updated_at=fakes.now())
         started, _ = poll()
         self.assertEqual([(s['repo'], s['ref'], s['sha']) for s in started], [('owner/app', 'pull/7', head)])
         self.assertIn(('GET', '/repos/owner/app/pulls', 200), gh.replies)
-        self.assertEqual({c for _, p, c in self.repo_reads()
-                          if not p.startswith('/repos/owner/app/') and not p.endswith('/pulls')}, {304})
+        self.assertEqual([p for _, p, _ in self.repo_reads() if not p.startswith('/repos/owner/app/')], [])
 
     def test_a_pr_with_no_push_in_30_days_is_skipped_until_its_next_push(self):
         app = gh.repos['owner/app']
@@ -1114,7 +1187,7 @@ class CacheTests(unittest.TestCase):
         started, log = poll()
         self.assertEqual(started, [])
         self.assertNotIn('Argument list too long', log)
-        self.assertEqual({c for _, _, c in self.repo_reads()}, {304}, self.repo_reads())
+        self.assertEqual(self.repo_reads(), [])
 
     def finish(self, started, running=()):
         """Every started head's runs end: argo-ci/all passed (pending for
@@ -1127,7 +1200,7 @@ class CacheTests(unittest.TestCase):
     def status_reads(self):
         return [p for _, p, _ in gh.replies if re.search(r'/commits/[0-9a-f]{40}/status', p)]
 
-    def test_a_quiet_repo_whose_runs_are_gone_costs_only_not_modified_answers(self):
+    def test_a_quiet_repo_whose_runs_are_gone_costs_no_call(self):
         # A run is deleted a day after it finishes (repo-ci's ttl). From
         # then on every head with no run had its Statuses read in full,
         # every poll. A head whose argo-ci/all is final is read once after
@@ -1144,8 +1217,7 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(started, [])
         self.assertEqual(gh.posted, [])
         self.assertEqual(self.status_reads(), [f'/repos/owner/app/commits/{running}/statuses'])
-        self.assertEqual({c for _, p, c in self.repo_reads() if p not in self.status_reads()}, {304},
-                         self.repo_reads())
+        self.assertEqual([p for _, p, _ in self.repo_reads() if p not in self.status_reads()], [])
 
     def test_a_head_run_again_is_read_again_once_that_run_is_gone(self):
         # /argo-ci rerun makes a run. Once that run is gone too, the head's
@@ -2237,8 +2309,9 @@ def argo_fill(text, values):
 
 
 def used_up(inst, until=3000):
-    """Installation INST has no calls left for UNTIL more seconds."""
-    gh.used[inst], gh.resets[inst] = gh.limit, time.time() + until
+    """Installation INST has no calls left for UNTIL more seconds, to a whole
+    second, as GitHub's header says it."""
+    gh.used[inst], gh.resets[inst] = gh.limit, int(time.time()) + until
 
 
 class CallsLeftTests(unittest.TestCase):
@@ -2268,8 +2341,8 @@ class CallsLeftTests(unittest.TestCase):
         return head
 
     def test_quiet_polls_are_idle_and_ask_for_no_repo_and_no_pr_list(self):
-        # The fake's ETags for a repo and its PR list change with the token,
-        # as GitHub's seem to: no poll was ever idle.
+        # The fake's ETags change with the token, as GitHub's do: no poll
+        # was ever idle (#54, #56).
         for _ in range(2):
             started, log = poll()
             self.assertEqual((started, self.path()), ([], 'idle'), log)
@@ -2440,6 +2513,7 @@ class IdleTests(unittest.TestCase):
 
     def test_an_idle_poll_skips_the_loop_and_records_success(self):
         self.settle()
+        lists_read()
         cache = dict(kube.configmaps['argo-ci', 'ci-poller-cache'])
         rc, started, log = poll_workflow()
         self.assertEqual(rc, 0, log)
@@ -2451,11 +2525,10 @@ class IdleTests(unittest.TestCase):
         self.assertNotIn('poll: ', log)
         self.assertEqual(gh.posted, [])
         self.assertEqual(kube.created, [])
-        self.assertEqual({c for _, p, c in gh.replies if p.startswith('/repos/') and not p.endswith(('/installation', '/pulls'))},
-                         {304}, gh.replies)
+        self.assertEqual([p for _, p, _ in gh.replies if p.startswith('/repos/') and not p.endswith('/installation')], [])
         self.assertEqual(kube.configmaps['argo-ci', 'ci-poller-cache'], cache)
         # Its metrics still say what GitHub answered.
-        self.assertEqual(box.path('/tmp/requests-304').read_text().strip(), str(len(SEVEN)))
+        self.assertEqual(box.path('/tmp/requests-200').read_text().strip(), '0')
         self.assertEqual(box.path('/tmp/repos-watched').read_text().strip(), str(len(SEVEN)))
 
     def test_the_path_is_published_as_a_metric_of_the_find_step(self):
@@ -2766,6 +2839,36 @@ class IdleTests(unittest.TestCase):
         poll()
         self.assertTrue([p for _, p, _ in gh.replies if head in p and '/status' in p], gh.replies)
 
+    def pullhost_finals(self, repo):
+        entry = json.loads(kube.configmaps['argo-ci', 'ci-poller-cache'][repo.replace('/', '.')])
+        return sorted((f['sha'], f['updated'], f['read']) for f in entry['phfinal'])
+
+    def test_pull_host_finals_of_two_repos_fall_due_together(self):
+        # #56: a full pass reads only the moved repo's again, and gives them
+        # the read time the other repo's still have, so one full poll does
+        # for both.
+        PULLHOST1.update(login=PULLHOST1_LOGIN)
+        kube.configmaps[('argo-ci', 'ci-first-seen')] = {}
+        two = ('acme/platform', 'owner/app')
+        for repo in two:
+            head = gh.repos[repo].pulls[0]['sha']
+            gh.repos[repo].statuses[head] = []
+            self.pullhost(repo, head, 'argo-ci/all', 'success', 'pull-host-1: all checks passed', 25)
+            gh.repos[repo].pulls[0].update(updated_at='2026-12-23T10:00:00Z')
+        self.settle()
+        lists_read()
+        self.age_cache(2)
+        held = self.pullhost_finals('owner/app')
+        gh.repos['acme/platform'].pulls[0].update(updated_at='2026-12-23T12:00:00Z')
+        lists_read(minutes_ago=5, repos=['acme/platform'])
+        gh.replies.clear()
+        self.full()
+        self.assertEqual([p.split('/')[3] for _, p, _ in gh.replies if p.endswith('/statuses')], ['platform'])
+        self.assertEqual(self.pullhost_finals('owner/app'), held)
+        self.assertEqual({f[2] for r_ in two for f in self.pullhost_finals(r_)}, {held[0][2]})
+        poll()
+        self.assertEqual(self.path(), 'idle')
+
     def age_cache(self, minutes):
         """Every time the poller cache holds (the pull host's finals' read
         times and the last full pass) moved back by MINUTES: the next poll
@@ -2857,7 +2960,16 @@ class IdleTests(unittest.TestCase):
         self.age_pullhost_finals(repo, 6)
         ref, reads, _ = timed_push('ref')
         self.assertEqual(sorted(h for h in heads for p in reads if h in p), sorted(heads))
-        # Now they are cached finals, read again because the pass is full.
+        # Now they are cached finals: with nothing new in their repo, a full
+        # pass leaves them unread, and keeps when they were read (#56).
+        held = self.pullhost_finals(repo)
+        self.assertEqual(timed_push('elsewhere')[1], [])
+        self.assertEqual(self.pullhost_finals(repo), held)
+        # Read again because something moved in their repo.
+        gh.repos[repo].pulls[0]['labels'] = ['x']
+        gh.repos[repo].pulls.append({'number': 99, 'sha': sha(repo, 'other'), 'labels': [],
+                                     'updated_at': '2026-12-23T10:00:00Z'})
+        gh.status(repo, sha(repo, 'other'), 'argo-ci/all', 'success', 'Passed', fakes.APP_SLUG + '[bot]')
         took, reads, log = timed_push('new')
         self.assertEqual(sorted(h for h in heads for p in reads if h in p), sorted(heads), log)
         # 30 reads one at a time take 9 s at 0.3 s each; side by side about 1.
@@ -2966,11 +3078,11 @@ def scrape_pr_status():
     return r
 
 
-class QuietCallsTests(unittest.TestCase):
-    """#54: what the control loops use of an installation's hourly calls for
-    52 quiet repos with 50 finished PR heads. GitHub counts every answer but
-    a 304. An hour is 40 polls and 20 passes of each other loop, as measured
-    on the Install; the counts of each kind of pass are added up to one."""
+class CallsAnHour:
+    """#54, #56: what the control loops use of an installation's hourly calls
+    for 52 repos with 50 finished PR heads. GitHub counts every answer but a
+    304. An hour is 40 polls and 20 passes of each other loop, as measured on
+    the Install."""
 
     # The same world on v0.3.7, where every poll was a full pass.
     BEFORE = {'github-poller': 4240, 'ci-rerun': 5200, 'ci-pr-status': 3080}
@@ -2982,10 +3094,14 @@ class QuietCallsTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
         return sum(gh.used.values())
 
-    def test_quiet_loops_use_under_a_quarter_of_the_calls_they_did(self):
+    def world_of_52(self, login=fakes.APP_SLUG + '[bot]'):
+        """52 repos, 25 of them with two PRs, every head passed by LOGIN."""
         many = [f'owner/quiet-{i}' for i in range(45)]
         world('app', checks=[r.replace('/', '.') + '.lint.sh' for r in many])
         kube.configmaps['argo-ci', 'ci-poller-cache'] = {}
+        if login == PULLHOST1_LOGIN:
+            PULLHOST1.update(login=login)
+            kube.configmaps['argo-ci', 'ci-first-seen'] = {}
         shutil.rmtree(box.path('/tmp/pr-seen'), ignore_errors=True)
         for name in many:
             gh.add_repo(fakes.Repo(name, sha(name, 'pr'), sha(name, 'main')))
@@ -2995,11 +3111,85 @@ class QuietCallsTests(unittest.TestCase):
             head = {'number': 7, 'labels': [], 'updated_at': days_ago(1)}
             gh.repos[name].pulls = [dict(head, number=n, sha=sha(name, f'pr{n}')) for n in (7, 8)] if i < 25 else []
             for x in [p['sha'] for p in gh.repos[name].pulls] + [gh.repos[name].main_sha]:
-                gh.status(name, x, 'argo-ci/all', 'success', 'Passed', fakes.APP_SLUG + '[bot]')
-        cm = kube.configmaps['argo-ci', 'ci-poller-cache']
+                gh.status(name, x, 'argo-ci/all', 'success', 'Passed', login)
         poll()
         poll()
         lists_read()
+        return SEVEN + many
+
+    def later(self, seconds):
+        """SECONDS go by, as far as the loops can tell from what they keep."""
+        cm = kube.configmaps['argo-ci', 'ci-poller-cache']
+        for k, v in list(cm.items()):
+            if k == '_full':
+                cm[k] = str(int(v) - seconds)
+            elif not k.startswith('_'):
+                entry = json.loads(v)
+                for kept, times in ((entry['pulls'], ('moved', 'read')), (entry.get('commit', {}), ('moved',)),
+                                    *((f, ('read',)) for f in entry.get('phfinal', []))):
+                    for t in times:
+                        if t in kept:
+                            kept[t] -= seconds
+                cm[k] = json.dumps(entry, separators=(',', ':'))
+        seen = box.path('/tmp/pr-seen')
+        for f in seen.glob('*.at'):
+            read, moved, row = f.read_text().split(' ', 2)
+            f.write_text(f'{int(read) - seconds} {int(moved) - seconds} {row}')
+        if (seen / 'rows').exists():
+            rows = [json.loads(x) for x in (seen / 'rows').read_text().splitlines()]
+            (seen / 'rows').write_text(''.join(json.dumps(dict(x, read=x['read'] - seconds)) + '\n' for x in rows))
+
+    def busy_hour(self, login):
+        """Each loop's calls in an hour with a push to another repo's PR
+        before every poll: a quarter of one is run, and counted four times.
+        Every push is noticed by the poll after it."""
+        self.world_of_52(login)
+        scrape_pr_status()
+        hour = dict.fromkeys(self.BEFORE, 0)
+        for i in range(10):
+            self.later(90)
+            repo = f'owner/quiet-{i}'
+            head = sha(repo, f'pushed-{i}')
+            gh.repos[repo].pulls[0].update(sha=head, updated_at=fakes.now())
+            ours = login == fakes.APP_SLUG + '[bot]'
+            if not ours:
+                gh.status(repo, head, 'argo-ci/all', 'success', 'Passed', login)
+            gh.used.clear()
+            started, log = poll()
+            hour['github-poller'] += 4 * sum(gh.used.values())
+            self.assertEqual([x['sha'] for x in started], [head] if ours else [], log)
+            self.assertIn(f'poll: {repo}, 2 open PRs', log)
+            if ours:
+                # Its run ends before the next poll, and is gone.
+                gh.status(repo, head, 'argo-ci/all', 'success', 'Passed', login)
+                kube.workflows.clear()
+            if i % 2:
+                hour['ci-rerun'] += 4 * self.used(lambda: run('rerun.yaml'))
+                hour['ci-pr-status'] += 4 * self.used(scrape_pr_status)
+        return hour
+
+
+class BusyCallsTests(CallsAnHour, unittest.TestCase):
+    def test_a_busy_hour_costs_what_changed(self):
+        hour = self.busy_hour(fakes.APP_SLUG + '[bot]')
+        print('calls an hour, the same with a push before each poll:', hour, file=sys.stderr)
+        self.assertLess(hour['github-poller'], 1000, hour)
+
+
+class BusyDirectRouteCallsTests(CallsAnHour, unittest.TestCase):
+    def test_a_busy_hour_with_the_direct_route_costs_what_changed(self):
+        # Every head was passed by the pull host, so each of the 102 is read
+        # again every ph_final_ttl, and no more often for a push elsewhere.
+        quiet = 12 * 102
+        hour = self.busy_hour(PULLHOST1_LOGIN)
+        print('calls an hour, the same with the direct route:', hour, file=sys.stderr)
+        self.assertLess(hour['github-poller'] - quiet, 1000, hour)
+
+
+class QuietCallsTests(CallsAnHour, unittest.TestCase):
+    def test_quiet_loops_use_under_a_quarter_of_the_calls_they_did(self):
+        self.world_of_52()
+        cm = kube.configmaps['argo-ci', 'ci-poller-cache']
         idle = self.used(poll)
         self.assertEqual(box.path('/tmp/path').read_text().strip(), 'idle')
         rerun, verbs = self.used(lambda: run('rerun.yaml')), self.used(lambda: run('components/verbs/verbs.yaml'))
@@ -3170,6 +3360,30 @@ class RerunReadsTests(unittest.TestCase):
         self.assertEqual(self.comment_reads(),
                          ['/repos/owner/app/issues/comments'] * 10 + ['/repos/owner/app/issues/9/comments'],
                          result.stderr)
+
+    def test_one_old_pr_does_not_widen_the_read_for_all(self):
+        # #56: a PR whose last run was weeks ago made every sweep page 1000
+        # comments of its repo. It reads its own, all pages of them: the one
+        # that asks is the last.
+        r = gh.repos['owner/app']
+        old, new = r.pulls[0], r.pulls[1]
+        for p, ran, updated in ((old, days_ago(60), fakes.now()), (new, days_ago(0.02), fakes.now())):
+            r.statuses[p['sha']][-1]['created_at'] = ran
+            p['updated_at'] = updated
+        for p in r.pulls[2:]:
+            p['updated_at'] = days_ago(1)
+        noise = {'body': 'noise', 'user': {'login': 'someone'}, 'author_association': 'NONE'}
+        r.comments[3] = [dict(noise, id=10_000 + i, created_at=days_ago(50 - i / 24)) for i in range(1050)]
+        ask = {'body': '/argo-ci rerun', 'user': {'login': 'maintainer'}, 'author_association': 'OWNER'}
+        r.comments[7] = [dict(noise, id=5_000 + i, created_at=days_ago(40)) for i in range(120)] \
+            + [dict(ask, id=20_000, created_at=fakes.now())]
+        r.comments[8] = [dict(ask, id=20_001, created_at=fakes.now())]
+        result = run('rerun.yaml')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(w['spec']['arguments']['parameters'][2]['value'] for _, w in kube.created),
+                         ['pull/7', 'pull/8'], result.stderr)
+        self.assertEqual(self.comment_reads(),
+                         ['/repos/owner/app/issues/comments'] + ['/repos/owner/app/issues/7/comments'] * 2, result.stderr)
 
     def test_a_failed_repo_wide_read_falls_back_to_each_prs_own(self):
         r = gh.repos['owner/app']
